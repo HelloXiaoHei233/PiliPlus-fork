@@ -52,6 +52,7 @@ import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/services/download/download_service.dart';
+import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/connectivity_utils.dart';
 import 'package:PiliPlus/utils/extension/nested_scroll_ext.dart';
@@ -727,7 +728,10 @@ class VideoDetailController extends GetxController
       ..buffered.value = 0;
 
     firstVideo = findVideoByQa(currentVideoQa.code, setCodecs: true);
-    videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
+    videoUrl = MultiThreadProxy.wrap(
+      VideoUtils.getCdnUrl(firstVideo.playUrls),
+      firstVideo,
+    );
 
     /// 根据currentAudioQa 重新设置audioUrl
     if (currentAudioQa != null) {
@@ -735,7 +739,11 @@ class VideoDetailController extends GetxController
         (i) => i.id == currentAudioQa!.code,
         orElse: () => data.dash!.audio!.first,
       );
-      audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+      audioUrl = MultiThreadProxy.wrap(
+        VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true),
+        firstAudio,
+        isAudio: true,
+      );
     }
 
     playerInit();
@@ -998,7 +1006,10 @@ class VideoDetailController extends GetxController
       currentDecodeFormats = targetDecode;
       currentVideoQa.value = VideoQuality.fromCode(targetQuality);
       _setVideoHeight();
-      videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
+      videoUrl = MultiThreadProxy.wrap(
+        VideoUtils.getCdnUrl(firstVideo.playUrls),
+        firstVideo,
+      );
 
       AudioItem? firstAudio;
       final audioList = dash.audio;
@@ -1007,7 +1018,11 @@ class VideoDetailController extends GetxController
           audioList,
           plPlayerController.cacheAudioQa,
         );
-        audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+        audioUrl = MultiThreadProxy.wrap(
+          VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true),
+          firstAudio,
+          isAudio: true,
+        );
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
       } else {
         audioUrl = '';
@@ -1292,6 +1307,7 @@ class VideoDetailController extends GetxController
   @override
   void onClose() {
     cid.close();
+    MultiThreadProxy.cancelAll();
     if (isFileSource) {
       cacheLocalProgress();
     }
