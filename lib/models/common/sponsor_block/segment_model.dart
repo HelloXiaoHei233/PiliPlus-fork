@@ -10,11 +10,15 @@ class SegmentModel implements Comparable<SegmentModel> {
     required this.segmentType,
     required this.segment,
     required this.skipType,
+    this.source = 0,
+    this.confidence,
   });
   final String uuid;
   final SegmentType segmentType;
   final (int, int) segment;
   final SkipType skipType;
+  final int source;
+  final double? confidence;
   bool hasSkipped = false;
 
   factory SegmentModel.fromItemModel(
@@ -40,6 +44,8 @@ class SegmentModel implements Comparable<SegmentModel> {
       segmentType: segmentType,
       segment: segment,
       skipType: skipType,
+      source: model.source ?? 0,
+      confidence: model.confidence,
     );
   }
 

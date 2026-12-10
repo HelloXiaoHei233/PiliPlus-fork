@@ -744,6 +744,14 @@ class VideoDetailController extends GetxController
         firstAudio,
         isAudio: true,
       );
+      if (plPlayerController.enableSponsorBlock && isUgc) {
+        attachSbAudioStream(
+          bvid: bvid,
+          cid: cid.value,
+          audioItem: firstAudio,
+          resolvedAudioUrl: audioUrl,
+        );
+      }
     }
 
     playerInit();
@@ -1026,6 +1034,14 @@ class VideoDetailController extends GetxController
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
       } else {
         audioUrl = '';
+      }
+      if (plPlayerController.enableSponsorBlock && isUgc && !fromReset) {
+        attachSbAudioStream(
+          bvid: bvid,
+          cid: cid.value,
+          audioItem: firstAudio,
+          resolvedAudioUrl: audioUrl,
+        );
       }
       await initPlayerIfNeeded(autoFullScreenFlag);
     } else {

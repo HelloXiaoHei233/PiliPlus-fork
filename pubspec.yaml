@@ -98,6 +98,7 @@ dependencies:
       url: https://github.com/bggRGjQaUbCoE/flutter_html.git
       ref: dev
   flutter_inappwebview: ^6.1.5
+  flutter_onnxruntime: ^1.10.0
   flutter_smart_dialog:
     git:
       url: https://github.com/bggRGjQaUbCoE/flutter_smart_dialog.git
@@ -158,6 +159,8 @@ dependencies:
   screen_brightness_platform_interface: ^2.1.0
   screen_retriever: ^0.3.0
   share_plus: ^13.1.0
+  sqflite: ^2.4.6
+  sqflite_common_ffi: ^2.4.7
   stream_transform: ^2.1.1
   super_sliver_list:
     git:
@@ -271,6 +274,7 @@ flutter:
     - path: assets/images/live/
     - path: assets/images/paycoins/
     - path: assets/shaders/
+    - path: assets/models/
 
   fonts:
     - family: digital_id_num

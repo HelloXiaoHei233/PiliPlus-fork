@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert' show base64Url;
 import 'dart:io';
 import 'dart:math' show Random, max, min;
+import 'dart:typed_data';
 
 import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/services/multi_thread/cdn_resolver.dart';
@@ -108,8 +109,26 @@ abstract final class MultiThreadProxy {
     }
   }
 
+  /// 通过代理 URL 获取旁路只读句柄（供端侧 AI 零重复流量共享音轨缓冲池）
+  static AudioSidecarTap? openAudioTap(String? maybeProxyUrl) {
+    if (maybeProxyUrl == null || maybeProxyUrl.isEmpty) return null;
+    final server = _server;
+    if (server == null) return null;
+    final uri = Uri.tryParse(maybeProxyUrl);
+    if (uri == null ||
+        uri.host != server.address.address ||
+        uri.port != server.port ||
+        uri.pathSegments.isEmpty) {
+      return null;
+    }
+    final track = _entries[uri.pathSegments.first];
+    if (track == null || track.disposed || !track.isAudio) return null;
+    return AudioSidecarTap._(track);
+  }
+
   static Future<void> _serve(HttpRequest request, _Track track) async {
     final response = request.response;
+    final isSidecar = request.uri.queryParameters['sidecar'] == '1';
     int start = 0;
     int? reqEnd;
     final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
@@ -124,15 +143,23 @@ abstract final class MultiThreadProxy {
       if (match[2]!.isNotEmpty) reqEnd = int.parse(match[2]!);
     }
 
-    track.reader?.cancel();
-    final reader = track.reader = CancelToken();
+    final CancelToken reader;
+    if (isSidecar) {
+      reader = CancelToken();
+      track.sidecarReaders.add(reader);
+    } else {
+      track.reader?.cancel();
+      reader = track.reader = CancelToken();
+    }
     final int total;
     try {
       total = await track.load();
     } on CancelledException {
+      track.sidecarReaders.remove(reader);
       _linger(await response.detachSocket(writeHeaders: false));
       return;
     } catch (e) {
+      track.sidecarReaders.remove(reader);
       if (kDebugMode) debugPrint('MultiThreadProxy load error: $e');
       response.statusCode = HttpStatus.badGateway;
       await response.close();
@@ -140,6 +167,7 @@ abstract final class MultiThreadProxy {
     }
     final end = reqEnd == null ? total - 1 : min(reqEnd, total - 1);
     if (start > end) {
+      track.sidecarReaders.remove(reader);
       response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
       await response.close();
       return;
@@ -156,6 +184,7 @@ abstract final class MultiThreadProxy {
       ..persistentConnection = false
       ..contentLength = end - start + 1;
     if (request.method == 'HEAD') {
+      track.sidecarReaders.remove(reader);
       await response.close();
       return;
     }
@@ -177,20 +206,26 @@ abstract final class MultiThreadProxy {
     );
     Object? error;
     try {
-      track.seek(start);
-      var position = start;
-      while (position <= end) {
-        reader.throwIfCancelled();
-        final data = track.buffer.read(position, end - position + 1);
-        if (data == null) {
-          await track.waitForData(reader);
-          continue;
-        }
-        socket.add(data);
+      if (isSidecar) {
+        final slice = await track.readSidecarBytes(start, end, reader);
+        socket.add(slice);
         await Future.any<void>([socket.flush(), reader.whenCancelled]);
-        reader.throwIfCancelled();
-        position += data.length;
-        track.advance(position);
+      } else {
+        track.seek(start);
+        var position = start;
+        while (position <= end) {
+          reader.throwIfCancelled();
+          final data = track.buffer.read(position, end - position + 1);
+          if (data == null) {
+            await track.waitForData(reader);
+            continue;
+          }
+          socket.add(data);
+          await Future.any<void>([socket.flush(), reader.whenCancelled]);
+          reader.throwIfCancelled();
+          position += data.length;
+          track.advance(position);
+        }
       }
       await socket.close();
     } catch (e) {
@@ -200,7 +235,8 @@ abstract final class MultiThreadProxy {
       }
     } finally {
       reader.cancel();
-      if (track.reader == reader) track.reader = null;
+      track.sidecarReaders.remove(reader);
+      if (!isSidecar && track.reader == reader) track.reader = null;
       if (error is CancelledException && !closedByPeer) {
         Future.delayed(_lingerTimeout, socket.destroy);
       } else {
@@ -221,6 +257,26 @@ abstract final class MultiThreadProxy {
   }
 }
 
+/// 音频轨旁路只读句柄：供端侧 AI 零重复流量共享音轨初始化段、sidx 索引与已缓冲字节
+class AudioSidecarTap {
+  final _Track _track;
+  AudioSidecarTap._(this._track);
+
+  bool get isDisposed => _track.disposed;
+
+  Future<int> ensureLoaded() => _track.load();
+
+  Uint8List? get initSegmentBytes => _track.initBytes;
+
+  List<SidxSegment>? get sidxSegments => _track.sidxSegments;
+
+  Future<Uint8List> readBytes(
+    int start,
+    int end,
+    CancelToken cancel,
+  ) => _track.readSidecarBytes(start, end, cancel);
+}
+
 class _Range extends ByteRange {
   final double startTime;
   final double endTime;
@@ -238,7 +294,11 @@ class _Track {
   final buffer = MediaBuffer();
 
   CancelToken? reader;
+  final sidecarReaders = <CancelToken>{};
   bool disposed = false;
+
+  Uint8List? initBytes;
+  List<SidxSegment>? sidxSegments;
 
   final _session = CancelToken();
   Future<int>? _loading;
@@ -288,6 +348,8 @@ class _Track {
       final segments = parseSidx(results[1].bytes!, index.start);
       final total = results[0].total ?? results[1].total;
       if (segments != null && total != null) {
+        initBytes = results[0].bytes!;
+        sidxSegments = segments;
         buffer
           ..add(init.start, results[0].bytes!)
           ..add(index.start, results[1].bytes!);
@@ -469,9 +531,83 @@ class _Track {
     _session.cancel();
     _fill.cancel();
     reader?.cancel();
+    for (final r in sidecarReaders.toList()) {
+      r.cancel();
+    }
+    sidecarReaders.clear();
     _prefetches.clear();
     buffer.clear();
     _fail(const CancelledException());
+  }
+
+  /// 旁路只读读取 [start..end]（含）：优先零拷贝命中 MediaBuffer，缺失段以低优先级拉取并写回共享缓冲池
+  Future<Uint8List> readSidecarBytes(
+    int start,
+    int end,
+    CancelToken cancel,
+  ) async {
+    await load();
+    final clampedEnd = min(end, _total - 1);
+    if (start > clampedEnd) return Uint8List(0);
+    final totalLen = clampedEnd - start + 1;
+    final out = Uint8List(totalLen);
+    final token = _session.child();
+    cancel.add(token.cancel);
+
+    try {
+      int pos = start;
+      while (pos <= clampedEnd) {
+        token.throwIfCancelled();
+        final cached = buffer.read(pos, clampedEnd - pos + 1);
+        if (cached != null && cached.isNotEmpty) {
+          out.setRange(pos - start, pos - start + cached.length, cached);
+          pos += cached.length;
+          continue;
+        }
+
+        // 计算缺失连续区间 [pos .. holeEnd]
+        int holeEnd = clampedEnd;
+        int probe = pos + 1;
+        while (probe <= clampedEnd) {
+          if (buffer.contains(probe)) {
+            holeEnd = probe - 1;
+            break;
+          }
+          probe += minChunkBytes;
+        }
+
+        var writeCursor = pos;
+        await _downloader.downloadRange(
+          ByteRange(pos, holeEnd),
+          resolver,
+          token,
+          concurrency: max(1, min(4, MultiThreadProxy.threads ~/ 2)),
+          isAudio: isAudio,
+          startup: false,
+          priority: 18, // 低于正常播放缓冲优先级(30~120)，绝不抢占起播带宽
+          onOrderedChunk: (bytes) async {
+            if (token.isCancelled) return;
+            out.setRange(
+              writeCursor - start,
+              writeCursor - start + bytes.length,
+              bytes,
+            );
+            // 仅当距离播放器当前游标不至于撑爆上限时顺手回填共享 MediaBuffer，让播放器后续直读省流量
+            if (buffer.bytes + bytes.length <=
+                MultiThreadProxy._maxAudioBufferBytes) {
+              buffer.add(writeCursor, bytes);
+              _notify();
+            }
+            writeCursor += bytes.length;
+          },
+        );
+        pos = holeEnd + 1;
+      }
+      return out;
+    } finally {
+      cancel.remove(token.cancel);
+      token.cancel();
+    }
   }
 
   /// 预读时长：跟随缓冲时长设置，受缓冲字节上限约束

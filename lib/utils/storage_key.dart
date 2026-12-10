@@ -205,10 +205,16 @@ abstract final class SettingBoxKey {
       blockSettings = 'blockSettings',
       blockLimit = 'blockLimit',
       blockColor = 'blockColor',
-      blockUserID = 'blockUserID',
       blockToast = 'blockToast',
-      blockServer = 'blockServer',
-      blockTrack = 'blockTrack';
+      sbEnableAi = 'sbEnableAi',
+      sbAutoSaveHit = 'sbAutoSaveHit',
+      sbModelTier = 'sbModelTier',
+      sbThrottleMode = 'sbThrottleMode',
+      sbSponsorThreshold = 'sbSponsorThreshold',
+      sbOtherThreshold = 'sbOtherThreshold',
+      sbLookaheadMinutes = 'sbLookaheadMinutes',
+      sbBatteryProtect = 'sbBatteryProtect',
+      sbMirrorPrefix = 'sbMirrorPrefix';
 
   static const String enableShowDanmaku = 'enableShowDanmaku',
       enableShowLiveDanmaku = 'enableShowLiveDanmaku',

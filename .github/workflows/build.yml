@@ -1,14 +1,14 @@
 name: Build
 
 on:
-    # pull_request:
-    #     types:
-    #         - opened
-    #         - synchronize
-    #         - reopened
-    #         - ready_for_review
-    #     paths-ignore:
-    #         - "**.md"
+    pull_request:
+        types:
+            - opened
+            - synchronize
+            - reopened
+            - ready_for_review
+        paths-ignore:
+            - "**.md"
     workflow_dispatch:
         inputs:
             build_android:
@@ -20,25 +20,25 @@ on:
             build_ios:
                 description: "Build iOS"
                 required: false
-                default: true
+                default: false
                 type: boolean
 
             build_mac:
                 description: "Build Mac"
                 required: false
-                default: true
+                default: false
                 type: boolean
 
             build_win_x64:
                 description: "Build Win-x64"
                 required: false
-                default: true
+                default: false
                 type: boolean
 
             build_linux_x64:
                 description: "Build Linux-x64"
                 required: false
-                default: true
+                default: false
                 type: boolean
 
             tag:
@@ -49,7 +49,7 @@ on:
 
 jobs:
     android:
-        if: ${{ (github.event_name == 'pull_request' && github.repository == 'bggRGjQaUbCoE/PiliPlus') || github.event.inputs.build_android == 'true' }}
+        if: ${{ github.event_name == 'pull_request' || github.event.inputs.build_android == 'true' }}
         name: Release Android
         runs-on: ubuntu-latest
         permissions: write-all
@@ -94,7 +94,6 @@ jobs:
                   fi
 
             - name: Set and Extract version
-              if: ${{ github.event_name == 'workflow_dispatch' }}
               shell: pwsh
               run: lib/scripts/build.ps1 android
 
@@ -105,7 +104,7 @@ jobs:
             - name: Flutter Build Dev Apk
               if: ${{ github.event_name == 'pull_request' }}
               run: |
-                  flutter build apk --release --split-per-abi --android-project-arg dev=1 --no-pub
+                  flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json --android-project-arg dev=1 --no-pub
 
             - name: Rename
               run: |
