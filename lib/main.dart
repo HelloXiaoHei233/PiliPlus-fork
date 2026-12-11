@@ -134,7 +134,7 @@ void main() async {
     await setupServiceLocator();
   }
 
-  if (Pref.enableMultiThread) MultiThreadProxy.start();
+  if (Pref.enableMultiThread) await MultiThreadProxy.start();
 
   Request();
   Request.setCookie();

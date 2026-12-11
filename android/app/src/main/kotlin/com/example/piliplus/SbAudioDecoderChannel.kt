@@ -1,5 +1,6 @@
 package com.example.piliplus
 
+import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -96,7 +97,7 @@ object SbAudioDecoderChannel {
             } else {
                 2
             }
-            var pcmEncoding = MediaFormat.ENCODING_PCM_16BIT
+            var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
 
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(trackFormat, null, null, 0)
@@ -236,7 +237,7 @@ object SbAudioDecoderChannel {
         val ch = max(1, channels)
         val invCh = 1.0f / ch
         return when (encoding) {
-            MediaFormat.ENCODING_PCM_FLOAT -> {
+            AudioFormat.ENCODING_PCM_FLOAT -> {
                 val totalFloats = byteLen / 4
                 val frames = totalFloats / ch
                 val out = FloatArray(frames)
@@ -252,7 +253,7 @@ object SbAudioDecoderChannel {
                 }
                 out
             }
-            MediaFormat.ENCODING_PCM_8BIT -> {
+            AudioFormat.ENCODING_PCM_8BIT -> {
                 val frames = byteLen / ch
                 val out = FloatArray(frames)
                 val basePos = buf.position()

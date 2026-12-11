@@ -565,16 +565,10 @@ class _Track {
           continue;
         }
 
-        // 计算缺失连续区间 [pos .. holeEnd]
-        int holeEnd = clampedEnd;
-        int probe = pos + 1;
-        while (probe <= clampedEnd) {
-          if (buffer.contains(probe)) {
-            holeEnd = probe - 1;
-            break;
-          }
-          probe += minChunkBytes;
-        }
+        final nextCachedStart = buffer.nextChunkStartAfter(pos);
+        final holeEnd = nextCachedStart == null
+            ? clampedEnd
+            : min(clampedEnd, nextCachedStart - 1);
 
         var writeCursor = pos;
         await _downloader.downloadRange(
@@ -585,6 +579,7 @@ class _Track {
           isAudio: isAudio,
           startup: false,
           priority: 18, // 低于正常播放缓冲优先级(30~120)，绝不抢占起播带宽
+          updateSemaphoreLimit: false,
           onOrderedChunk: (bytes) async {
             if (token.isCancelled) return;
             out.setRange(

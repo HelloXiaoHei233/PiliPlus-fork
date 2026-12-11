@@ -219,6 +219,10 @@
             </intent-filter>
         </provider>
         <service
+            android:name=".SbOrtIsolatedService"
+            android:exported="false"
+            android:process=":sb_ort" />
+        <service
             android:name="com.ryanheise.audioservice.AudioService"
             android:exported="true"
             android:foregroundServiceType="mediaPlayback"

@@ -86,6 +86,16 @@ class SbModelManager {
     );
   }
 
+  Future<String> activeModelKey() async {
+    final paths = await resolveActiveModelPaths();
+    final stamp = <String>[];
+    for (final filePath in [paths.encoderPath, paths.headPath]) {
+      final stat = await File(filePath).stat();
+      stamp.add('${stat.size}-${stat.modified.microsecondsSinceEpoch}');
+    }
+    return '${paths.tier.name}:${stamp.join(':')}';
+  }
+
   /// 原子化释放 APK 内置的 v1.3 权重到应用支持目录，防止半截损坏文件
   Future<void> _ensureBuiltinLiteExtracted() async {
     await Directory(liteDir).create(recursive: true);
@@ -177,17 +187,31 @@ class SbModelManager {
   /// 支持用户从本地手动选择已下载好的 `sponsorskippernet-models-v1-full-*.zip` 导入
   Future<void> importFullModelZip(
     String zipPath, {
-    bool verifySha256 = false,
+    bool? verifySha256,
+    Future<bool> Function(String warning)? onVerificationWarning,
   }) async {
     final zipFile = File(zipPath);
     if (!await zipFile.exists()) {
       throw FileSystemException('模型压缩包不存在', zipPath);
     }
-    if (verifySha256) {
-      final digest = await sha256.bind(zipFile.openRead()).first;
-      if (digest.toString().toLowerCase() != v1FullExpectedSha256) {
-        throw const FormatException('v1-full 模型包 SHA256 校验失败');
-      }
+
+    // Official v1-full release: enforce the pinned hash. Other ZIPs may be custom
+    // models, so warn and let the user explicitly decide whether to trust/import them.
+    final digest = await sha256.bind(zipFile.openRead()).first;
+    final actualHash = digest.toString().toLowerCase();
+    final isOfficial = actualHash == v1FullExpectedSha256;
+    final shouldVerify = verifySha256 ?? isOfficial;
+    if (!isOfficial && shouldVerify) {
+      throw const FormatException('该模型包 SHA256 不匹配官方 v1-full');
+    }
+    if (!isOfficial && onVerificationWarning != null) {
+      final accepted = await onVerificationWarning(
+        '这个 ZIP 不是已知的 SponsorSkipperNet 官方 v1-full 包（SHA256：${actualHash.substring(0, 12)}…）。'
+        '若它是你自己的其他 ONNX 模型，可继续导入；导入后仍会校验文件结构与模型输入输出签名。',
+      );
+      if (!accepted) throw const FormatException('用户取消了未验证模型导入');
+    } else if (!isOfficial) {
+      throw const FormatException('非官方模型包需要先确认校验警告');
     }
 
     final stagingDir = Directory('${fullDir}_staging');

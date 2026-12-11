@@ -584,6 +584,7 @@ class RangeDownloader {
     bool isAudio = false,
     bool startup = false,
     int priority = 50,
+    bool updateSemaphoreLimit = true,
     Future<void> Function(Uint8List bytes)? onOrderedChunk,
   }) async {
     if (startup && onOrderedChunk != null) {
@@ -597,7 +598,9 @@ class RangeDownloader {
       );
     }
     final preferred = resolver.rangeCandidates();
-    semaphore.limit = concurrency;
+    if (updateSemaphoreLimit) {
+      semaphore.limit = concurrency;
+    }
     final rescueReserve = concurrency >= 8
         ? min(8, max(1, (concurrency / 8).ceil()))
         : 0;
@@ -664,13 +667,34 @@ class MediaBuffer {
 
   int get bytes => _bytes;
 
+  /// Add only uncovered bytes so concurrent player/sidecar requests never overwrite data.
   void add(int start, Uint8List data) {
     if (data.isEmpty) return;
-    final old = _chunks[start];
-    if (old != null) _bytes -= old.length;
-    _chunks[start] = data;
-    _bytes += data.length;
+    final end = start + data.length;
+    var cursor = start;
+    final overlaps = _chunks.keys
+        .where((key) => key < end && key + _chunks[key]!.length > start)
+        .toList(growable: false);
+    for (final key in overlaps) {
+      final chunk = _chunks[key]!;
+      final chunkEnd = key + chunk.length;
+      if (key > cursor) {
+        final holeEnd = min(key, end);
+        final hole = Uint8List.sublistView(data, cursor - start, holeEnd - start);
+        _chunks[cursor] = hole;
+        _bytes += hole.length;
+      }
+      if (chunkEnd > cursor) cursor = chunkEnd;
+      if (cursor >= end) return;
+    }
+    if (cursor < end) {
+      final tail = Uint8List.sublistView(data, cursor - start);
+      _chunks[cursor] = tail;
+      _bytes += tail.length;
+    }
   }
+
+  int? nextChunkStartAfter(int position) => _chunks.firstKeyAfter(position);
 
   /// 从 [position] 起连续可读的数据，没有则返回 null
   Uint8List? read(int position, int maxLength) {

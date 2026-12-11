@@ -19,7 +19,7 @@ import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:battery_plus/battery_plus.dart';
 import 'package:flutter/foundation.dart' show kDebugMode, debugPrint;
 import 'package:flutter/widgets.dart' show WidgetsBinding, WidgetsBindingObserver;
-import 'package:flutter_onnxruntime/flutter_onnxruntime.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_isolated_ort.dart';
 import 'package:get/get.dart';
 
 class _DspChunkResult {
@@ -147,12 +147,13 @@ Future<_DspBatchOutput> _runDspBatchInIsolate(
 }
 
 class _VideoFeatureGrid {
+  int baseBin;
   final int totalBins;
   final Float32List feats4Hz;
   final Float32List acoustic4Hz;
   final Uint8List filledMask4Hz;
 
-  _VideoFeatureGrid(this.totalBins)
+  _VideoFeatureGrid({required this.baseBin, required this.totalBins})
     : feats4Hz = Float32List(totalBins * senseVoiceHiddenDim),
       acoustic4Hz = Float32List(totalBins * acousticFeatDim),
       filledMask4Hz = Uint8List(totalBins);
@@ -178,8 +179,8 @@ class SbAiEngine with WidgetsBindingObserver {
   final OnnxRuntime _ort = OnnxRuntime();
   final Battery _battery = Battery();
 
-  OrtSession? _encoderSession;
-  OrtSession? _headSession;
+  SbOrtSession? _encoderSession;
+  SbOrtSession? _headSession;
   CmvnStats? _cmvn;
   SbModelTier? _loadedTier;
   int? _loadedThreads;
@@ -273,25 +274,27 @@ class SbAiEngine with WidgetsBindingObserver {
       final cmvnJson = jsonDecode(await File(paths.cmvnPath).readAsString());
       final cmvn = CmvnStats.fromJson(cmvnJson);
 
-      final opts = OrtSessionOptions(
-        intraOpNumThreads: throttle.intraThreads,
-        interOpNumThreads: 1,
-        useArena: true,
-        providers: const [OrtProvider.CPU],
-      );
-
       final enc = await _ort
-          .createSession(paths.encoderPath, options: opts)
+          .createSession(
+            paths.encoderPath,
+            threads: throttle.intraThreads,
+            role: 'encoder',
+          )
           .timeout(_ortWatchdogTimeout);
       final head = await _ort
-          .createSession(paths.headPath, options: opts)
+          .createSession(
+            paths.headPath,
+            threads: throttle.intraThreads,
+            role: 'head',
+          )
           .timeout(_ortWatchdogTimeout);
 
       // 校验 Head 输入输出张量契约，防止损坏或错误模型导致后续原生崩溃
-      if (!head.inputNames.contains('feats') ||
-          !head.inputNames.contains('pos_feats') ||
-          !head.inputNames.contains('mask') ||
-          !head.outputNames.contains('frame_probs')) {
+      if (head.inputNames.isNotEmpty &&
+          (!head.inputNames.contains('feats') ||
+              !head.inputNames.contains('pos_feats') ||
+              !head.inputNames.contains('mask') ||
+              !head.outputNames.contains('frame_probs'))) {
         await enc.close();
         await head.close();
         throw const FormatException('ONNX Head 张量签名校验未通过');
@@ -337,6 +340,15 @@ class SbAiEngine with WidgetsBindingObserver {
     onSegmentsUpdated,
     bool forceRescan = false,
   }) async {
+    if (!Platform.isAndroid) {
+      status.value = SbEngineStatus(
+        phase: SbEnginePhase.disabled,
+        bvid: bvid,
+        cid: cid,
+        detail: '端侧 ONNX 扫描仅支持 Android',
+      );
+      return;
+    }
     cancelActiveScan();
 
     if (!Pref.sbEnableAi && !forceRescan) {
@@ -415,248 +427,204 @@ class SbAiEngine with WidgetsBindingObserver {
         return;
       }
 
+      final requestedTotalSec = (totalDurationSec > 0
+          ? totalDurationSec
+          : plans.last.keepEndSec).toDouble();
       final effectiveTotalSec = math.min(
         _maxSupportedVideoSec,
-        math.max(totalDurationSec, plans.last.keepEndSec),
-      );
-      final totalBins = math.max(
-        sponsorV2Hz,
-        (effectiveTotalSec * sponsorV2Hz).ceil() + 8,
-      );
-      final grid = _VideoFeatureGrid(totalBins);
-
-      final completedPlanIndices = <int>{};
+        requestedTotalSec,
+      ).toDouble();
+      if (!effectiveTotalSec.isFinite || effectiveTotalSec <= 0) {
+        throw const FormatException('视频时长无效');
+      }
+      final tileCoreSec = _maxWindowSec / 2.0;
+      const tileContextSec = 120.0;
+      final sessionTag = '${bvid}_${cid}_$gen';
       var stabilizedSegments = <SbPredictedSegment>[];
       double totalScannedSec = 0.0;
-      final sessionTag = '${bvid}_${cid}_$gen';
+      int scannedCoreBins = 0;
+      int expectedCoreBins = 0;
+      final sortedPlans = [...plans]
+        ..sort((a, b) => a.keepStartSec.compareTo(b.keepStartSec));
 
-      while (completedPlanIndices.length < plans.length) {
+      for (double coreStartSec = 0.0;
+          coreStartSec < effectiveTotalSec;
+          coreStartSec += tileCoreSec) {
         if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) {
           return;
         }
-
-        final playheadSec = (getPlayheadMs() / 1000.0).clamp(
-          0.0,
+        final coreEndSec = math.min(
           effectiveTotalSec,
+          coreStartSec + tileCoreSec,
+        ).toDouble();
+        final tileStartSec = math.max(
+          0.0,
+          coreStartSec - tileContextSec,
+        ).toDouble();
+        final tileEndSec = math.min(
+          effectiveTotalSec,
+          coreEndSec + tileContextSec,
+        ).toDouble();
+        final baseBin = (tileStartSec * sponsorV2Hz).floor();
+        final endBin = (tileEndSec * sponsorV2Hz).ceil();
+        final grid = _VideoFeatureGrid(
+          baseBin: baseBin,
+          totalBins: endBin - baseBin,
         );
+        final tilePlans = sortedPlans
+            .where((p) => p.keepEndSec > tileStartSec && p.keepStartSec < tileEndSec)
+            .toList(growable: false);
 
-        // 选择距离当前播放指针最近且尚未扫描的下一个 60s 窗口（支持用户中途拖动进度条优先扫新位置）
-        SbAudioSlicePlan? nextPlan;
-        for (final p in plans) {
-          if (completedPlanIndices.contains(p.index)) continue;
-          if (p.keepStartSec >= _maxSupportedVideoSec) {
-            completedPlanIndices.add(p.index);
-            continue;
-          }
-          if (p.keepEndSec >= playheadSec - 2.0) {
-            nextPlan = p;
-            break;
-          }
-        }
-        nextPlan ??= plans
-            .where((p) => !completedPlanIndices.contains(p.index))
-            .firstOrNull;
-        if (nextPlan == null) break;
-
-        // 超前窗口休眠检查（Lookahead Hold）：已连续超前缓冲足够长时暂停推理降功耗
-        final lookaheadMin = Pref.sbLookaheadMinutes;
+          final lookaheadMin = Pref.sbLookaheadMinutes;
         if (lookaheadMin > 0 && !forceRescan) {
           final targetLeadSec = math.max(180.0, lookaheadMin * 60.0);
-          final leadAhead = _computeLeadAheadSec(
-            grid.filledMask4Hz,
-            playheadSec,
-          );
-          if (leadAhead >= targetLeadSec &&
-              nextPlan.keepStartSec > playheadSec + targetLeadSec) {
+          while (coreStartSec > getPlayheadMs() / 1000.0 + targetLeadSec &&
+              !cancel.isCancelled &&
+              gen == _jobGeneration &&
+              !isPlayerDisposed()) {
             status.value = status.value.copyWith(
               phase: SbEnginePhase.paused,
               scannedSec: totalScannedSec,
-              detail:
-                  '已超前扫描 ${(leadAhead / 60).toStringAsFixed(1)} 分钟，待命省电中',
+              detail: '已超前分析 ${totalScannedSec.toStringAsFixed(0)} 秒，待播放推进后继续',
             );
             await _interruptibleSleep(const Duration(seconds: 3), cancel);
-            continue;
           }
         }
+        if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) return;
 
         status.value = status.value.copyWith(
           phase: SbEnginePhase.scanning,
           scannedSec: totalScannedSec,
-          detail:
-              '正在分析 ${_fmtTime(nextPlan.keepStartSec)} - ${_fmtTime(math.min(effectiveTotalSec, nextPlan.keepEndSec))}',
+          detail: '正在扫描 ${_fmtTime(coreStartSec)} - ${_fmtTime(coreEndSec)}',
         );
 
-        final decoded = await fetcher.fetchAndDecodeSliceToPcmFile(
-          nextPlan,
-          sessionTag,
-        );
-        if (cancel.isCancelled || gen != _jobGeneration) return;
-
-        completedPlanIndices.add(nextPlan.index);
-        if (decoded == null || decoded.numSamples < fbankFrameLengthSamples) {
-          continue;
-        }
-
-        // 后台 Isolate 提取 Fbank + 声学特征
-        final dspOut = await _runDspBatchInIsolate(
-          decoded.pcmPath,
-          _cmvn!,
-          decoded.decodeStartSec,
-          nextPlan.keepStartSec,
-          math.min(effectiveTotalSec, nextPlan.keepEndSec),
-        );
-        if (cancel.isCancelled || gen != _jobGeneration) return;
-
-        final localLen = dspOut.keepEndBin - dspOut.keepStartBin;
-        if (localLen <= 0 || dspOut.chunks.isEmpty) continue;
-
-        final localFeats = Float32List(localLen * senseVoiceHiddenDim);
-        final localFeatCounts = Float32List(localLen);
-
-        // 逐个 30s 子块送入 SenseVoice Encoder ONNX + 占空比冷却节流
-        for (int cIdx = 0; cIdx < dspOut.chunks.length; cIdx++) {
-          if (cancel.isCancelled || gen != _jobGeneration) return;
-          final chunk = dspOut.chunks[cIdx];
-          final sw = Stopwatch()..start();
-
-          final encRes = await _runEncoderChunk(chunk.feats, chunk.numFrames);
-          sw.stop();
-
-          accumulateEncoderOutputToGrid(
-            encoderOut: encRes.encoderOut,
-            numLfrFrames: encRes.outFrames,
-            hiddenDim: encRes.hiddenDim,
-            padStartSec: chunk.padStartSec,
-            keepStartSec: chunk.keepStartSec,
-            keepEndSec: chunk.keepEndSec,
-            outAccum: localFeats,
-            outCounts: localFeatCounts,
-            totalBins: localLen,
-            stepSec: sponsorV2StepSec,
-            binOffset: dspOut.keepStartBin,
-          );
-
-          // 占空比与目标速率节流冷却
-          final leadAhead = _computeLeadAheadSec(
-            grid.filledMask4Hz,
-            (getPlayheadMs() / 1000.0),
-          );
-          final cooldownMs = _computeCooldownMs(
-            chunkSec: chunk.keepEndSec - chunk.keepStartSec,
-            elapsedMs: sw.elapsedMilliseconds,
+        for (final plan in tilePlans) {
+          if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) {
+            return;
+          }
+          final keepStart = math.max(tileStartSec, plan.keepStartSec).toDouble();
+          final keepEnd = math.min(tileEndSec, plan.keepEndSec).toDouble();
+          if (keepEnd <= keepStart) continue;
+          await _processAudioPlanIntoGrid(
+            fetcher: fetcher,
+            plan: plan,
+            sessionTag: sessionTag,
+            grid: grid,
+            totalDurationSec: effectiveTotalSec,
+            keepStartSec: keepStart,
+            keepEndSec: keepEnd,
             throttle: throttle,
-            isCatchUp: leadAhead < 120.0,
+            getPlayheadMs: getPlayheadMs,
+            cancel: cancel,
+            generation: gen,
+            currentGeneration: () => _jobGeneration,
           );
-          if (cooldownMs > 0 && !cancel.isCancelled) {
-            await _interruptibleSleep(Duration(milliseconds: cooldownMs), cancel);
+        }
+        if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) return;
+
+        final coreStartBin = (coreStartSec * sponsorV2Hz).floor();
+        final coreEndBin = (coreEndSec * sponsorV2Hz).ceil();
+        expectedCoreBins += coreEndBin - coreStartBin;
+        for (int globalBin = coreStartBin; globalBin < coreEndBin; globalBin++) {
+          final localBin = globalBin - grid.baseBin;
+          if (localBin >= 0 &&
+              localBin < grid.totalBins &&
+              grid.filledMask4Hz[localBin] != 0) {
+            scannedCoreBins++;
           }
-        }
-
-        for (int i = 0; i < localLen; i++) {
-          final c = localFeatCounts[i];
-          if (c > 0) {
-            final inv = 1.0 / c;
-            final base = i * senseVoiceHiddenDim;
-            for (int d = 0; d < senseVoiceHiddenDim; d++) {
-              localFeats[base + d] *= inv;
-            }
-          }
-        }
-        forwardBackwardFillRows(
-          localFeats,
-          localFeatCounts,
-          localLen,
-          senseVoiceHiddenDim,
-        );
-        forwardBackwardFillRows(
-          dspOut.localAcoustic,
-          dspOut.localAcCounts,
-          localLen,
-          acousticFeatDim,
-        );
-
-        final maxCopyBins = math.min(
-          localLen,
-          grid.totalBins - dspOut.keepStartBin,
-        );
-        if (maxCopyBins > 0) {
-          grid.feats4Hz.setRange(
-            dspOut.keepStartBin * senseVoiceHiddenDim,
-            (dspOut.keepStartBin + maxCopyBins) * senseVoiceHiddenDim,
-            localFeats,
-          );
-          grid.acoustic4Hz.setRange(
-            dspOut.keepStartBin * acousticFeatDim,
-            (dspOut.keepStartBin + maxCopyBins) * acousticFeatDim,
-            dspOut.localAcoustic,
-          );
-          grid.filledMask4Hz.fillRange(
-            dspOut.keepStartBin,
-            dspOut.keepStartBin + maxCopyBins,
-            1,
-          );
-        }
-
-        int filledBins = 0;
-        for (int b = 0; b < grid.totalBins; b++) {
-          if (grid.filledMask4Hz[b] != 0) filledBins++;
         }
         totalScannedSec = math.min(
           effectiveTotalSec,
-          filledBins * sponsorV2StepSec,
+          scannedCoreBins * sponsorV2StepSec,
         );
 
-        final isFinalPass = completedPlanIndices.length >= plans.length;
-        // 找到包含刚扫完区间的连续特征孤岛，运行轻量 Head 定位头实时刷新进度条彩条
-        final (islandB0, islandB1) = _findContiguousIsland(
-          grid.filledMask4Hz,
-          dspOut.keepStartBin,
-          math.min(grid.totalBins, dspOut.keepStartBin + maxCopyBins),
+        final incomingAll = <SbPredictedSegment>[];
+        var cursor = 0;
+        while (cursor < grid.totalBins) {
+          while (cursor < grid.totalBins && grid.filledMask4Hz[cursor] == 0) {
+            cursor++;
+          }
+          if (cursor >= grid.totalBins) break;
+          final (islandStart, islandEnd) = _findContiguousIsland(
+            grid.filledMask4Hz,
+            cursor,
+            cursor + 1,
+          );
+          if (islandEnd - islandStart > 4) {
+            incomingAll.addAll(await _predictHeadOnIsland(
+              grid: grid,
+              b0: islandStart,
+              b1: islandEnd,
+              totalDurationSec: effectiveTotalSec,
+            ));
+          }
+          cursor = math.max(cursor + 1, islandEnd);
+        }
+        if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) return;
+
+        // Keep each segment on the tile containing its midpoint. The surrounding
+        // context lets the model place boundaries accurately without duplicate output.
+        final isFinalTile = coreEndSec >= effectiveTotalSec - 1e-3;
+        final tileSegments = incomingAll.where((seg) {
+          if (seg.startSec == 0 && seg.endSec == 0) return coreStartSec == 0;
+          final mid = (seg.startSec + seg.endSec) * 0.5;
+          return mid >= coreStartSec &&
+              (mid < coreEndSec || (isFinalTile && mid <= coreEndSec));
+        }).toList();
+
+        stabilizedSegments = mergeDiscoveredSegments(
+          stabilizedSegments,
+          tileSegments,
         );
-        final islandStartSec = islandB0 * sponsorV2StepSec;
-        final islandEndSec = islandB1 * sponsorV2StepSec;
 
-        if (isFinalPass || (islandEndSec - islandStartSec) >= 110.0) {
-          final incoming = await _predictHeadOnIsland(
-            grid: grid,
-            b0: islandB0,
-            b1: islandB1,
-            totalDurationSec: effectiveTotalSec,
-          );
-          if (cancel.isCancelled || gen != _jobGeneration) return;
+        final shouldAutoSave = Pref.sbAutoSaveHit && isFinalTile;
+        final itemModels = await SbDatabase.instance.saveAiSegments(
+          bvid: bvid,
+          cid: cid,
+          durationMs: durationMs,
+          segments: stabilizedSegments,
+          persistToDb: false,
+        );
+        if (!isPlayerDisposed() && gen == _jobGeneration) {
+          onSegmentsUpdated(itemModels, isFinalTile);
+        }
+      }
 
-          stabilizedSegments = stabilizeStreamingSegments(
-            existing: stabilizedSegments,
-            incoming: incoming,
-            islandStart: islandStartSec,
-            islandEnd: islandEndSec,
-            totalDuration: effectiveTotalSec,
-            isFinalPass: isFinalPass,
-          );
-
-          final shouldAutoSave = Pref.sbAutoSaveHit && isFinalPass;
-          final itemModels = await SbDatabase.instance.saveAiSegments(
+      final coverage = expectedCoreBins == 0
+          ? 0.0
+          : scannedCoreBins / expectedCoreBins;
+      final scanComplete =
+          requestedTotalSec <= _maxSupportedVideoSec && coverage >= 0.98;
+      if (scanComplete) {
+        if (Pref.sbAutoSaveHit && stabilizedSegments.isNotEmpty) {
+          await SbDatabase.instance.saveAiSegments(
             bvid: bvid,
             cid: cid,
             durationMs: durationMs,
             segments: stabilizedSegments,
-            persistToDb: shouldAutoSave && stabilizedSegments.isNotEmpty,
+            persistToDb: true,
           );
-          if (!isPlayerDisposed() && gen == _jobGeneration) {
-            onSegmentsUpdated(itemModels, isFinalPass);
-          }
         }
+        await SbDatabase.instance.recordAiScannedVideo();
+        if (Pref.sbAutoSaveHit || stabilizedSegments.isEmpty) {
+          final modelKey = await SbModelManager.instance.activeModelKey();
+          await SbDatabase.instance.markAiScanComplete(
+            bvid: bvid,
+            cid: cid,
+            modelKey: modelKey,
+          );
+        }
+        _crashCountsByMedia.remove(mediaKey);
       }
-
-      await SbDatabase.instance.recordAiScannedVideo();
-      _crashCountsByMedia.remove(mediaKey);
       status.value = status.value.copyWith(
-        phase: SbEnginePhase.completed,
-        scannedSec: effectiveTotalSec,
+        phase: scanComplete ? SbEnginePhase.completed : SbEnginePhase.error,
+        scannedSec: totalScannedSec,
         totalSec: effectiveTotalSec,
-        detail: stabilizedSegments.isEmpty
-            ? '扫描完成：未检出恰饭广告'
-            : '扫描完成：检出 ${stabilizedSegments.length} 段标记${Pref.sbAutoSaveHit ? "（已自动落库）" : ""}',
+        detail: !scanComplete
+            ? '音轨扫描不完整（覆盖 ${(coverage * 100).toStringAsFixed(1)}%），不会标记为已完成'
+            : stabilizedSegments.isEmpty
+                ? '扫描完成：未检出恰饭广告'
+                : '扫描完成：检出 ${stabilizedSegments.length} 段标记${Pref.sbAutoSaveHit ? "（已自动落库）" : ""}',
       );
     } on CancelledException {
       // 正常切视频取消
@@ -685,6 +653,116 @@ class SbAiEngine with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _processAudioPlanIntoGrid({
+    required SbAudioStreamFetcher fetcher,
+    required SbAudioSlicePlan plan,
+    required String sessionTag,
+    required _VideoFeatureGrid grid,
+    required double totalDurationSec,
+    required double keepStartSec,
+    required double keepEndSec,
+    required SbThrottleMode throttle,
+    required int Function() getPlayheadMs,
+    required CancelToken cancel,
+    required int generation,
+    required int Function() currentGeneration,
+  }) async {
+    if (keepEndSec <= keepStartSec) return;
+    final decoded = await fetcher.fetchAndDecodeSliceToPcmFile(plan, sessionTag);
+    if (cancel.isCancelled || generation != currentGeneration()) return;
+    if (decoded == null || decoded.numSamples < fbankFrameLengthSamples) return;
+
+    final dspOut = await _runDspBatchInIsolate(
+      decoded.pcmPath,
+      _cmvn!,
+      decoded.decodeStartSec,
+      keepStartSec,
+      keepEndSec,
+    );
+    if (cancel.isCancelled || generation != currentGeneration()) return;
+
+    final localLen = dspOut.keepEndBin - dspOut.keepStartBin;
+    if (localLen <= 0 || dspOut.chunks.isEmpty) return;
+    final localFeats = Float32List(localLen * senseVoiceHiddenDim);
+    final localFeatCounts = Float32List(localLen);
+
+    for (final chunk in dspOut.chunks) {
+      if (cancel.isCancelled || generation != currentGeneration()) return;
+      final stopwatch = Stopwatch()..start();
+      final encoder = await _runEncoderChunk(chunk.feats, chunk.numFrames);
+      stopwatch.stop();
+      accumulateEncoderOutputToGrid(
+        encoderOut: encoder.encoderOut,
+        numLfrFrames: encoder.outFrames,
+        hiddenDim: encoder.hiddenDim,
+        padStartSec: chunk.padStartSec,
+        keepStartSec: chunk.keepStartSec,
+        keepEndSec: chunk.keepEndSec,
+        outAccum: localFeats,
+        outCounts: localFeatCounts,
+        totalBins: localLen,
+        stepSec: sponsorV2StepSec,
+        binOffset: dspOut.keepStartBin,
+      );
+      final playhead = getPlayheadMs() / 1000.0;
+      final lead = playhead >= keepStartSec && playhead <= keepEndSec
+          ? math.max(0.0, keepEndSec - playhead)
+          : 0.0;
+      final cooldown = _computeCooldownMs(
+        chunkSec: chunk.keepEndSec - chunk.keepStartSec,
+        elapsedMs: stopwatch.elapsedMilliseconds,
+        throttle: throttle,
+        isCatchUp: lead < 120.0,
+      );
+      if (cooldown > 0 && !cancel.isCancelled) {
+        await _interruptibleSleep(Duration(milliseconds: cooldown), cancel);
+      }
+    }
+
+    for (int i = 0; i < localLen; i++) {
+      final count = localFeatCounts[i];
+      if (count <= 0) continue;
+      final inv = 1.0 / count;
+      final base = i * senseVoiceHiddenDim;
+      for (int d = 0; d < senseVoiceHiddenDim; d++) {
+        localFeats[base + d] *= inv;
+      }
+    }
+    forwardBackwardFillRows(
+      localFeats,
+      localFeatCounts,
+      localLen,
+      senseVoiceHiddenDim,
+    );
+    forwardBackwardFillRows(
+      dspOut.localAcoustic,
+      dspOut.localAcCounts,
+      localLen,
+      acousticFeatDim,
+    );
+
+    final globalEndBin = grid.baseBin + grid.totalBins;
+    final copyStart = math.max(dspOut.keepStartBin, grid.baseBin);
+    final copyEnd = math.min(dspOut.keepEndBin, globalEndBin);
+    if (copyEnd <= copyStart) return;
+    final count = copyEnd - copyStart;
+    final sourceBin = copyStart - dspOut.keepStartBin;
+    final targetBin = copyStart - grid.baseBin;
+    grid.feats4Hz.setRange(
+      targetBin * senseVoiceHiddenDim,
+      (targetBin + count) * senseVoiceHiddenDim,
+      localFeats,
+      sourceBin * senseVoiceHiddenDim,
+    );
+    grid.acoustic4Hz.setRange(
+      targetBin * acousticFeatDim,
+      (targetBin + count) * acousticFeatDim,
+      dspOut.localAcoustic,
+      sourceBin * acousticFeatDim,
+    );
+    grid.filledMask4Hz.fillRange(targetBin, targetBin + count, 1);
+  }
+
   Future<({Float32List encoderOut, int outFrames, int hiddenDim})>
   _runEncoderChunk(Float32List feats, int numFrames) async {
     // 严格输入边界夹断（单块上限锁死在 620 LFR 帧以内，防止畸形超长输入 OOM）
@@ -693,47 +771,33 @@ class SbAiEngine with WidgetsBindingObserver {
         ? feats
         : Float32List.sublistView(feats, 0, clampedFrames * fbankLfrFeatDim);
 
-    OrtValue? speechTensor;
-    OrtValue? lenTensor;
-    Map<String, OrtValue>? outputs;
-    try {
-      speechTensor = await OrtValue.fromList(speechSlice, [
-        1,
-        clampedFrames,
-        fbankLfrFeatDim,
-      ]);
-      lenTensor = await OrtValue.fromList(
-        Int32List.fromList([clampedFrames]),
-        [1],
-      );
-      outputs = await _encoderSession!
-          .run({'speech': speechTensor, 'speech_lengths': lenTensor})
-          .timeout(_ortWatchdogTimeout);
+    final speech = SbOrtTensor.float32('speech', speechSlice, [
+      1,
+      clampedFrames,
+      fbankLfrFeatDim,
+    ]);
+    final lengths = SbOrtTensor.int32(
+      'speech_lengths',
+      Int32List.fromList([clampedFrames]),
+      [1],
+    );
+    final outputs = await _ort
+        .run(_encoderSession!, [speech, lengths])
+        .timeout(_ortWatchdogTimeout);
 
-      final encVal =
-          outputs['encoder_out'] ?? outputs[_encoderSession!.outputNames.first];
-      if (encVal == null) {
-        throw StateError('Audio encoder returned empty output');
-      }
-      final flat = await encVal.asFlattenedList();
-      final outFloats = _toFloat32List(flat);
-      final shape = encVal.shape;
-      final outFrames = shape.length >= 2 ? shape[1] : clampedFrames;
-      final hiddenDim = shape.length >= 3 ? shape[2] : senseVoiceHiddenDim;
-      return (
-        encoderOut: outFloats,
-        outFrames: outFrames,
-        hiddenDim: hiddenDim,
-      );
-    } finally {
-      await _safeDispose(speechTensor);
-      await _safeDispose(lenTensor);
-      if (outputs != null) {
-        for (final v in outputs.values) {
-          await _safeDispose(v);
-        }
-      }
+    final encVal =
+        outputs['encoder_out'] ?? outputs[_encoderSession!.outputNames.first];
+    if (encVal == null) {
+      throw StateError('Audio encoder returned empty output');
     }
+    final shape = encVal.shape;
+    final outFrames = shape.length >= 2 ? shape[1] : clampedFrames;
+    final hiddenDim = shape.length >= 3 ? shape[2] : senseVoiceHiddenDim;
+    return (
+      encoderOut: encVal.data,
+      outFrames: outFrames,
+      hiddenDim: hiddenDim,
+    );
   }
 
   Future<List<SbPredictedSegment>> _predictHeadOnIsland({
@@ -786,7 +850,7 @@ class SbAiEngine with WidgetsBindingObserver {
       );
     }
 
-    final offsetSec = startBin * sponsorV2StepSec;
+    final offsetSec = (grid.baseBin + startBin) * sponsorV2StepSec;
     final headOut = await _runSlidingWindowHead(
       feats: sliceFeats,
       acoustic: _headHasAcoustic ? sliceAcoustic : null,
@@ -976,82 +1040,34 @@ class SbAiEngine with WidgetsBindingObserver {
     );
     final mask = Float32List(numSteps)..fillRange(0, numSteps, 1.0);
 
-    OrtValue? featsTensor;
-    OrtValue? posTensor;
-    OrtValue? maskTensor;
-    OrtValue? acTensor;
-    Map<String, OrtValue>? outputs;
-    try {
-      featsTensor = await OrtValue.fromList(feats, [
-        1,
-        numSteps,
-        senseVoiceHiddenDim,
-      ]);
-      posTensor = await OrtValue.fromList(posFeats, [1, numSteps, posFeatDim]);
-      maskTensor = await OrtValue.fromList(mask, [1, numSteps]);
-      final feeds = <String, OrtValue>{
-        'feats': featsTensor,
-        'pos_feats': posTensor,
-        'mask': maskTensor,
-      };
-      if (acoustic != null && _headHasAcoustic) {
-        acTensor = await OrtValue.fromList(acoustic, [
+    final feeds = <SbOrtTensor>[
+      SbOrtTensor.float32('feats', feats, [1, numSteps, senseVoiceHiddenDim]),
+      SbOrtTensor.float32('pos_feats', posFeats, [1, numSteps, posFeatDim]),
+      SbOrtTensor.float32('mask', mask, [1, numSteps]),
+    ];
+    if (acoustic != null && _headHasAcoustic) {
+      feeds.add(
+        SbOrtTensor.float32('acoustic_feats', acoustic, [
           1,
           numSteps,
           acousticFeatDim,
-        ]);
-        feeds['acoustic_feats'] = acTensor;
-      }
-
-      outputs = await _headSession!.run(feeds).timeout(_ortWatchdogTimeout);
-      final frameVal = outputs['frame_probs'];
-      if (frameVal == null) {
-        throw StateError('Head returned no frame_probs');
-      }
-      final fp = _toFloat32List(await frameVal.asFlattenedList());
-      final bpVal = outputs['boundary_probs'];
-      final offVal = outputs['offset_preds'];
-      final vpVal = outputs['video_probs'];
-      return (
-        frameProbs: fp,
-        boundaryProbs: bpVal != null
-            ? _toFloat32List(await bpVal.asFlattenedList())
-            : null,
-        offsetPreds: offVal != null
-            ? _toFloat32List(await offVal.asFlattenedList())
-            : null,
-        videoProbs: vpVal != null
-            ? _toFloat32List(await vpVal.asFlattenedList())
-            : null,
+        ]),
       );
-    } finally {
-      await _safeDispose(featsTensor);
-      await _safeDispose(posTensor);
-      await _safeDispose(maskTensor);
-      await _safeDispose(acTensor);
-      if (outputs != null) {
-        for (final v in outputs.values) {
-          await _safeDispose(v);
-        }
-      }
     }
-  }
 
-  static Float32List _toFloat32List(List<dynamic> list) {
-    if (list is Float32List) return list;
-    final out = Float32List(list.length);
-    for (int i = 0; i < list.length; i++) {
-      final v = (list[i] as num).toDouble();
-      out[i] = v.isFinite ? v : 0.0;
+    final outputs = await _ort
+        .run(_headSession!, feeds)
+        .timeout(_ortWatchdogTimeout);
+    final frameVal = outputs['frame_probs'];
+    if (frameVal == null) {
+      throw StateError('Head returned no frame_probs');
     }
-    return out;
-  }
-
-  static Future<void> _safeDispose(OrtValue? val) async {
-    if (val == null) return;
-    try {
-      await val.dispose();
-    } catch (_) {}
+    return (
+      frameProbs: frameVal.data,
+      boundaryProbs: outputs['boundary_probs']?.data,
+      offsetPreds: outputs['offset_preds']?.data,
+      videoProbs: outputs['video_probs']?.data,
+    );
   }
 
   static (int, int) _findContiguousIsland(

@@ -47,41 +47,59 @@ class SbDatabase {
     await Directory(appSupportDirPath).create(recursive: true);
     return openDatabase(
       dbPath,
-      version: 1,
+      version: 2,
       onCreate: (db, version) async {
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS segments (
-            uuid TEXT PRIMARY KEY,
-            bvid TEXT NOT NULL,
-            cid INTEGER NOT NULL DEFAULT 0,
-            start_ms INTEGER NOT NULL,
-            end_ms INTEGER NOT NULL,
-            category INTEGER NOT NULL,
-            action_type INTEGER NOT NULL DEFAULT 0,
-            duration_ms INTEGER NOT NULL DEFAULT 0,
-            votes INTEGER NOT NULL DEFAULT 1,
-            source INTEGER NOT NULL DEFAULT 0,
-            confidence REAL,
-            created_at INTEGER NOT NULL DEFAULT 0
-          )
-        ''');
-        await db.execute(
-          'CREATE INDEX IF NOT EXISTS idx_segments_bvid ON segments(bvid)',
-        );
-        await db.execute(
-          'CREATE INDEX IF NOT EXISTS idx_segments_source ON segments(source)',
-        );
-        await db.execute('''
-          CREATE TABLE IF NOT EXISTS stats (
-            key TEXT PRIMARY KEY,
-            val REAL NOT NULL DEFAULT 0
-          )
-        ''');
-        await db.insert('stats', {'key': 'skip_count', 'val': 0});
-        await db.insert('stats', {'key': 'saved_seconds', 'val': 0});
-        await db.insert('stats', {'key': 'ai_scanned_videos', 'val': 0});
+        await _createSchema(db);
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await _createScanStateTable(db);
+        }
       },
     );
+  }
+
+  static Future<void> _createSchema(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS segments (
+        uuid TEXT PRIMARY KEY,
+        bvid TEXT NOT NULL,
+        cid INTEGER NOT NULL DEFAULT 0,
+        start_ms INTEGER NOT NULL,
+        end_ms INTEGER NOT NULL,
+        category INTEGER NOT NULL,
+        action_type INTEGER NOT NULL DEFAULT 0,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        votes INTEGER NOT NULL DEFAULT 1,
+        source INTEGER NOT NULL DEFAULT 0,
+        confidence REAL,
+        created_at INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_segments_bvid ON segments(bvid)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_segments_source ON segments(source)');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS stats (
+        key TEXT PRIMARY KEY,
+        val REAL NOT NULL DEFAULT 0
+      )
+    ''');
+    await db.insert('stats', {'key': 'skip_count', 'val': 0}, conflictAlgorithm: ConflictAlgorithm.ignore);
+    await db.insert('stats', {'key': 'saved_seconds', 'val': 0}, conflictAlgorithm: ConflictAlgorithm.ignore);
+    await db.insert('stats', {'key': 'ai_scanned_videos', 'val': 0}, conflictAlgorithm: ConflictAlgorithm.ignore);
+    await _createScanStateTable(db);
+  }
+
+  static Future<void> _createScanStateTable(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS scan_state (
+        bvid TEXT NOT NULL,
+        cid INTEGER NOT NULL,
+        model_key TEXT NOT NULL,
+        completed_at INTEGER NOT NULL,
+        PRIMARY KEY (bvid, cid, model_key)
+      )
+    ''');
   }
 
   static String normalizeBvid(String bvid) {
@@ -363,6 +381,41 @@ class SbDatabase {
         [sec, sec],
       );
     });
+  }
+
+  /// 查询指定视频的本地片段：优先匹配精确 cid 或 cid == 0 的通用标记
+  Future<bool> isAiScanComplete({
+    required String bvid,
+    required int cid,
+    required String modelKey,
+  }) async {
+    final db = await database;
+    final rows = await db.query(
+      'scan_state',
+      columns: const ['completed_at'],
+      where: 'bvid = ? AND cid = ? AND model_key = ?',
+      whereArgs: [normalizeBvid(bvid), cid, modelKey],
+      limit: 1,
+    );
+    return rows.isNotEmpty;
+  }
+
+  Future<void> markAiScanComplete({
+    required String bvid,
+    required int cid,
+    required String modelKey,
+  }) async {
+    final db = await database;
+    await db.insert(
+      'scan_state',
+      {
+        'bvid': normalizeBvid(bvid),
+        'cid': cid,
+        'model_key': modelKey,
+        'completed_at': DateTime.now().millisecondsSinceEpoch,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   Future<void> recordAiScannedVideo() async {

@@ -1,4 +1,5 @@
 import 'dart:async' show StreamSubscription, Timer, unawaited;
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 
 import 'package:PiliPlus/common/widgets/dialog/simple_dialog_option.dart';
@@ -12,6 +13,7 @@ import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
@@ -89,7 +91,18 @@ mixin BlockMixin on GetxController {
     return isUgc && blockConfig.enableSponsorBlock && _sbAudioItem != null;
   }
 
+  Future<void>? _sbQueryFuture;
+
   Future<void> querySponsorBlock({
+    required String bvid,
+    required int cid,
+  }) {
+    final future = _querySponsorBlock(bvid: bvid, cid: cid);
+    _sbQueryFuture = future;
+    return future;
+  }
+
+  Future<void> _querySponsorBlock({
     required String bvid,
     required int cid,
   }) async {
@@ -110,7 +123,7 @@ mixin BlockMixin on GetxController {
           cid: cid,
           detail: '已命中${firstSrc.badge}（共 ${response.length} 段标记）',
         );
-        handleSBData(response);
+        await handleSBData(response);
       case Error(:final code) when code != 404:
         if (kDebugMode) {
           result.toast();
@@ -121,30 +134,35 @@ mixin BlockMixin on GetxController {
   }
 
   /// 音轨解析完毕后绑定音频流，若本地库未命中则自动触发端侧 AI 流式分析（仅 UGC 点播，直播流绝不调用）
-  void attachSbAudioStream({
+  Future<void> attachSbAudioStream({
     required String bvid,
     required int cid,
     required AudioItem? audioItem,
     required String? resolvedAudioUrl,
-  }) {
+  }) async {
     _sbBvid = bvid;
     _sbCid = cid;
     _sbAudioItem = audioItem;
     _sbResolvedAudioUrl = resolvedAudioUrl;
 
-    if (!isUgc || isFileSource || !blockConfig.enableSponsorBlock) return;
+    if (!Platform.isAndroid || !isUgc || isFileSource || !blockConfig.enableSponsorBlock) return;
     if (audioItem == null ||
         resolvedAudioUrl == null ||
         resolvedAudioUrl.isEmpty) {
       return;
     }
 
-    // 稍作等待确保 querySponsorBlock 的本地 SQLite 查询已完成
-    Future<void>.delayed(const Duration(milliseconds: 80), () {
-      if (isClosed || _sbBvid != bvid || _sbCid != cid) return;
-      if (sbHitLocalDb.value || _segmentList.isNotEmpty) return;
-      _triggerAiAnalysis(forceRescan: false);
-    });
+    final query = _sbQueryFuture;
+    if (query != null) await query;
+    if (isClosed || _sbBvid != bvid || _sbCid != cid) return;
+    final modelKey = await SbModelManager.instance.activeModelKey();
+    final scanComplete = await SbDatabase.instance.isAiScanComplete(
+      bvid: bvid,
+      cid: cid,
+      modelKey: modelKey,
+    );
+    if (scanComplete) return;
+    _triggerAiAnalysis(forceRescan: false);
   }
 
   void _triggerAiAnalysis({required bool forceRescan}) {
@@ -178,10 +196,14 @@ mixin BlockMixin on GetxController {
         onSegmentsUpdated: (items, isFinal) {
           if (isClosed || _sbBvid != bvid || _sbCid != cid) return;
           // 保留用户手动打点的记录，仅替换流式 AI 段
-          final manualKeep = _rawItems
-              .where((e) => e.source == SbSegmentSource.manual.code)
+          final existingKeep = _rawItems
+              .where(
+                (e) =>
+                    e.source != SbSegmentSource.aiLive.code &&
+                    e.source != SbSegmentSource.aiCache.code,
+              )
               .toList();
-          _replaceActiveSegments([...manualKeep, ...items]);
+          _replaceActiveSegments([...existingKeep, ...items]);
         },
       ),
     );

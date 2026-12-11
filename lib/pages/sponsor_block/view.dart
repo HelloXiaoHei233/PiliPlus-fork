@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:typed_data' show Uint8List;
 
+import 'package:PiliPlus/common/widgets/dialog/dialog.dart';
 import 'package:PiliPlus/common/widgets/pair.dart';
 import 'package:PiliPlus/common/widgets/scaffold/simple_scaffold.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
@@ -222,7 +223,14 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     _busy.value = true;
     _busyStage.value = '正在校验并部署 v1-full 模型包...';
     try {
-      await SbModelManager.instance.importFullModelZip(picked.xFile.path);
+      await SbModelManager.instance.importFullModelZip(
+        picked.xFile.path,
+        onVerificationWarning: (warning) => showConfirmDialog(
+          context: context,
+          title: const Text('未验证的自定义模型'),
+          content: Text(warning),
+        ),
+      );
       await SbAiEngine.instance.unloadModels();
       await _refreshState();
       setState(() {
