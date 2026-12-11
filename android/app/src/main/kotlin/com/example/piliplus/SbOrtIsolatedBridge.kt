@@ -11,6 +11,7 @@ import android.os.IBinder
 import android.os.Message
 import android.os.Messenger
 import android.os.RemoteException
+import android.content.Context
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
@@ -92,8 +93,8 @@ object SbOrtIsolatedBridge : MethodChannel.MethodCallHandler {
         }
     }
 
-    fun register(engine: FlutterEngine) {
-        appContext = engine.applicationContext
+    fun register(engine: FlutterEngine, context: Context) {
+        appContext = context.applicationContext
         MethodChannel(engine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler(this)
     }
 
