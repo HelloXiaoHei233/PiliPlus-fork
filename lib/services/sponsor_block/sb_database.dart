@@ -345,11 +345,19 @@ class SbDatabase {
 
   Future<void> deleteVideoAiSegments(String bvid, int cid) async {
     final db = await database;
-    await db.delete(
-      'segments',
-      where: 'bvid = ? AND (cid = ? OR cid = 0) AND source = ?',
-      whereArgs: [normalizeBvid(bvid), cid, SbSegmentSource.aiCache.code],
-    );
+    final normBvid = normalizeBvid(bvid);
+    await db.transaction((txn) async {
+      await txn.delete(
+        'segments',
+        where: 'bvid = ? AND (cid = ? OR cid = 0) AND source = ?',
+        whereArgs: [normBvid, cid, SbSegmentSource.aiCache.code],
+      );
+      await txn.delete(
+        'scan_state',
+        where: 'bvid = ? AND (cid = ? OR cid = 0)',
+        whereArgs: [normBvid, cid],
+      );
+    });
   }
 
   Future<void> updateSegmentCategory(String uuid, SegmentType category) async {
@@ -497,15 +505,21 @@ class SbDatabase {
 
   Future<void> clearSegmentsBySource(int? sourceCode) async {
     final db = await database;
-    if (sourceCode == null) {
-      await db.delete('segments');
-    } else {
-      await db.delete(
-        'segments',
-        where: 'source = ?',
-        whereArgs: [sourceCode],
-      );
-    }
+    await db.transaction((txn) async {
+      if (sourceCode == null) {
+        await txn.delete('segments');
+        await txn.delete('scan_state');
+      } else {
+        await txn.delete(
+          'segments',
+          where: 'source = ?',
+          whereArgs: [sourceCode],
+        );
+        if (sourceCode == SbSegmentSource.aiCache.code) {
+          await txn.delete('scan_state');
+        }
+      }
+    });
     await db.execute('VACUUM');
   }
 }

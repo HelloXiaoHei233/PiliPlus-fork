@@ -16,15 +16,16 @@ class SegmentModel implements Comparable<SegmentModel> {
   final String uuid;
   final SegmentType segmentType;
   final (int, int) segment;
-  final SkipType skipType;
+  SkipType skipType;
   final int source;
   final double? confidence;
   bool hasSkipped = false;
 
   factory SegmentModel.fromItemModel(
     SegmentItemModel model,
-    BlockConfigMixin? config,
-  ) {
+    BlockConfigMixin? config, {
+    int? videoDurationMs,
+  }) {
     final segmentType = SegmentType.values.byName(model.category);
     final segment = (model.segment[0], model.segment[1]);
     SkipType skipType;
@@ -33,6 +34,13 @@ class SegmentModel implements Comparable<SegmentModel> {
       if (skipType != SkipType.showOnly) {
         if (segment.isEq || segment.length < config.blockLimit) {
           skipType = SkipType.showOnly;
+        } else if ((skipType == SkipType.alwaysSkip ||
+                skipType == SkipType.skipOnce) &&
+            videoDurationMs != null &&
+            videoDurationMs >= 30000 &&
+            segment.length >= (videoDurationMs * 0.75).round()) {
+          // 单段覆盖全片 75% 以上时降级为手动跳过提示，防止开播直接跳至片尾
+          skipType = SkipType.skipManually;
         }
       }
     } else {

@@ -10,7 +10,7 @@ import 'package:PiliPlus/http/browser_ua.dart';
 import 'package:PiliPlus/http/constants.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/services/multi_thread/range_downloader.dart'
-    show ByteRange, CancelToken;
+    show ByteRange, CancelToken, CancelledException;
 import 'package:PiliPlus/services/multi_thread/sidx.dart';
 import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
@@ -27,24 +27,48 @@ class SbAudioSlicePlan {
   final int index;
   final int byteStart;
   final int byteEnd;
+  final int coreByteOffsetInSlice;
+  final int? nextCoreByteOffsetInSlice;
   final double decodeStartSec;
   final double keepStartSec;
   final double keepEndSec;
+  final bool isFirst;
+  final bool isLast;
 
   const SbAudioSlicePlan({
     required this.index,
     required this.byteStart,
     required this.byteEnd,
+    required this.coreByteOffsetInSlice,
+    required this.nextCoreByteOffsetInSlice,
+    required this.decodeStartSec,
+    required this.keepStartSec,
+    required this.keepEndSec,
+    required this.isFirst,
+    required this.isLast,
+  });
+}
+
+class SbDecodedAudioSlice {
+  final Uint8List pcmBytes;
+  final int numSamples;
+  final double decodeStartSec;
+  final double keepStartSec;
+  final double keepEndSec;
+
+  const SbDecodedAudioSlice({
+    required this.pcmBytes,
+    required this.numSamples,
     required this.decodeStartSec,
     required this.keepStartSec,
     required this.keepEndSec,
   });
 }
 
-/// 音轨分片零浪费获取与 16kHz 单声道 PCM 解码器
-/// - 开启多线程加速时：直接通过 [MultiThreadProxy.openAudioTap] 零拷贝复用播放器当前无损/高码率音轨的 MediaBuffer；
-/// - 未开启多线程加速时：复用当前音轨 URL 的 `sidx` 索引按 60 秒窗口流式拉取字节范围；
-/// - Android 优先走系统硬件 `MediaExtractor + MediaCodec` 通道，其他平台自动降级到 `libmpv` PCM 输出。
+/// 音轨分片拉取与 16kHz 单声道 16-bit PCM 解码器
+/// - 开启多线程加速时：通过 [MultiThreadProxy.openAudioTap] 复用当前音轨的共享缓冲；
+/// - 未开启多线程加速或代理切换时：按 `sidx` 索引直连拉取对应字节区间；
+/// - Android 全程纯内存 `MediaDataSource + MediaCodec` 硬解，零临时文件落盘。
 class SbAudioStreamFetcher {
   final AudioItem audioItem;
   final String resolvedAudioUrl;
@@ -71,9 +95,14 @@ class SbAudioStreamFetcher {
   }) async {
     _tap = MultiThreadProxy.openAudioTap(resolvedAudioUrl);
     if (_tap != null && !_tap!.isDisposed) {
-      await _tap!.ensureLoaded();
-      _initSegmentBytes = _tap!.initSegmentBytes;
-      _sidxSegments = _tap!.sidxSegments;
+      try {
+        await _tap!.ensureLoaded();
+        _initSegmentBytes = _tap!.initSegmentBytes;
+        _sidxSegments = _tap!.sidxSegments;
+      } on CancelledException {
+        if (cancelToken.isCancelled) rethrow;
+        _tap = null;
+      }
     }
 
     if (_initSegmentBytes == null || _sidxSegments == null) {
@@ -86,7 +115,6 @@ class SbAudioStreamFetcher {
       return const [];
     }
 
-    // 剥离 initBytes 中可能混入的 sidx，保留纯净的 ftyp + moov
     _initSegmentBytes = _extractCleanFtypMoov(initBytes) ?? initBytes;
 
     final plans = <SbAudioSlicePlan>[];
@@ -107,17 +135,28 @@ class SbAudioStreamFetcher {
         coreEndIdx + overlapFragments,
       );
 
+      final isFirst = coreStartIdx == 0;
       final isLast = coreEndIdx == segments.length - 1;
+      final byteStart = segments[padStartIdx].start;
+      final coreOffset = segments[coreStartIdx].start - byteStart;
+      final nextCoreOffset = (!isLast && padEndIdx >= coreEndIdx + 1)
+          ? segments[coreEndIdx + 1].start - byteStart
+          : null;
+
       plans.add(
         SbAudioSlicePlan(
           index: planIdx++,
-          byteStart: segments[padStartIdx].start,
+          byteStart: byteStart,
           byteEnd: segments[padEndIdx].end,
+          coreByteOffsetInSlice: coreOffset,
+          nextCoreByteOffsetInSlice: nextCoreOffset,
           decodeStartSec: segments[padStartIdx].startTime,
-          keepStartSec: coreStartIdx == 0 ? 0.0 : coreStartSec,
+          keepStartSec: isFirst ? 0.0 : coreStartSec,
           keepEndSec: isLast
               ? segments[coreEndIdx].endTime + 5.0
               : segments[coreEndIdx].endTime,
+          isFirst: isFirst,
+          isLast: isLast,
         ),
       );
       cursor = coreEndIdx + 1;
@@ -133,9 +172,7 @@ class SbAudioStreamFetcher {
     final indexRange = _parseDashRange(
       base?['index_range'] ?? base?['indexRange'],
     );
-    final directUrl = resolvedAudioUrl.startsWith('http://127.0.0.1:')
-        ? (audioItem.playUrls.firstOrNull ?? '')
-        : resolvedAudioUrl;
+    final directUrl = _resolveDirectUrl();
     if (directUrl.isEmpty) return;
 
     if (initRange != null && indexRange != null) {
@@ -157,7 +194,6 @@ class SbAudioStreamFetcher {
       }
     }
 
-    // Fallback: probe first 64KB
     final probe = await _fetchDirectRange(directUrl, 0, 65535);
     final cleanInit = _extractCleanFtypMoov(probe);
     final sidxOffset = _findBoxOffset(probe, 'sidx');
@@ -171,25 +207,39 @@ class SbAudioStreamFetcher {
     }
   }
 
-  /// 获取单个 60s 窗口的 fMP4 字节并解码为 16kHz 单声道 16-bit PCM (Int16 little-endian 文件路径)
-  Future<({String pcmPath, int numSamples, double decodeStartSec})?>
-  fetchAndDecodeSliceToPcmFile(SbAudioSlicePlan plan, String sessionTag) async {
+  String _resolveDirectUrl() {
+    if (!resolvedAudioUrl.startsWith('http://127.0.0.1:')) {
+      return resolvedAudioUrl;
+    }
+    return audioItem.playUrls.firstOrNull ?? '';
+  }
+
+  /// 拉取单个 60s 窗口的 fMP4 字节并在内存中解码为 16kHz 单声道 S16LE PCM
+  Future<SbDecodedAudioSlice?> fetchAndDecodeSlice(
+    SbAudioSlicePlan plan,
+    String sessionTag,
+  ) async {
     cancelToken.throwIfCancelled();
     final initBytes = _initSegmentBytes;
     if (initBytes == null) return null;
 
-    Uint8List mediaBytes;
+    Uint8List? mediaBytes;
     final tap = _tap;
     if (tap != null && !tap.isDisposed) {
-      mediaBytes = await tap.readBytes(
-        plan.byteStart,
-        plan.byteEnd,
-        cancelToken,
-      );
-    } else {
-      final directUrl = resolvedAudioUrl.startsWith('http://127.0.0.1:')
-          ? (audioItem.playUrls.firstOrNull ?? '')
-          : resolvedAudioUrl;
+      try {
+        mediaBytes = await tap.readBytes(
+          plan.byteStart,
+          plan.byteEnd,
+          cancelToken,
+        );
+      } on CancelledException {
+        if (cancelToken.isCancelled) rethrow;
+        _tap = null;
+      }
+    }
+    if (mediaBytes == null || mediaBytes.isEmpty) {
+      final directUrl = _resolveDirectUrl();
+      if (directUrl.isEmpty) return null;
       mediaBytes = await _fetchDirectRange(
         directUrl,
         plan.byteStart,
@@ -199,19 +249,65 @@ class SbAudioStreamFetcher {
     cancelToken.throwIfCancelled();
     if (mediaBytes.isEmpty) return null;
 
-    // 读取首个 moof 的精确 tfdt 解码起始时间戳（消除 sidx 累积舍入误差）
+    // 读取各分段边界处 moof/tfdt 的精确媒体时间戳，消除 sidx 整数舍入漂移
     final timescale = _readMoovTimescale(initBytes);
-    final exactMoofSec = _readFirstMoofTfdtSec(mediaBytes, timescale);
-    final actualDecodeStart = exactMoofSec ?? plan.decodeStartSec;
+    final actualDecodeStart =
+        _readMoofTfdtSecAt(mediaBytes, 0, timescale) ?? plan.decodeStartSec;
+    final actualKeepStart = plan.isFirst
+        ? 0.0
+        : (_readMoofTfdtSecAt(
+                mediaBytes,
+                plan.coreByteOffsetInSlice,
+                timescale,
+              ) ??
+              plan.keepStartSec);
+    final actualKeepEnd = (!plan.isLast && plan.nextCoreByteOffsetInSlice != null)
+        ? (_readMoofTfdtSecAt(
+                mediaBytes,
+                plan.nextCoreByteOffsetInSlice!,
+                timescale,
+              ) ??
+              plan.keepEndSec)
+        : plan.keepEndSec;
 
+    Uint8List? pcmBytes;
+    if (Platform.isAndroid) {
+      pcmBytes = await _androidChannel.invokeMethod<Uint8List>(
+        'decodeBytesTo16kMonoPcm',
+        {
+          'initBytes': initBytes,
+          'mediaBytes': mediaBytes,
+        },
+      );
+    } else {
+      pcmBytes = await _decodeViaLibmpvFallback(
+        initBytes,
+        mediaBytes,
+        '${sessionTag}_${plan.index}',
+      );
+    }
+
+    if (pcmBytes == null || pcmBytes.length < 4) {
+      return null;
+    }
+    return SbDecodedAudioSlice(
+      pcmBytes: pcmBytes,
+      numSamples: pcmBytes.length ~/ 2,
+      decodeStartSec: actualDecodeStart,
+      keepStartSec: actualKeepStart,
+      keepEndSec: math.max(actualKeepStart, actualKeepEnd),
+    );
+  }
+
+  Future<Uint8List?> _decodeViaLibmpvFallback(
+    Uint8List initBytes,
+    Uint8List mediaBytes,
+    String tag,
+  ) async {
     final workDir = Directory(path.join(tmpDirPath, 'sb_audio_work'));
     await workDir.create(recursive: true);
-    final m4sFile = File(
-      path.join(workDir.path, '${sessionTag}_${plan.index}.m4a'),
-    );
-    final pcmFile = File(
-      path.join(workDir.path, '${sessionTag}_${plan.index}.pcm'),
-    );
+    final m4sFile = File(path.join(workDir.path, '$tag.m4a'));
+    final wavFile = File(path.join(workDir.path, '$tag.pcm'));
 
     try {
       final sink = m4sFile.openWrite();
@@ -220,94 +316,62 @@ class SbAudioStreamFetcher {
       await sink.flush();
       await sink.close();
 
-      int samples = 0;
-      if (Platform.isAndroid) {
-        final res = await _androidChannel.invokeMapMethod<String, dynamic>(
-          'decodeTo16kMonoPcm',
-          {
-            'inputPath': m4sFile.path,
-            'outputPath': pcmFile.path,
-          },
-        );
-        samples = (res?['samples'] as int?) ?? 0;
-      } else {
-        samples = await _decodeViaLibmpvFallback(m4sFile.path, pcmFile.path);
+      final mpv = NativePlayer.mpv;
+      final completer = Completer<bool>();
+      late Pointer<generated.mpv_handle> ctx;
+      bool loaded = false;
+
+      ctx = await Initializer.create(
+        mpv,
+        (event) {
+          switch (event.ref.event_id) {
+            case generated.mpv_event_id.MPV_EVENT_FILE_LOADED:
+              loaded = true;
+            case generated.mpv_event_id.MPV_EVENT_SHUTDOWN:
+              if (!completer.isCompleted) completer.complete(loaded);
+          }
+        },
+        options: {
+          'idle': 'once',
+          'vid': 'no',
+          'sid': 'no',
+          'ao': 'pcm',
+          'ao-pcm-file': wavFile.path,
+          'ao-pcm-waveheader': 'no',
+          'audio-samplerate': '16000',
+          'audio-channels': 'mono',
+          'audio-format': 's16',
+        },
+      );
+
+      final pointers = ['loadfile', m4sFile.path]
+          .map((e) => e.toNativeUtf8())
+          .toList();
+      final arr = calloc<Pointer<Uint8>>(pointers.length + 1);
+      for (int i = 0; i < pointers.length; i++) {
+        arr[i] = pointers[i];
+      }
+      mpv.mpv_command(ctx, arr);
+      calloc.free(arr);
+      pointers.forEach(calloc.free);
+
+      try {
+        await completer.future.timeout(const Duration(seconds: 20));
+      } finally {
+        Initializer.dispose(ctx);
+        mpv.mpv_terminate_destroy(ctx);
       }
 
-      if (samples <= 0 || !await pcmFile.exists()) {
-        try {
-          if (await pcmFile.exists()) await pcmFile.delete();
-        } catch (_) {}
-        return null;
-      }
-      return (
-        pcmPath: pcmFile.path,
-        numSamples: samples,
-        decodeStartSec: actualDecodeStart,
-      );
+      if (!await wavFile.exists()) return null;
+      return await wavFile.readAsBytes();
     } finally {
       try {
         if (await m4sFile.exists()) await m4sFile.delete();
       } catch (_) {}
+      try {
+        if (await wavFile.exists()) await wavFile.delete();
+      } catch (_) {}
     }
-  }
-
-  Future<int> _decodeViaLibmpvFallback(
-    String inputPath,
-    String outputPcmPath,
-  ) async {
-    final wavPath = '$outputPcmPath.wav';
-    final mpv = NativePlayer.mpv;
-    final completer = Completer<bool>();
-    late Pointer<generated.mpv_handle> ctx;
-    bool loaded = false;
-
-    ctx = await Initializer.create(
-      mpv,
-      (event) {
-        switch (event.ref.event_id) {
-          case generated.mpv_event_id.MPV_EVENT_FILE_LOADED:
-            loaded = true;
-          case generated.mpv_event_id.MPV_EVENT_SHUTDOWN:
-            if (!completer.isCompleted) completer.complete(loaded);
-        }
-      },
-      options: {
-        'idle': 'once',
-        'vid': 'no',
-        'sid': 'no',
-        'ao': 'pcm',
-        'ao-pcm-file': wavPath,
-        'ao-pcm-waveheader': 'no',
-        'audio-samplerate': '16000',
-        'audio-channels': 'mono',
-        'audio-format': 's16',
-      },
-    );
-
-    final pointers = ['loadfile', inputPath]
-        .map((e) => e.toNativeUtf8())
-        .toList();
-    final arr = calloc<Pointer<Uint8>>(pointers.length + 1);
-    for (int i = 0; i < pointers.length; i++) {
-      arr[i] = pointers[i];
-    }
-    mpv.mpv_command(ctx, arr);
-    calloc.free(arr);
-    pointers.forEach(calloc.free);
-
-    try {
-      await completer.future.timeout(const Duration(seconds: 20));
-    } finally {
-      Initializer.dispose(ctx);
-      mpv.mpv_terminate_destroy(ctx);
-    }
-
-    final wf = File(wavPath);
-    if (!await wf.exists()) return 0;
-    final len = await wf.length();
-    await wf.rename(outputPcmPath);
-    return len ~/ 2;
   }
 
   Future<Uint8List> _fetchDirectRange(String url, int start, int end) async {
@@ -316,7 +380,7 @@ class SbAudioStreamFetcher {
       ..idleTimeout = const Duration(seconds: 20)
       ..autoUncompress = false);
 
-    List<String> candidates = [
+    final candidates = <String>[
       url,
       ...audioItem.playUrls.where((u) => u != url),
     ];
@@ -335,7 +399,7 @@ class SbAudioStreamFetcher {
         cancelToken.add(abort);
         HttpClientResponse resp;
         try {
-          resp = await req.close().timeout(const Duration(seconds: 10));
+          resp = await req.close().timeout(const Duration(seconds: 12));
         } finally {
           cancelToken.remove(abort);
         }
@@ -430,11 +494,16 @@ class SbAudioStreamFetcher {
     final view = ByteData.sublistView(initBytes);
     int offset = 0;
     while (offset + 8 <= initBytes.length) {
-      int size = view.getUint32(offset);
+      final size = view.getUint32(offset);
       final type = String.fromCharCodes(initBytes, offset + 4, offset + 8);
       if (size < 8 || offset + size > initBytes.length) break;
       if (type == 'moov') {
-        final ts = _searchMdhdTimescale(initBytes, view, offset + 8, offset + size);
+        final ts = _searchMdhdTimescale(
+          initBytes,
+          view,
+          offset + 8,
+          offset + size,
+        );
         if (ts != null && ts > 0) return ts;
       }
       offset += size;
@@ -470,11 +539,22 @@ class SbAudioStreamFetcher {
     return null;
   }
 
-  static double? _readFirstMoofTfdtSec(Uint8List mediaBytes, int timescale) {
-    if (timescale <= 0) return null;
+  static double? _readMoofTfdtSecAt(
+    Uint8List mediaBytes,
+    int startOffset,
+    int timescale,
+  ) {
+    if (timescale <= 0 ||
+        startOffset < 0 ||
+        startOffset + 8 > mediaBytes.length) {
+      return null;
+    }
     final view = ByteData.sublistView(mediaBytes);
-    int off = 0;
-    while (off + 8 <= mediaBytes.length) {
+    int off = startOffset;
+    // 允许跳过分段前可能伴随的 styp / sidx / free 等短 box
+    int scannedBoxes = 0;
+    while (off + 8 <= mediaBytes.length && scannedBoxes < 4) {
+      scannedBoxes++;
       final size = view.getUint32(off);
       if (size < 8 || off + size > mediaBytes.length) break;
       final type = String.fromCharCodes(mediaBytes, off + 4, off + 8);

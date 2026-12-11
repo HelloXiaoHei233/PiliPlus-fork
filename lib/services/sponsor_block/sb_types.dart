@@ -1,12 +1,12 @@
 import 'package:PiliPlus/models/common/sponsor_block/action_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 
-/// 数据段来源标识
+/// 片段来源标识
 enum SbSegmentSource {
-  legacy(0, '历史库', '导入的社区历史标记库'),
-  aiCache(1, 'AI 缓存', '端侧 AI 自动识别并保存的记录'),
-  manual(2, '本地手动', '本地手动打点或编辑的标记'),
-  aiLive(3, 'AI 实时', '本次播放端侧 AI 实时识别（尚未落库）'),
+  legacy(0, '导入', '导入的标记数据'),
+  aiCache(1, '自动识别', '自动识别并保存的标记'),
+  manual(2, '手动', '本地手动添加或修改的标记'),
+  aiLive(3, '本次识别', '本次播放识别出的标记'),
   ;
 
   final int code;
@@ -24,15 +24,15 @@ enum SbSegmentSource {
 
 /// 模型档位
 enum SbModelTier {
-  liteV13(
+  lite(
     0,
-    'v1.3 轻量蒸馏版（内置默认）',
-    '14 层 Mixed-QAT 蒸馏权重（34.7 MiB），F1 0.9068，精确率 98.1%，低功耗高速推理',
+    '轻量模型',
+    '内置，体积小、速度快，适合日常使用',
   ),
-  fullV1(
+  full(
     1,
-    'v1-full 高精度完整版（按需下载）',
-    '70 层 SenseVoice 完整权重（175.3 MiB），峰值 F1 0.9193，适合高性能设备',
+    '完整模型',
+    '体积约 175 MB，识别精度略高，耗电与内存占用更大',
   ),
   ;
 
@@ -42,14 +42,14 @@ enum SbModelTier {
   const SbModelTier(this.code, this.title, this.subtitle);
 
   static SbModelTier fromCode(int code) =>
-      code == 1 ? SbModelTier.fullV1 : SbModelTier.liteV13;
+      code == 1 ? SbModelTier.full : SbModelTier.lite;
 }
 
-/// 端侧推理算力限制档位
+/// 本地推理速度档位
 enum SbThrottleMode {
-  full(0, '全速模式', '不限制占空比，最多使用 2 个推理线程尽快完成扫描', 2, 1.0, 0.0),
-  balanced(1, '均衡模式（推荐）', '限制最大 25% 占空比与 5x 实时速率，兼顾发热与超前跳过', 2, 0.25, 5.0),
-  eco(2, '省电静音', '单线程运行，限制 15% 占空比与 3x 实时速率，最低资源占用', 1, 0.15, 3.0),
+  full(0, '全速', '不限制占空比，尽快完成识别', 2, 1.0, 0.0),
+  balanced(1, '均衡', '平衡识别速度与设备发热', 2, 0.25, 5.0),
+  eco(2, '省电', '单线程低功耗运行，减少资源占用', 1, 0.15, 3.0),
   ;
 
   final int code;
@@ -75,21 +75,23 @@ enum SbThrottleMode {
   };
 }
 
-/// 端侧 AI 当前运行状态
+/// 本地识别运行状态
 enum SbEnginePhase {
-  idle('空闲待命'),
-  hitLocal('已命中本地库'),
-  loadingModel('正在加载端侧模型'),
-  scanning('端侧 AI 音频扫描中'),
-  paused('已暂停扫描（超前缓冲充足）'),
-  completed('端侧 AI 扫描完成'),
-  circuitBroken('已熔断降级（仅本地库）'),
-  disabled('端侧 AI 未启用'),
-  error('分析异常'),
+  idle('待命'),
+  hitLocal('已匹配本地标记'),
+  loadingModel('正在加载模型'),
+  scanning('正在识别片段'),
+  paused('已暂停识别'),
+  completed('识别完成'),
+  disabled('未开启自动识别'),
+  error('识别出错'),
   ;
 
   final String label;
   const SbEnginePhase(this.label);
+
+  bool get isActive =>
+      this == SbEnginePhase.loadingModel || this == SbEnginePhase.scanning;
 }
 
 class SbEngineStatus {
@@ -108,7 +110,7 @@ class SbEngineStatus {
     this.scannedSec = 0,
     this.totalSec = 0,
     this.detail = '',
-    this.activeTier = SbModelTier.liteV13,
+    this.activeTier = SbModelTier.lite,
   });
 
   double get progress =>
@@ -135,7 +137,7 @@ class SbEngineStatus {
   }
 }
 
-/// 离线统计数据汇总
+/// 本地统计数据汇总
 class SbLocalStats {
   final int skipCount;
   final double savedSeconds;
@@ -162,7 +164,7 @@ class SbLocalStats {
 
   String get formattedSavedTime {
     final totalSec = savedSeconds.round();
-    if (totalSec < 60) return '${totalSec}秒';
+    if (totalSec < 60) return '$totalSec秒';
     final hours = totalSec ~/ 3600;
     final minutes = (totalSec % 3600) ~/ 60;
     if (hours <= 0) return '$minutes分钟';
@@ -170,7 +172,7 @@ class SbLocalStats {
   }
 }
 
-/// 端侧 AI 解码出的原始片段
+/// 音频模型解码出的时间轴片段
 class SbPredictedSegment {
   final SegmentType category;
   final ActionType actionType;

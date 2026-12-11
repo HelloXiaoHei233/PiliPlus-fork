@@ -63,7 +63,7 @@ abstract final class SbArchiveCodec {
     );
     await tempDir.create(recursive: true);
     try {
-      onProgress?.call(0, '正在流式解析压缩包...');
+      onProgress?.call(0, '正在解析压缩包...');
       final inputStream = InputFileStream(filePath);
       final archive = ZipDecoder().decodeStream(inputStream);
       File? extractedSqlite;
@@ -110,7 +110,7 @@ abstract final class SbArchiveCodec {
         return await _importSqliteFile(extractedSqlite, onProgress: onProgress);
       }
       if (extractedCsvs.isEmpty) {
-        throw const FormatException('压缩包中未找到 sponsorTimes.csv 或有效的空降数据表');
+        throw const FormatException('压缩包中未找到有效的标记数据文件');
       }
 
       int totalImported = 0;
@@ -153,7 +153,7 @@ abstract final class SbArchiveCodec {
     File sqliteFile, {
     void Function(int processed, String stage)? onProgress,
   }) async {
-    onProgress?.call(0, '正在合并 SQLite 离线数据库...');
+    onProgress?.call(0, '正在合并本地标记数据...');
     final db = await SbDatabase.instance.database;
     final attachPath = sqliteFile.path.replaceAll("'", "''");
     await db.execute("ATTACH DATABASE '$attachPath' AS ext_db");
@@ -475,7 +475,7 @@ abstract final class SbArchiveCodec {
       }
 
       await sink.close();
-      onProgress?.call(exported, '正在压缩生成 ZIP 归档...');
+      onProgress?.call(exported, '正在生成备份压缩包...');
 
       final stats = await SbDatabase.instance.getLocalStats();
       final metaPath = path.join(workDir.path, 'metadata.json');

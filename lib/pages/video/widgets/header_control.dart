@@ -1799,24 +1799,54 @@ class HeaderControlState extends State<HeaderControl>
                     ),
                 ],
                 if (plPlayerController.enableBlock)
-                  Obx(
-                    () => videoDetailCtr.segmentProgressList.isNotEmpty
-                        ? SizedBox(
-                            width: btnWidth,
-                            height: btnHeight,
-                            child: IconButton(
-                              tooltip: '片段信息',
-                              style: btnStyle,
-                              onPressed: videoDetailCtr.showSBDetail,
-                              icon: const Icon(
-                                MdiIcons.advertisements,
-                                size: 19,
-                                color: Colors.white,
-                              ),
+                  Obx(() {
+                    if (!videoDetailCtr.showSbHeaderButton) {
+                      return const SizedBox.shrink();
+                    }
+                    final st = SbAiEngine.instance.status.value;
+                    final isScanningThis =
+                        st.bvid == videoDetailCtr.bvid &&
+                        st.cid == videoDetailCtr.cid.value &&
+                        st.phase.isActive;
+                    return SizedBox(
+                      width: btnWidth,
+                      height: btnHeight,
+                      child: IconButton(
+                        tooltip: '片段信息',
+                        style: btnStyle,
+                        onPressed: videoDetailCtr.showSBDetail,
+                        icon: Stack(
+                          clipBehavior: Clip.none,
+                          alignment: Alignment.center,
+                          children: [
+                            const Icon(
+                              MdiIcons.advertisements,
+                              size: 19,
+                              color: Colors.white,
                             ),
-                          )
-                        : const SizedBox.shrink(),
-                  ),
+                            if (isScanningThis)
+                              Positioned(
+                                right: -2,
+                                bottom: -2,
+                                child: SizedBox(
+                                  width: 7,
+                                  height: 7,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 1.4,
+                                    value:
+                                        st.phase == SbEnginePhase.scanning &&
+                                            st.progress > 0
+                                        ? st.progress
+                                        : null,
+                                    color: Colors.white,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }),
                 if (!isPortrait || isFullScreen || PlatformUtils.isDesktop) ...[
                   SizedBox(
                     width: btnWidth,

@@ -350,7 +350,7 @@ abstract final class Pref {
       _setting.get(SettingBoxKey.sbSponsorThreshold, defaultValue: 0.85);
 
   static double get sbOtherThreshold =>
-      _setting.get(SettingBoxKey.sbOtherThreshold, defaultValue: 0.85);
+      _setting.get(SettingBoxKey.sbOtherThreshold, defaultValue: 0.65);
 
   static int get sbLookaheadMinutes =>
       _setting.get(SettingBoxKey.sbLookaheadMinutes, defaultValue: 5);

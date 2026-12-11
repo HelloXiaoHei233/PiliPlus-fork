@@ -254,7 +254,7 @@ List<SbPredictedSegment> decodeSegmentsFromProbs({
   double totalDuration = 0.0,
   double stepSec = sponsorV2StepSec,
   double sponsorThreshold = 0.85,
-  double otherThreshold = 0.85,
+  double otherThreshold = 0.65,
   double gapMergeSec = 2.5,
   double videoGate = 0.25,
 }) {
@@ -681,15 +681,11 @@ List<SbPredictedSegment> decodeSegmentsFromProbs({
       final roundedEnd = (endSec * 100).round() / 100.0;
       final roundedConf = (conf * 10000).round() / 10000.0;
 
-      // >= 75% 全片恰饭保护：若单段覆盖全片 75% 以上（例如单品评测），自动降级为 full 标签提醒而不直接跳到片尾
-      final isFullVideoSpan =
-          totalDuration > 0 && (roundedEnd - roundedStart) >= totalDuration * 0.75;
-
       final emitted = SbPredictedSegment(
         category: cat,
-        actionType: isFullVideoSpan ? ActionType.full : ActionType.skip,
-        startSec: isFullVideoSpan ? 0.0 : roundedStart,
-        endSec: isFullVideoSpan ? 0.0 : roundedEnd,
+        actionType: ActionType.skip,
+        startSec: roundedStart,
+        endSec: roundedEnd,
         confidence: roundedConf,
       );
       results.add(emitted);

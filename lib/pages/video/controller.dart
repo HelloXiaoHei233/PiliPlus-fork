@@ -1036,7 +1036,7 @@ class VideoDetailController extends GetxController
       } else {
         audioUrl = '';
       }
-      if (plPlayerController.enableSponsorBlock && isUgc && !fromReset) {
+      if (plPlayerController.enableSponsorBlock && isUgc) {
         unawaited(attachSbAudioStream(
           bvid: bvid,
           cid: cid.value,

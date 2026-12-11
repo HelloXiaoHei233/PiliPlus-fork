@@ -7,6 +7,8 @@ import 'package:PiliPlus/common/widgets/scaffold/simple_scaffold.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
 import 'package:PiliPlus/pages/setting/slide_color_picker.dart';
+import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
+import 'package:PiliPlus/pages/setting/widgets/slider_dialog.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_archive_codec.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
@@ -53,6 +55,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   SbModelTier _modelTier = SbModelTier.fromCode(Pref.sbModelTier);
   SbThrottleMode _throttleMode = SbThrottleMode.fromCode(Pref.sbThrottleMode);
   double _sponsorThreshold = Pref.sbSponsorThreshold;
+  double _otherThreshold = Pref.sbOtherThreshold;
   int _lookaheadMinutes = Pref.sbLookaheadMinutes;
   bool _batteryProtect = Pref.sbBatteryProtect;
   String _mirrorPrefix = Pref.sbMirrorPrefix;
@@ -100,12 +103,12 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     if (picked == null) return;
     final filePath = picked.xFile.path;
     if (filePath.isEmpty) {
-      SmartDialog.showToast('无法读取所选文件路径');
+      SmartDialog.showToast('无法读取所选文件');
       return;
     }
 
     _busy.value = true;
-    _busyStage.value = '正在准备解析数据包...';
+    _busyStage.value = '正在准备导入数据...';
     try {
       final summary = await SbArchiveCodec.importArchiveFile(
         filePath,
@@ -114,10 +117,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
         },
       );
       await _refreshState();
-      SmartDialog.showToast(
-        '导入成功：共 ${summary.importedCount} 条'
-        '（历史 ${summary.legacyCount} / AI ${summary.aiCount} / 手动 ${summary.manualCount}）',
-      );
+      SmartDialog.showToast('已导入 ${summary.importedCount} 条标记');
     } catch (e) {
       SmartDialog.showToast('导入失败：$e');
     } finally {
@@ -132,7 +132,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   }) async {
     if (_busy.value) return;
     _busy.value = true;
-    _busyStage.value = '正在导出本地标记记录...';
+    _busyStage.value = '正在导出本地标记...';
     File? zipFile;
     try {
       zipFile = await SbArchiveCodec.exportHybridZip(
@@ -170,7 +170,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           SmartDialog.showToast('已取消保存');
           return;
         }
-        SmartDialog.showToast('已导出 ZIP 压缩包');
+        SmartDialog.showToast('导出完成');
       }
     } catch (e) {
       SmartDialog.showToast('导出失败：$e');
@@ -187,7 +187,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     if (_busy.value) return;
     _busy.value = true;
     _downloadProgress.value = 0.0;
-    _busyStage.value = '正在连接下载 v1-full (161 MiB)...';
+    _busyStage.value = '正在连接...';
     try {
       await SbModelManager.instance.downloadFullModel(
         onProgress: (received, total, stage) {
@@ -199,11 +199,12 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
       );
       await SbAiEngine.instance.unloadModels();
       await _refreshState();
+      if (!mounted) return;
       setState(() {
-        _modelTier = SbModelTier.fullV1;
+        _modelTier = SbModelTier.full;
       });
-      await _setting.put(SettingBoxKey.sbModelTier, SbModelTier.fullV1.code);
-      SmartDialog.showToast('v1-full 完整版模型下载校验完成，已切换启用');
+      await _setting.put(SettingBoxKey.sbModelTier, SbModelTier.full.code);
+      SmartDialog.showToast('完整模型下载完成，已切换启用');
     } catch (e) {
       SmartDialog.showToast('下载失败：$e');
     } finally {
@@ -221,23 +222,17 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     );
     if (picked == null || picked.xFile.path.isEmpty) return;
     _busy.value = true;
-    _busyStage.value = '正在校验并部署 v1-full 模型包...';
+    _busyStage.value = '正在校验并安装模型...';
     try {
-      await SbModelManager.instance.importFullModelZip(
-        picked.xFile.path,
-        onVerificationWarning: (warning) => showConfirmDialog(
-          context: context,
-          title: const Text('未验证的自定义模型'),
-          content: Text(warning),
-        ),
-      );
+      await SbModelManager.instance.importFullModelZip(picked.xFile.path);
       await SbAiEngine.instance.unloadModels();
       await _refreshState();
+      if (!mounted) return;
       setState(() {
-        _modelTier = SbModelTier.fullV1;
+        _modelTier = SbModelTier.full;
       });
-      await _setting.put(SettingBoxKey.sbModelTier, SbModelTier.fullV1.code);
-      SmartDialog.showToast('v1-full 模型导入成功');
+      await _setting.put(SettingBoxKey.sbModelTier, SbModelTier.full.code);
+      SmartDialog.showToast('完整模型导入成功');
     } catch (e) {
       SmartDialog.showToast('模型导入失败：$e');
     } finally {
@@ -261,7 +256,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
             children: [
               Obx(() {
                 final st = SbAiEngine.instance.status.value;
-                final loaded = SbAiEngine.instance.isModelLoaded;
+                final loaded = SbAiEngine.instance.modelLoadedRx.value;
                 return Row(
                   children: [
                     Icon(
@@ -275,7 +270,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            '端侧 AI 引擎 · ${st.phase.label}',
+                            '本地识别 · ${st.phase.label}',
                             style: const TextStyle(
                               fontSize: 14,
                               fontWeight: FontWeight.w600,
@@ -284,9 +279,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                           Text(
                             st.detail.isNotEmpty
                                 ? st.detail
-                                : (loaded
-                                      ? '模型热备中（空闲 3 分钟自动卸载）'
-                                      : '按需惰性加载（当前 0 内存占用）'),
+                                : (loaded ? '模型已就绪' : '未加载模型'),
                             style: TextStyle(fontSize: 12, color: cs.outline),
                           ),
                         ],
@@ -296,10 +289,9 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                       TextButton(
                         onPressed: () async {
                           await SbAiEngine.instance.unloadModels();
-                          setState(() {});
-                          SmartDialog.showToast('已释放端侧模型内存');
+                          SmartDialog.showToast('已卸载模型');
                         },
-                        child: const Text('释放内存'),
+                        child: const Text('卸载'),
                       ),
                   ],
                 );
@@ -311,21 +303,21 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                   children: [
                     Row(
                       children: [
-                        _statCell('累计为您节省', s.formattedSavedTime, cs),
-                        _statCell('离线跳过次数', '${s.skipCount} 次', cs),
-                        _statCell('AI 扫描新视频', '${s.aiScannedVideos} 个', cs),
+                        _statCell('节省时间', s.formattedSavedTime, cs),
+                        _statCell('跳过次数', '${s.skipCount} 次', cs),
+                        _statCell('已识别视频', '${s.aiScannedVideos} 个', cs),
                       ],
                     ),
                     const SizedBox(height: 12),
                     Row(
                       children: [
-                        _statCell('历史库片段', '${s.legacySegmentCount}', cs),
+                        _statCell('导入标记', '${s.legacySegmentCount}', cs),
                         _statCell(
-                          'AI / 手动记录',
-                          '${s.aiSavedSegmentCount} / ${s.manualSegmentCount}',
+                          '本地新增',
+                          '${s.aiSavedSegmentCount + s.manualSegmentCount}',
                           cs,
                         ),
-                        _statCell('本地库体积', _formatBytes(s.dbFileSizeBytes), cs),
+                        _statCell('数据大小', _formatBytes(s.dbFileSizeBytes), cs),
                       ],
                     ),
                   ],
@@ -413,26 +405,26 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _sectionHeader(theme, '端侧 AI 模型与算力控制'),
+        _sectionHeader(theme, '本地识别'),
         SwitchListTile(
           dense: true,
-          title: Text('启用端侧 AI 音频识别', style: titleStyle),
+          title: Text('自动识别片段', style: titleStyle),
           subtitle: Text(
-            '本地库未命中的点播视频，自动复用播放器音轨缓冲流式识别口播广告（直播流不触发）',
+            '本地无标记记录时，通过音频在本地识别广告与片头片尾',
             style: subTitleStyle,
           ),
           value: _enableAi,
           onChanged: (v) {
             setState(() => _enableAi = v);
             _setting.put(SettingBoxKey.sbEnableAi, v);
-            if (!v) SbAiEngine.instance.cancelActiveScan();
+            if (!v) SbAiEngine.instance.cancelActiveScan(clearCache: true);
           },
         ),
         SwitchListTile(
           dense: true,
-          title: Text('自动保存 AI 命中的片段', style: titleStyle),
+          title: Text('自动保存识别结果', style: titleStyle),
           subtitle: Text(
-            '扫描完成后将检出的片段自动存入本地 SQLite，下次播放 0ms 秒跳并可导出 ZIP 备份',
+            '识别完成后保存到本地记录，下次播放直接生效',
             style: subTitleStyle,
           ),
           value: _autoSaveHit,
@@ -445,15 +437,17 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           final fullOk = _fullInstalled.value;
           return ListTile(
             dense: true,
-            title: Text('模型版本选择', style: titleStyle),
+            title: Text('识别模型', style: titleStyle),
             subtitle: Text(
-              _modelTier == SbModelTier.fullV1 && !fullOk
-                  ? 'v1-full 尚未下载，当前实际运行内置 v1.3 轻量版'
+              _modelTier == SbModelTier.full && !fullOk
+                  ? '完整模型尚未安装，当前使用轻量模型'
                   : _modelTier.subtitle,
               style: subTitleStyle,
             ),
             trailing: Text(
-              _modelTier == SbModelTier.fullV1 && fullOk ? 'v1-full' : 'v1.3 内置',
+              _modelTier == SbModelTier.full && fullOk
+                  ? SbModelTier.full.title
+                  : SbModelTier.lite.title,
               style: TextStyle(fontSize: 13, color: theme.colorScheme.primary),
             ),
             onTap: () => _showModelTierDialog(theme),
@@ -461,46 +455,59 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
         }),
         ListTile(
           dense: true,
-          title: Text('运行占用与算力限制', style: titleStyle),
+          title: Text('推理速度', style: titleStyle),
           subtitle: Text(_throttleMode.subtitle, style: subTitleStyle),
           trailing: Text(
-            _throttleMode.title.split('（').first,
+            _throttleMode.title,
             style: const TextStyle(fontSize: 13),
           ),
-          onTap: () => _showThrottleDialog(theme),
+          onTap: _showThrottleDialog,
         ),
         ListTile(
           dense: true,
-          title: Text('口播识别置信度阈值', style: titleStyle),
+          title: Text('赞助广告阈值', style: titleStyle),
           subtitle: Text(
-            '默认 0.85（精确率 98.1%），调高至 0.90 更严格防误跳，调低至 0.75 提高召回率',
+            '默认 0.85，数值越高越严格',
             style: subTitleStyle,
           ),
           trailing: Text(
             _sponsorThreshold.toStringAsFixed(2),
             style: const TextStyle(fontSize: 13),
           ),
-          onTap: () => _showThresholdDialog(theme, titleStyle),
+          onTap: _showSponsorThresholdDialog,
         ),
         ListTile(
           dense: true,
-          title: Text('超前扫描缓冲上限', style: titleStyle),
+          title: Text('其他类别阈值', style: titleStyle),
           subtitle: Text(
-            _lookaheadMinutes <= 0
-                ? '不限制：一口气扫完全片音轨后卸载休眠'
-                : '领先播放进度 $_lookaheadMinutes 分钟后暂停推理，随播放推进唤醒',
+            '默认 0.65，适用于自我推广、三连互动、片头和片尾',
             style: subTitleStyle,
           ),
           trailing: Text(
-            _lookaheadMinutes <= 0 ? '全片' : '$_lookaheadMinutes 分钟',
+            _otherThreshold.toStringAsFixed(2),
             style: const TextStyle(fontSize: 13),
           ),
-          onTap: () => _showLookaheadDialog(theme),
+          onTap: _showOtherThresholdDialog,
+        ),
+        ListTile(
+          dense: true,
+          title: Text('超前扫描范围', style: titleStyle),
+          subtitle: Text(
+            _lookaheadMinutes <= 0
+                ? '一次性识别整个视频'
+                : '领先当前播放位置 $_lookaheadMinutes 分钟后暂停，随播放继续',
+            style: subTitleStyle,
+          ),
+          trailing: Text(
+            _lookaheadMinutes <= 0 ? '完整视频' : '$_lookaheadMinutes 分钟',
+            style: const TextStyle(fontSize: 13),
+          ),
+          onTap: _showLookaheadDialog,
         ),
         SwitchListTile(
           dense: true,
-          title: Text('低电量自动保护', style: titleStyle),
-          subtitle: Text('电量低于 20% 且未充电时暂停端侧 AI 后台推理', style: subTitleStyle),
+          title: Text('低电量暂停识别', style: titleStyle),
+          subtitle: Text('电量低于 20% 且未充电时暂停后台识别', style: subTitleStyle),
           value: _batteryProtect,
           onChanged: (v) {
             setState(() => _batteryProtect = v);
@@ -519,13 +526,13 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _sectionHeader(theme, '离线标记数据包管理（原生 & AI 混合兼容）'),
+        _sectionHeader(theme, '本地数据'),
         ListTile(
           dense: true,
           leading: const Icon(Icons.drive_folder_upload_outlined),
-          title: Text('导入标记压缩包 / 数据库', style: titleStyle),
+          title: Text('导入标记数据', style: titleStyle),
           subtitle: Text(
-            '支持上传原版 database.zip (sponsorTimes.csv) 或「原生+AI打码混合版」ZIP/SQLite，自动流式解析入库',
+            '支持 sponsorTimes.csv、database.zip 或导出的备份压缩包',
             style: subTitleStyle,
           ),
           onTap: _onImportArchive,
@@ -533,18 +540,21 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
         ListTile(
           dense: true,
           leading: const Icon(Icons.archive_outlined),
-          title: Text('导出离线标记为 ZIP 压缩包', style: titleStyle),
+          title: Text('导出标记数据', style: titleStyle),
           subtitle: Text(
-            '支持仅导出「AI 命中 + 手动打点增量包」或「原生 + AI 全量混合包」用于本地备份与跨机迁移',
+            '将本地标记备份为兼容 CSV 格式的压缩包',
             style: subTitleStyle,
           ),
-          onTap: () => _showExportOptionsDialog(theme),
+          onTap: _showExportOptionsDialog,
         ),
         ListTile(
           dense: true,
           leading: const Icon(Icons.cleaning_services_outlined),
-          title: Text('清理离线数据或重置统计', style: titleStyle),
-          subtitle: Text('按来源清理 AI 缓存、历史库或重置离线跳过计数', style: subTitleStyle),
+          title: Text('清理本地数据', style: titleStyle),
+          subtitle: Text(
+            '清除识别缓存、重置跳过统计或清空本地标记',
+            style: subTitleStyle,
+          ),
           onTap: () => _showCleanupDialog(theme),
         ),
       ],
@@ -557,12 +567,14 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
       builder: (ctx) => Obx(() {
         final fullOk = _fullInstalled.value;
         return AlertDialog(
-          title: const Text('端侧模型管理', style: TextStyle(fontSize: 16)),
+          title: const Text('识别模型', style: TextStyle(fontSize: 16)),
           content: RadioGroup<SbModelTier>(
-            groupValue: _modelTier,
+            groupValue: _modelTier == SbModelTier.full && fullOk
+                ? SbModelTier.full
+                : SbModelTier.lite,
             onChanged: (v) async {
               if (v == null) return;
-              if (v == SbModelTier.fullV1 && !fullOk) return;
+              if (v == SbModelTier.full && !fullOk) return;
               Get.back();
               setState(() => _modelTier = v);
               await _setting.put(SettingBoxKey.sbModelTier, v.code);
@@ -572,84 +584,86 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const RadioListTile<SbModelTier>(
+                RadioListTile<SbModelTier>(
                   contentPadding: EdgeInsets.zero,
-                  value: SbModelTier.liteV13,
+                  value: SbModelTier.lite,
                   title: Text(
-                    'v1.3 轻量蒸馏版（内置默认）',
-                    style: TextStyle(fontSize: 14),
+                    SbModelTier.lite.title,
+                    style: const TextStyle(fontSize: 14),
                   ),
                   subtitle: Text(
-                    '34.7 MiB · 14 层量化 · 5 倍速低发热，推荐日常使用',
-                    style: TextStyle(fontSize: 12),
+                    SbModelTier.lite.subtitle,
+                    style: const TextStyle(fontSize: 12),
                   ),
                 ),
                 RadioListTile<SbModelTier>(
                   contentPadding: EdgeInsets.zero,
-                  value: SbModelTier.fullV1,
+                  value: SbModelTier.full,
                   enabled: fullOk,
                   title: Text(
-                    'v1-full 完整版（${fullOk ? "已就绪" : "需下载 161 MiB"}）',
+                    fullOk
+                        ? SbModelTier.full.title
+                        : '${SbModelTier.full.title} · 未安装',
                     style: const TextStyle(fontSize: 14),
                   ),
-                  subtitle: const Text(
-                    '175.3 MiB · 70 层参考大模型 · 内存与算力开销约为轻量版 5 倍',
-                    style: TextStyle(fontSize: 12),
+                  subtitle: Text(
+                    SbModelTier.full.subtitle,
+                    style: const TextStyle(fontSize: 12),
                   ),
                 ),
-              const Divider(height: 16),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  FilledButton.tonalIcon(
-                    onPressed: () {
-                      Get.back();
-                      _onDownloadFullModel();
-                    },
-                    icon: const Icon(Icons.cloud_download_outlined, size: 16),
-                    label: Text(fullOk ? '重新下载 v1-full' : '在线下载 v1-full'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: () {
-                      Get.back();
-                      _onImportFullModelZip();
-                    },
-                    icon: const Icon(Icons.folder_zip_outlined, size: 16),
-                    label: const Text('本地导入模型 ZIP'),
-                  ),
-                  TextButton(
-                    onPressed: () {
-                      Get.back();
-                      _showMirrorDialog(theme);
-                    },
-                    child: Text(
-                      _mirrorPrefix.isEmpty ? '配置 GitHub 加速源' : '已配加速源',
-                    ),
-                  ),
-                  if (fullOk)
-                    TextButton(
-                      onPressed: () async {
+                const Divider(height: 16),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: () {
                         Get.back();
-                        await SbModelManager.instance.deleteFullModel();
-                        if (_modelTier == SbModelTier.fullV1) {
-                          setState(() => _modelTier = SbModelTier.liteV13);
-                          await _setting.put(
-                            SettingBoxKey.sbModelTier,
-                            SbModelTier.liteV13.code,
-                          );
-                        }
-                        await SbAiEngine.instance.unloadModels();
-                        await _refreshState();
-                        SmartDialog.showToast('已删除 v1-full 释放存储空间');
+                        _onDownloadFullModel();
+                      },
+                      icon: const Icon(Icons.cloud_download_outlined, size: 16),
+                      label: Text(fullOk ? '重新下载完整模型' : '下载完整模型'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: () {
+                        Get.back();
+                        _onImportFullModelZip();
+                      },
+                      icon: const Icon(Icons.folder_zip_outlined, size: 16),
+                      label: const Text('导入模型压缩包'),
+                    ),
+                    TextButton(
+                      onPressed: () {
+                        Get.back();
+                        _showMirrorDialog();
                       },
                       child: Text(
-                        '删除 v1-full',
-                        style: TextStyle(color: theme.colorScheme.error),
+                        _mirrorPrefix.isEmpty ? '下载加速地址' : '修改加速地址',
                       ),
                     ),
-                ],
-              ),
+                    if (fullOk)
+                      TextButton(
+                        onPressed: () async {
+                          Get.back();
+                          await SbModelManager.instance.deleteFullModel();
+                          if (_modelTier == SbModelTier.full) {
+                            setState(() => _modelTier = SbModelTier.lite);
+                            await _setting.put(
+                              SettingBoxKey.sbModelTier,
+                              SbModelTier.lite.code,
+                            );
+                          }
+                          await SbAiEngine.instance.unloadModels();
+                          await _refreshState();
+                          SmartDialog.showToast('已删除完整模型');
+                        },
+                        child: Text(
+                          '删除完整模型',
+                          style: TextStyle(color: theme.colorScheme.error),
+                        ),
+                      ),
+                  ],
+                ),
               ],
             ),
           ),
@@ -661,18 +675,18 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     );
   }
 
-  void _showMirrorDialog(ThemeData theme) {
+  void _showMirrorDialog() {
     _textController.text = _mirrorPrefix;
     showDialog(
       context: context,
       builder: (_) => AlertDialog(
-        title: const Text('GitHub 下载加速前缀', style: TextStyle(fontSize: 15)),
+        title: const Text('下载加速地址', style: TextStyle(fontSize: 16)),
         content: TextFormField(
           controller: _textController,
           autofocus: true,
           decoration: const InputDecoration(
-            hintText: '留空直连，或填如 https://ghfast.top/',
-            helperText: '下载后仍会强制校验官方 SHA256，防止文件被篡改',
+            hintText: '留空直连，或填写如 https://ghfast.top/',
+            helperText: '仅用于在线下载完整模型，下载完成后会校验文件完整性',
             helperMaxLines: 2,
           ),
         ),
@@ -683,7 +697,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
               setState(() => _mirrorPrefix = '');
               _setting.put(SettingBoxKey.sbMirrorPrefix, '');
             },
-            child: const Text('清空直连'),
+            child: const Text('清空'),
           ),
           TextButton(onPressed: Get.back, child: const Text('取消')),
           TextButton(
@@ -692,157 +706,101 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
               setState(() => _mirrorPrefix = _textController.text.trim());
               _setting.put(SettingBoxKey.sbMirrorPrefix, _mirrorPrefix);
             },
-            child: const Text('保存'),
+            child: const Text('确定'),
           ),
         ],
       ),
     );
   }
 
-  void _showThrottleDialog(ThemeData theme) {
-    showDialog(
+  Future<void> _showThrottleDialog() async {
+    final res = await showDialog<SbThrottleMode>(
       context: context,
-      builder: (_) => SimpleDialog(
-        title: const Text('算力与资源占用限制', style: TextStyle(fontSize: 15)),
-        children: [
-          RadioGroup<SbThrottleMode>(
-            groupValue: _throttleMode,
-            onChanged: (v) {
-              if (v == null) return;
-              Get.back();
-              setState(() => _throttleMode = v);
-              _setting.put(SettingBoxKey.sbThrottleMode, v.code);
-            },
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: SbThrottleMode.values
-                  .map(
-                    (m) => RadioListTile<SbThrottleMode>(
-                      value: m,
-                      title: Text(
-                        m.title,
-                        style: const TextStyle(fontSize: 14),
-                      ),
-                      subtitle: Text(
-                        m.subtitle,
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                    ),
-                  )
-                  .toList(),
-            ),
-          ),
+      builder: (_) => SelectDialog<SbThrottleMode>(
+        title: '推理速度',
+        value: _throttleMode,
+        values: [
+          for (final m in SbThrottleMode.values) (m, m.title),
         ],
-      ),
-    );
-  }
-
-  void _showThresholdDialog(ThemeData theme, TextStyle titleStyle) {
-    double temp = _sponsorThreshold;
-    showDialog(
-      context: context,
-      builder: (_) => StatefulBuilder(
-        builder: (context, setDialogState) => AlertDialog(
-          title: Text('口播识别置信度阈值', style: titleStyle),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                temp.toStringAsFixed(2),
-                style: const TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              Slider(
-                value: temp,
-                min: 0.60,
-                max: 0.95,
-                divisions: 35,
-                label: temp.toStringAsFixed(2),
-                onChanged: (v) => setDialogState(() => temp = v),
-              ),
-              const Text(
-                '推荐 0.85（默认平衡点）；严格模式建议 0.90',
-                style: TextStyle(fontSize: 12),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: () {
-                Get.back();
-                setState(() => _sponsorThreshold = 0.85);
-                _setting.put(SettingBoxKey.sbSponsorThreshold, 0.85);
-              },
-              child: const Text('恢复 0.85'),
-            ),
-            TextButton(onPressed: Get.back, child: const Text('取消')),
-            TextButton(
-              onPressed: () {
-                Get.back();
-                final val = double.parse(temp.toStringAsFixed(2));
-                setState(() => _sponsorThreshold = val);
-                _setting.put(SettingBoxKey.sbSponsorThreshold, val);
-              },
-              child: const Text('确定'),
-            ),
-          ],
+        subtitleBuilder: (_, _, m) => Text(
+          m.subtitle,
+          style: const TextStyle(fontSize: 12),
         ),
       ),
     );
+    if (res != null && res != _throttleMode) {
+      setState(() => _throttleMode = res);
+      await _setting.put(SettingBoxKey.sbThrottleMode, res.code);
+    }
   }
 
-  void _showLookaheadDialog(ThemeData theme) {
-    const options = [
-      (3, '超前 3 分钟（最省流量与电量）'),
-      (5, '超前 5 分钟（默认推荐）'),
-      (10, '超前 10 分钟'),
-      (0, '不限制（一次性扫描全片）'),
-    ];
-    showDialog(
+  Future<void> _showSponsorThresholdDialog() async {
+    final res = await showDialog<double>(
       context: context,
-      builder: (_) => SimpleDialog(
-        title: const Text('超前扫描缓冲窗口', style: TextStyle(fontSize: 15)),
-        children: [
-          RadioGroup<int>(
-            groupValue: _lookaheadMinutes,
-            onChanged: (v) {
-              if (v == null) return;
-              Get.back();
-              setState(() => _lookaheadMinutes = v);
-              _setting.put(SettingBoxKey.sbLookaheadMinutes, v);
-            },
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: options
-                  .map(
-                    (opt) => RadioListTile<int>(
-                      value: opt.$1,
-                      title: Text(
-                        opt.$2,
-                        style: const TextStyle(fontSize: 14),
-                      ),
-                    ),
-                  )
-                  .toList(),
-            ),
-          ),
+      builder: (_) => SliderDialog(
+        title: const Text('赞助广告阈值'),
+        value: _sponsorThreshold.clamp(0.50, 0.95),
+        min: 0.50,
+        max: 0.95,
+        divisions: 45,
+        precise: 2,
+      ),
+    );
+    if (res != null) {
+      setState(() => _sponsorThreshold = res);
+      await _setting.put(SettingBoxKey.sbSponsorThreshold, res);
+    }
+  }
+
+  Future<void> _showOtherThresholdDialog() async {
+    final res = await showDialog<double>(
+      context: context,
+      builder: (_) => SliderDialog(
+        title: const Text('其他类别阈值'),
+        value: _otherThreshold.clamp(0.50, 0.95),
+        min: 0.50,
+        max: 0.95,
+        divisions: 45,
+        precise: 2,
+      ),
+    );
+    if (res != null) {
+      setState(() => _otherThreshold = res);
+      await _setting.put(SettingBoxKey.sbOtherThreshold, res);
+    }
+  }
+
+  Future<void> _showLookaheadDialog() async {
+    final res = await showDialog<int>(
+      context: context,
+      builder: (_) => SelectDialog<int>(
+        title: '超前扫描范围',
+        value: _lookaheadMinutes,
+        values: const [
+          (3, '3 分钟'),
+          (5, '5 分钟'),
+          (10, '10 分钟'),
+          (0, '完整视频'),
         ],
       ),
     );
+    if (res != null && res != _lookaheadMinutes) {
+      setState(() => _lookaheadMinutes = res);
+      await _setting.put(SettingBoxKey.sbLookaheadMinutes, res);
+    }
   }
 
-  void _showExportOptionsDialog(ThemeData theme) {
+  void _showExportOptionsDialog() {
     showDialog(
       context: context,
       builder: (_) => SimpleDialog(
-        title: const Text('导出离线标记压缩包 (ZIP)', style: TextStyle(fontSize: 15)),
+        clipBehavior: Clip.hardEdge,
+        title: const Text('导出标记数据', style: TextStyle(fontSize: 16)),
         children: [
           ListTile(
-            leading: const Icon(Icons.auto_awesome_outlined),
-            title: const Text('仅导出 AI 命中 + 本地手动打点（保存文件）'),
-            subtitle: const Text('体积小巧，适合日常备份与多设备增量导入'),
+            leading: const Icon(Icons.bookmark_added_outlined),
+            title: const Text('仅导出本地新增标记'),
+            subtitle: const Text('包含自动识别与手动添加的标记'),
             onTap: () {
               Get.back();
               _onExportArchive(includeLegacy: false, useShare: false);
@@ -850,8 +808,8 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           ),
           ListTile(
             leading: const Icon(Icons.all_inbox_outlined),
-            title: const Text('导出「原生历史库 + AI 打码」全量混合包'),
-            subtitle: const Text('包含全部历史数据与 AI 新增标记，原生 CSV 兼容格式'),
+            title: const Text('导出全部标记'),
+            subtitle: const Text('包含导入的数据与本地新增标记'),
             onTap: () {
               Get.back();
               _onExportArchive(includeLegacy: true, useShare: false);
@@ -860,7 +818,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           if (!PlatformUtils.isDesktop)
             ListTile(
               leading: const Icon(Icons.share_outlined),
-              title: const Text('通过系统分享发送增量 ZIP 包'),
+              title: const Text('分享本地新增标记'),
               onTap: () {
                 Get.back();
                 _onExportArchive(includeLegacy: false, useShare: true);
@@ -875,39 +833,48 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     showDialog(
       context: context,
       builder: (_) => SimpleDialog(
-        title: const Text('离线数据清理', style: TextStyle(fontSize: 15)),
+        clipBehavior: Clip.hardEdge,
+        title: const Text('清理本地数据', style: TextStyle(fontSize: 16)),
         children: [
           ListTile(
-            title: const Text('仅清空 AI 自动缓存的片段'),
-            subtitle: const Text('保留导入的历史库与手动打点记录'),
+            title: const Text('清除识别缓存'),
+            subtitle: const Text('删除自动识别保存的记录，保留导入与手动标记'),
             onTap: () async {
               Get.back();
               await SbDatabase.instance.clearSegmentsBySource(
                 SbSegmentSource.aiCache.code,
               );
               await _refreshState();
-              SmartDialog.showToast('已清空 AI 缓存片段');
+              SmartDialog.showToast('已清除识别缓存');
             },
           ),
           ListTile(
-            title: const Text('重置离线跳过次数与节省时长统计'),
+            title: const Text('重置跳过统计'),
             onTap: () async {
               Get.back();
               await SbDatabase.instance.resetStats();
               await _refreshState();
-              SmartDialog.showToast('统计已重置');
+              SmartDialog.showToast('已重置跳过统计');
             },
           ),
           ListTile(
             title: Text(
-              '清空全部本地数据库（历史库 + AI + 手动）',
+              '清空全部标记数据',
               style: TextStyle(color: theme.colorScheme.error),
             ),
             onTap: () async {
               Get.back();
+              final confirmed = await showConfirmDialog(
+                context: context,
+                title: const Text('清空全部标记数据'),
+                content: const Text(
+                  '确定清空本地所有导入、自动识别和手动添加的标记数据吗？',
+                ),
+              );
+              if (!confirmed) return;
               await SbDatabase.instance.clearSegmentsBySource(null);
               await _refreshState();
-              SmartDialog.showToast('已清空全部本地空降数据');
+              SmartDialog.showToast('已清空全部标记数据');
             },
           ),
         ],
@@ -973,7 +940,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
 
   Widget _blockToastItem(TextStyle titleStyle) => SwitchListTile(
     dense: true,
-    title: Text('显示跳过提示 Toast', style: titleStyle),
+    title: Text('显示跳过提示', style: titleStyle),
     value: _blockToast,
     onChanged: (val) {
       setState(() => _blockToast = val);
@@ -983,8 +950,8 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
 
   Widget _aboutItem(TextStyle titleStyle, TextStyle subTitleStyle) => ListTile(
     dense: true,
-    title: Text('端侧音频定位模型：SponsorSkipperNet', style: titleStyle),
-    subtitle: Text(_projectUrl, style: subTitleStyle),
+    title: Text('音频识别模型', style: titleStyle),
+    subtitle: Text('SponsorSkipperNet · $_projectUrl', style: subTitleStyle),
     onTap: () => PageUtils.launchURL(_projectUrl),
   );
 
@@ -1003,7 +970,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           TextSpan(
             children: [
               const TextSpan(
-                text: 'Color Picker ',
+                text: '颜色选择 ',
                 style: TextStyle(fontSize: 15),
               ),
               WidgetSpan(
@@ -1064,10 +1031,10 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
 
     return SimpleScaffold(
       appBar: AppBar(
-        title: const Text('空降助手（离线 & 端侧 AI）'),
+        title: const Text('空降助手'),
         actions: [
           IconButton(
-            tooltip: '刷新统计',
+            tooltip: '刷新',
             onPressed: _refreshState,
             icon: const Icon(Icons.refresh),
           ),
@@ -1089,7 +1056,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           ),
           dividerL,
           SliverToBoxAdapter(
-            child: _sectionHeader(theme, '跳过策略与片段分类规则'),
+            child: _sectionHeader(theme, '跳过规则'),
           ),
           SliverToBoxAdapter(
             child: _blockLimitItem(theme, titleStyle, subTitleStyle),
@@ -1120,14 +1087,6 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     int index,
     Pair<SegmentType, SkipType> item,
   ) {
-    final isAiSupported = const {
-      SegmentType.sponsor,
-      SegmentType.selfpromo,
-      SegmentType.interaction,
-      SegmentType.intro,
-      SegmentType.outro,
-    }.contains(item.first);
-
     return Builder(
       builder: (context) {
         final Color color = _blockColor[index];
@@ -1159,15 +1118,6 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                         text: ' ${item.first.title}',
                         style: const TextStyle(fontSize: 14, height: 1),
                       ),
-                      if (isAiSupported)
-                        TextSpan(
-                          text: ' [AI]',
-                          style: TextStyle(
-                            fontSize: 11,
-                            color: theme.colorScheme.primary,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
                     ],
                   ),
                 ),
