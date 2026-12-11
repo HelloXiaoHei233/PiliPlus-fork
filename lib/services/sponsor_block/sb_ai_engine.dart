@@ -486,13 +486,16 @@ class SbAiEngine with WidgetsBindingObserver {
           : math.max(1.0, plans.last.keepEndSec - 5.0);
       final totalBins = math.max(1, (effectiveTotalSec * sponsorV2Hz).ceil());
 
-      var cache = _activeCache;
-      if (forceRescan ||
-          cache == null ||
-          cache.bvid != bvid ||
-          cache.cid != cid ||
-          cache.modelKey != modelKey ||
-          (cache.totalBins - totalBins).abs() > 8) {
+      final existing = _activeCache;
+      final _MediaFeatureCache cache;
+      if (!forceRescan &&
+          existing != null &&
+          existing.bvid == bvid &&
+          existing.cid == cid &&
+          existing.modelKey == modelKey &&
+          (existing.totalBins - totalBins).abs() <= 8) {
+        cache = existing;
+      } else {
         cache = _MediaFeatureCache(
           bvid: bvid,
           cid: cid,
@@ -523,7 +526,7 @@ class SbAiEngine with WidgetsBindingObserver {
           bvid: bvid,
           cid: cid,
           durationMs: durationMs,
-          segments: cache!.stabilizedSegments,
+          segments: cache.stabilizedSegments,
           persistToDb: false,
         );
         if (!isPlayerDisposed() &&
@@ -540,7 +543,7 @@ class SbAiEngine with WidgetsBindingObserver {
         if (isFinalPass) {
           final allIncoming = <SbPredictedSegment>[];
           int cursor = 0;
-          while (cursor < cache!.totalBins) {
+          while (cursor < cache.totalBins) {
             while (cursor < cache.totalBins &&
                 cache.filledMask4Hz[cursor] == 0) {
               cursor++;
@@ -580,7 +583,7 @@ class SbAiEngine with WidgetsBindingObserver {
         final seed = lastWrittenRange;
         if (seed == null) return;
         final (b0, b1) = _findContiguousIsland(
-          cache!.filledMask4Hz,
+          cache.filledMask4Hz,
           seed.$1,
           seed.$2,
         );

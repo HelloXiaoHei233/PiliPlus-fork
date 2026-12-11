@@ -333,6 +333,7 @@ mixin BlockMixin on GetxController {
         _rawItems.addAll(list);
         Future<void>? future;
         final duration = list.first.videoDuration ?? timeLength!;
+        final durationMs = duration.round();
         final models = list
             .where(
               (item) =>
@@ -343,13 +344,13 @@ mixin BlockMixin on GetxController {
               (item) => SegmentModel.fromItemModel(
                 item,
                 isBlock ? blockConfig : null,
-                videoDurationMs: duration,
+                videoDurationMs: durationMs,
               ),
             )
             .toList();
 
         // 连续跳过跨度 >= 75% 总时长时，降级为手动跳过提示，防止直接跳至片尾
-        if (isBlock && duration >= 30000 && models.isNotEmpty) {
+        if (isBlock && durationMs >= 30000 && models.isNotEmpty) {
           final sorted = [...models]..sort();
           int i = 0;
           while (i < sorted.length) {
@@ -375,7 +376,7 @@ mixin BlockMixin on GetxController {
                 break;
               }
             }
-            if (chainEnd - chainStart >= (duration * 0.75).round()) {
+            if (chainEnd - chainStart >= (durationMs * 0.75).round()) {
               for (int k = i; k < j; k++) {
                 sorted[k].skipType = SkipType.skipManually;
               }
