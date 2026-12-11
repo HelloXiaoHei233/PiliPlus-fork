@@ -586,7 +586,8 @@ class VideoDetailController extends GetxController
   int get currPosInMilliseconds =>
       defaultST?.inMilliseconds ?? plPlayerController.positionInMilliseconds;
   @override
-  Future<void> seekTo(Duration duration) => plPlayerController.seekTo(duration);
+  Future<void> seekTo(Duration duration, {bool isSeek = true}) =>
+      plPlayerController.seekTo(duration);
 
   @override
   Widget buildItem(Object item, Animation<double> animation) {
