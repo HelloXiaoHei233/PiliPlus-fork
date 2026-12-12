@@ -16,7 +16,6 @@ class SbResults extends StatelessWidget {
 
   String _source(List<SegmentModel> items, SbEngineStatus st) {
     if (items.isEmpty) {
-      if (st.phase == SbEnginePhase.completed) return '已识别，无广告片段';
       return st.phase.isActive || st.phase == SbEnginePhase.paused
           ? '本次音频识别'
           : '';
@@ -56,9 +55,9 @@ class SbResults extends StatelessWidget {
               padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 18),
               child: Text(
                 scanning
-                    ? '正在通过音频检测片段，检出后将在此处实时列出'
+                    ? '检出后将实时显示'
                     : st.phase == SbEnginePhase.completed
-                    ? '当前视频未检出广告或片头片尾片段'
+                    ? '未检测到有效片段'
                     : '暂无片段',
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodyMedium?.copyWith(

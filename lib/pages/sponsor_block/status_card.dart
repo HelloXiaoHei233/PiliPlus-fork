@@ -23,8 +23,8 @@ class SbDownloadIndicator extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  progress.text,
-                  style: Theme.of(context).textTheme.bodySmall,
+                  progress.title,
+                  style: Theme.of(context).textTheme.titleSmall,
                 ),
               ),
               if (progress.canCancel)
@@ -34,7 +34,9 @@ class SbDownloadIndicator extends StatelessWidget {
                 ),
             ],
           ),
-          const SizedBox(height: 4),
+          if (progress.stats case final stats?)
+            Text(stats, style: Theme.of(context).textTheme.bodySmall),
+          const SizedBox(height: 6),
           LinearProgressIndicator(value: progress.fraction),
         ],
       ),
@@ -127,7 +129,6 @@ class SbStatusCard extends StatelessWidget {
             Obx(() {
               final engine = SbAiEngine.instance;
               final loaded = engine.modelLoadedRx.value;
-              final phase = engine.status.value.phase;
               final tier =
                   engine.loadedTier ?? SbModelTier.fromCode(Pref.sbModelTier);
               final minutes = Pref.sbLookaheadMinutes;
@@ -175,19 +176,6 @@ class SbStatusCard extends StatelessWidget {
                           ),
                         ),
                       ),
-                      if (loaded &&
-                          !phase.isActive &&
-                          !engine.hasActiveScan) ...[
-                        const Spacer(),
-                        TextButton(
-                          style: TextButton.styleFrom(
-                            visualDensity: VisualDensity.compact,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                          onPressed: engine.unloadModels,
-                          child: const Text('卸载模型'),
-                        ),
-                      ],
                     ],
                   ),
                   const SizedBox(height: 5),

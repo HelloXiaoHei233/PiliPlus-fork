@@ -246,7 +246,6 @@ mixin BlockMixin on GetxController {
           phase: SbEnginePhase.completed,
           bvid: bvid,
           cid: cid,
-          detail: '已识别，未发现广告或片头片尾',
         );
         return;
       }

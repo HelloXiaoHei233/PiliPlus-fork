@@ -17,7 +17,12 @@ import 'package:flutter/services.dart' show PlatformException, rootBundle;
 import 'package:get/get.dart' show Rxn;
 import 'package:path/path.dart' as path;
 
-typedef SbDownloadProgress = ({String text, double? fraction, bool canCancel});
+typedef SbDownloadProgress = ({
+  String title,
+  String? stats,
+  double? fraction,
+  bool canCancel,
+});
 
 class SbModelPaths {
   final SbModelTier tier;
@@ -175,7 +180,12 @@ class SbModelManager {
   /// 官方包校验发布摘要；自定义链接与本地 ZIP 使用相同的兼容性检查。
   Future<bool> downloadFullModel({String? customUrl}) async {
     if (isDownloading) return false;
-    download.value = (text: '正在连接', fraction: null, canCancel: true);
+    download.value = (
+      title: '正在连接',
+      stats: null,
+      fraction: null,
+      canCancel: true,
+    );
     final token = _downloadCancelToken = CancelToken();
     final tmpZip = File(
       path.join(
@@ -219,7 +229,8 @@ class SbModelManager {
               ? '${mb(received)} MB'
               : '${(fraction * 100).toStringAsFixed(1)}% · ${mb(received)} / ${mb(total)} MB';
           download.value = (
-            text: '正在下载$name $size · $rate',
+            title: '正在下载$name',
+            stats: '$size · $rate',
             fraction: fraction,
             canCancel: !complete,
           );
@@ -227,7 +238,12 @@ class SbModelManager {
       );
 
       if (token.isCancelled) return false;
-      download.value = (text: '正在校验文件', fraction: null, canCancel: false);
+      download.value = (
+        title: '正在校验文件',
+        stats: null,
+        fraction: null,
+        canCancel: false,
+      );
       if (customUrl == null) {
         final digest = await sha256.bind(tmpZip.openRead()).first;
         if (digest.toString().toLowerCase() != v1FullExpectedSha256) {
@@ -235,7 +251,12 @@ class SbModelManager {
         }
       }
 
-      download.value = (text: '正在安装模型', fraction: null, canCancel: false);
+      download.value = (
+        title: '正在安装模型',
+        stats: null,
+        fraction: null,
+        canCancel: false,
+      );
       await importFullModelZip(tmpZip.path, custom: customUrl != null);
       return true;
     } on DioException catch (e) {

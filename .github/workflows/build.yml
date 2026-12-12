@@ -101,10 +101,32 @@ jobs:
               if: ${{ github.event_name == 'workflow_dispatch' }}
               run: flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json --no-pub
 
-            - name: Flutter Build Dev Apk
+            - name: Flutter Build PR Apk
               if: ${{ github.event_name == 'pull_request' }}
+              shell: pwsh
+              env:
+                  PR_HEAD: ${{ github.event.pull_request.head.sha }}
+                  SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
               run: |
-                  flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json --android-project-arg dev=1 --no-pub
+                  $ErrorActionPreference = 'Stop'
+                  $subject = git log -1 --format=%s $env:PR_HEAD
+                  if ($LASTEXITCODE -ne 0) { throw 'Cannot read PR head' }
+
+                  # Same-repo builds can opt into the regular app ID without release keys.
+                  $devArgs = @('--android-project-arg', 'dev=1')
+                  $expectedId = 'com.example.piliplus.dev'
+                  if ($env:SAME_REPO -eq 'true' -and $subject.Contains('[non-dev]')) {
+                      $devArgs = @()
+                      $expectedId = 'com.example.piliplus'
+                  }
+                  flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json @devArgs --no-pub
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+                  $aapt = Get-ChildItem "$env:ANDROID_HOME/build-tools/*/aapt2" | Sort-Object FullName -Descending | Select-Object -First 1
+                  $apk = 'build/app/outputs/flutter-apk/app-arm64-v8a-release.apk'
+                  $appId = & $aapt.FullName dump packagename $apk
+                  if ($appId -ne $expectedId) { throw "Expected $expectedId, got $appId" }
+                  "Android arm64-v8a: $appId" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
 
             - name: Rename
               run: |

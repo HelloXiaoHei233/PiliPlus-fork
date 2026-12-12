@@ -864,9 +864,11 @@ class SbAiEngine with WidgetsBindingObserver {
         phase: coverage >= 0.90 ? SbEnginePhase.completed : SbEnginePhase.error,
         scannedSec: coverage >= 0.90 ? effectiveTotalSec : finishedScannedSec,
         totalSec: effectiveTotalSec,
-        detail: coverage < 0.90 ? '部分音频读取失败，请重新识别' : finalSegments.isEmpty
-            ? '识别完成，未发现广告或片头片尾'
-            : '识别完成，发现 ${finalSegments.length} 个片段',
+        detail: coverage < 0.90
+            ? '部分音频读取失败，请重新识别'
+            : finalSegments.isEmpty
+            ? ''
+            : '发现 ${finalSegments.length} 个片段',
       );
     } on CancelledException {
       if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) return;

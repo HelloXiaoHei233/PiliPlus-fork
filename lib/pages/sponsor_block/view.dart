@@ -271,9 +271,9 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                       TextButton(
                         onPressed: () async {
                           await SbAiEngine.instance.unloadModels();
-                          SmartDialog.showToast('已卸载模型');
+                          SmartDialog.showToast('模型已关停');
                         },
-                        child: const Text('卸载'),
+                        child: const Text('关停'),
                       ),
                   ],
                 );
