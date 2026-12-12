@@ -16,6 +16,7 @@ import 'package:PiliPlus/pages/home/controller.dart';
 import 'package:PiliPlus/pages/setting/models/model.dart';
 import 'package:PiliPlus/pages/setting/widgets/slider_dialog.dart';
 import 'package:PiliPlus/services/download/download_service.dart';
+import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/android/bindings.g.dart';
 import 'package:PiliPlus/utils/desktop/window_controller.dart';
@@ -70,6 +71,9 @@ List<SettingsModel> get extraSettings => [
     switchModel: SwitchModel.split(
       defaultVal: false,
       setKey: SettingBoxKey.enableSponsorBlock,
+      onChanged: (value) async {
+        if (value && Platform.isAndroid) await MultiThreadProxy.start();
+      },
       onTap: (context) => Get.toNamed('/sponsorBlock'),
     ),
   ),

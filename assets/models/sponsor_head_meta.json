@@ -1,0 +1,76 @@
+{
+  "model_version": "v1.4",
+  "arch": "v2",
+  "trained_at": "2026-12-11T03:20:00Z",
+  "epoch": "v1.4_wise_50_50",
+  "categories": [
+    "sponsor",
+    "selfpromo",
+    "interaction",
+    "intro",
+    "outro"
+  ],
+  "in_dim": 512,
+  "acoustic_dim": 8,
+  "pos_dim": 3,
+  "step_sec": 0.25,
+  "hz": 4.0,
+  "recommended_threshold": 0.85,
+  "frame_temp": 2.0,
+  "weight_format": "matmul_nbits_q4_b32_heads_q8_b64_sym",
+  "encoder_quantization": "matmul_nbits_q4_b64_tp_q8_b128_sym",
+  "val_metrics": {
+    "val_videos": 1249,
+    "sponsor_pr_auc": 0.9418,
+    "best_f1_iou05": {
+      "threshold": 0.92,
+      "f1": 0.918
+    },
+    "at_default_085_iou05": {
+      "threshold": 0.85,
+      "precision": 0.9858,
+      "recall": 0.8527,
+      "f1": 0.9144,
+      "mean_iou": 0.9389,
+      "start_mae": 3.3,
+      "start_med_abs": 1.35,
+      "end_mae": 0.81,
+      "ad_free_fpr": 0.0085,
+      "hard_neg_fpr": 0.0
+    },
+    "at_080_iou05": {
+      "threshold": 0.8,
+      "precision": 0.9753,
+      "recall": 0.8608,
+      "f1": 0.9145,
+      "ad_free_fpr": 0.0186
+    }
+  },
+  "best_report": {
+    "val_videos": 1249,
+    "sponsor_pr_auc": 0.9418,
+    "best_f1_iou05": {
+      "threshold": 0.92,
+      "f1": 0.918
+    },
+    "at_default_085_iou05": {
+      "threshold": 0.85,
+      "precision": 0.9858,
+      "recall": 0.8527,
+      "f1": 0.9144,
+      "mean_iou": 0.9389,
+      "start_mae": 3.3,
+      "start_med_abs": 1.35,
+      "end_mae": 0.81,
+      "ad_free_fpr": 0.0085,
+      "hard_neg_fpr": 0.0
+    },
+    "at_080_iou05": {
+      "threshold": 0.8,
+      "precision": 0.9753,
+      "recall": 0.8608,
+      "f1": 0.9145,
+      "ad_free_fpr": 0.0186
+    }
+  }
+}

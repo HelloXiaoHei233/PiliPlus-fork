@@ -1,0 +1,366 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:PiliPlus/http/init.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_fbank.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_ort_client.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
+import 'package:PiliPlus/utils/accounts/account.dart' show NoAccount;
+import 'package:PiliPlus/utils/path_utils.dart';
+import 'package:PiliPlus/utils/storage_pref.dart';
+import 'package:archive/archive_io.dart';
+import 'package:crypto/crypto.dart';
+import 'package:dio/dio.dart';
+import 'package:flutter/services.dart' show PlatformException, rootBundle;
+import 'package:get/get.dart' show Rxn;
+import 'package:path/path.dart' as path;
+
+typedef SbDownloadProgress = ({String text, double? fraction, bool canCancel});
+
+class SbModelPaths {
+  final SbModelTier tier;
+  final String encoderPath;
+  final String headPath;
+  final String cmvnPath;
+  final String? metaPath;
+
+  const SbModelPaths({
+    required this.tier,
+    required this.encoderPath,
+    required this.headPath,
+    required this.cmvnPath,
+    this.metaPath,
+  });
+}
+
+/// 本地模型权重管理（内置轻量模型 v1.4 + 按需下载或本地导入完整模型）
+class SbModelManager {
+  SbModelManager._();
+  static final SbModelManager instance = SbModelManager._();
+
+  static const String v1FullDownloadUrl =
+      'https://github.com/std-microblock/SponsorSkipperNet/releases/download/v1.4.0/sponsorskippernet-models-v1-full-1.4.0.zip';
+  static const String v1FullExpectedSha256 =
+      '6b5a0b0552a381548d3b3d03d76f89fa456089c90dd91415b8c10b893e1ee584';
+
+  static const List<String> _requiredFiles = [
+    'sensevoice_encoder.onnx',
+    'sponsor_head.onnx',
+    'sensevoice_cmvn.json',
+  ];
+
+  String get _modelsRootDir => path.join(appSupportDirPath, 'sb_models');
+  String get liteDir => path.join(_modelsRootDir, 'v1.4_builtin');
+  String get _legacyLiteDir => path.join(_modelsRootDir, 'v1.3_builtin');
+  String get fullDir => path.join(_modelsRootDir, 'v1_full');
+
+  CancelToken? _downloadCancelToken;
+  final download = Rxn<SbDownloadProgress>();
+  bool get isDownloading => download.value != null;
+
+  late final Future<SbModelInfo> builtinInfo = rootBundle
+      .loadString('assets/models/sponsor_head_meta.json')
+      .then((text) => SbModelInfo.fromMetadata(text, lite: true));
+
+  File get _customMarker => File(path.join(fullDir, 'custom.id'));
+
+  Future<SbModelInfo?>? _installed;
+  Future<SbModelInfo?> installedInfo() => _installed ??= _readInstalledInfo();
+
+  Future<SbModelInfo?> _readInstalledInfo() async {
+    if (!await isFullModelInstalled()) return null;
+    final meta = File(path.join(fullDir, 'sponsor_head_meta.json'));
+    final custom = await _customMarker.exists();
+    String? text;
+    if (await meta.exists()) {
+      text = utf8.decode(await meta.readAsBytes(), allowMalformed: true);
+    }
+    return SbModelInfo.fromMetadata(text, lite: false, custom: custom);
+  }
+
+  /// 检查完整模型是否已安装就绪
+  Future<bool> isFullModelInstalled() async {
+    for (final name in _requiredFiles) {
+      final f = File(path.join(fullDir, name));
+      if (!await f.exists() || await f.length() == 0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// 获取当前选定档位的模型文件路径；完整模型未安装时自动回退到内置轻量模型
+  Future<SbModelPaths> resolveActiveModelPaths() async {
+    final preferred = SbModelTier.fromCode(Pref.sbModelTier);
+    if (preferred == SbModelTier.full && await isFullModelInstalled()) {
+      final metaFile = File(path.join(fullDir, 'sponsor_head_meta.json'));
+      return SbModelPaths(
+        tier: SbModelTier.full,
+        encoderPath: path.join(fullDir, 'sensevoice_encoder.onnx'),
+        headPath: path.join(fullDir, 'sponsor_head.onnx'),
+        cmvnPath: path.join(fullDir, 'sensevoice_cmvn.json'),
+        metaPath: await metaFile.exists() ? metaFile.path : null,
+      );
+    }
+
+    await _ensureBuiltinLiteExtracted();
+    return SbModelPaths(
+      tier: SbModelTier.lite,
+      encoderPath: path.join(liteDir, 'sensevoice_encoder.onnx'),
+      headPath: path.join(liteDir, 'sponsor_head.onnx'),
+      cmvnPath: path.join(liteDir, 'sensevoice_cmvn.json'),
+      metaPath: path.join(liteDir, 'sponsor_head_meta.json'),
+    );
+  }
+
+  Future<String> activeModelKey() async {
+    final paths = await resolveActiveModelPaths();
+    // 同尺寸的不同自定义权重不能复用特征、会话或已扫描状态。
+    if (paths.tier == SbModelTier.full && await _customMarker.exists()) {
+      return 'custom:${await _customMarker.readAsString()}';
+    }
+    final encLen = await File(paths.encoderPath).length();
+    final headLen = await File(paths.headPath).length();
+    return '${paths.tier.name}:$encLen:$headLen';
+  }
+
+  Future<void> _ensureBuiltinLiteExtracted() async {
+    final oldDir = Directory(_legacyLiteDir);
+    if (await oldDir.exists()) {
+      try {
+        await oldDir.delete(recursive: true);
+      } catch (_) {}
+    }
+
+    await Directory(liteDir).create(recursive: true);
+    const assetFiles = [
+      'sensevoice_encoder.onnx',
+      'sponsor_head.onnx',
+      'sensevoice_cmvn.json',
+      'sponsor_head_meta.json',
+    ];
+    for (final name in assetFiles) {
+      final dst = File(path.join(liteDir, name));
+      if (await dst.exists() && await dst.length() > 512) {
+        continue;
+      }
+      final data = await rootBundle.load('assets/models/$name');
+      final bytes = data.buffer.asUint8List(
+        data.offsetInBytes,
+        data.lengthInBytes,
+      );
+      final tmp = File('${dst.path}.tmp');
+      await tmp.writeAsBytes(bytes, flush: true);
+      if (await dst.exists()) {
+        await dst.delete();
+      }
+      await tmp.rename(dst.path);
+    }
+  }
+
+  String resolveFullDownloadUrl() {
+    final mirror = Pref.sbMirrorPrefix.trim();
+    if (mirror.isEmpty) return v1FullDownloadUrl;
+    final prefix = mirror.endsWith('/') ? mirror : '$mirror/';
+    return '$prefix$v1FullDownloadUrl';
+  }
+
+  void cancelDownload() {
+    if (download.value?.canCancel == true)
+      _downloadCancelToken?.cancel('已取消下载');
+  }
+
+  /// 官方包校验发布摘要；自定义链接与本地 ZIP 使用相同的兼容性检查。
+  Future<bool> downloadFullModel({String? customUrl}) async {
+    if (isDownloading) return false;
+    download.value = (text: '正在连接', fraction: null, canCancel: true);
+    final token = _downloadCancelToken = CancelToken();
+    final tmpZip = File(
+      path.join(
+        tmpDirPath,
+        'sb_v1_full_${DateTime.now().millisecondsSinceEpoch}.zip',
+      ),
+    );
+    try {
+      await tmpZip.parent.create(recursive: true);
+      final url = customUrl ?? resolveFullDownloadUrl();
+      final name = customUrl == null ? '完整模型' : '自定义模型';
+      final sample = Stopwatch()..start();
+      int lastReceived = 0;
+      double speed = 0;
+      await Request.dio.download(
+        url,
+        tmpZip.path,
+        cancelToken: token,
+        options: Options(
+          extra: {'account': const NoAccount()},
+          receiveTimeout: const Duration(minutes: 20),
+          followRedirects: true,
+        ),
+        onReceiveProgress: (received, total) {
+          final ms = sample.elapsedMilliseconds;
+          final complete = total > 0 && received >= total;
+          if (!complete && ms < 300) return;
+          if (ms > 0 && received > lastReceived) {
+            speed = (received - lastReceived) * 1000 / ms;
+          }
+          sample.reset();
+          lastReceived = received;
+          String mb(num bytes) => (bytes / (1024 * 1024)).toStringAsFixed(1);
+          final rate = speed >= 1024 * 1024
+              ? '${mb(speed)} MB/s'
+              : '${(speed / 1024).round()} KB/s';
+          final fraction = total > 0
+              ? (received / total).clamp(0.0, 1.0)
+              : null;
+          final size = fraction == null
+              ? '${mb(received)} MB'
+              : '${(fraction * 100).toStringAsFixed(1)}% · ${mb(received)} / ${mb(total)} MB';
+          download.value = (
+            text: '正在下载$name $size · $rate',
+            fraction: fraction,
+            canCancel: !complete,
+          );
+        },
+      );
+
+      if (token.isCancelled) return false;
+      download.value = (text: '正在校验文件', fraction: null, canCancel: false);
+      if (customUrl == null) {
+        final digest = await sha256.bind(tmpZip.openRead()).first;
+        if (digest.toString().toLowerCase() != v1FullExpectedSha256) {
+          throw const FormatException('完整模型文件校验未通过，请重新下载');
+        }
+      }
+
+      download.value = (text: '正在安装模型', fraction: null, canCancel: false);
+      await importFullModelZip(tmpZip.path, custom: customUrl != null);
+      return true;
+    } on DioException catch (e) {
+      if (CancelToken.isCancel(e)) return false;
+      rethrow;
+    } finally {
+      _downloadCancelToken = null;
+      download.value = null;
+      try {
+        if (await tmpZip.exists()) await tmpZip.delete();
+      } catch (_) {}
+    }
+  }
+
+  /// 从本地 ZIP 压缩包导入模型，校验必要文件与模型输入输出签名
+  Future<void> importFullModelZip(String zipPath, {bool custom = true}) async {
+    final zipFile = File(zipPath);
+    if (!await zipFile.exists()) {
+      throw FileSystemException('模型压缩包不存在', zipPath);
+    }
+
+    final stagingDir = Directory('${fullDir}_staging');
+    if (await stagingDir.exists()) {
+      await stagingDir.delete(recursive: true);
+    }
+    await stagingDir.create(recursive: true);
+
+    try {
+      final inStream = InputFileStream(zipPath);
+      try {
+        final archive = ZipDecoder().decodeStream(inStream);
+        for (final entry in archive) {
+          if (!entry.isFile) continue;
+          final base = path.basename(entry.name);
+          if (_requiredFiles.contains(base) ||
+              base == 'sponsor_head_meta.json') {
+            final outStream = OutputFileStream(
+              path.join(stagingDir.path, base),
+            );
+            try {
+              entry.writeContent(outStream);
+            } finally {
+              await outStream.close();
+            }
+          }
+        }
+      } finally {
+        await inStream.close();
+      }
+
+      for (final req in _requiredFiles) {
+        final f = File(path.join(stagingDir.path, req));
+        if (!await f.exists() || await f.length() == 0) {
+          throw FormatException('模型包缺少必要文件：$req');
+        }
+      }
+
+      // 校验 CMVN JSON 格式
+      final cmvnText = await File(
+        path.join(stagingDir.path, 'sensevoice_cmvn.json'),
+      ).readAsString();
+      final cmvn = CmvnStats.fromJson(jsonDecode(cmvnText));
+      if (cmvn.means.length != fbankLfrFeatDim) {
+        throw const FormatException('模型的音频特征维度不匹配');
+      }
+
+      // 在独立会话试跑，避免播放页退出时取消安装验证。
+      if (Platform.isAndroid) {
+        const ort = SbOrtClient();
+        try {
+          for (final (name, role) in const [
+            ('sensevoice_encoder.onnx', 'encoder'),
+            ('sponsor_head.onnx', 'head'),
+          ]) {
+            final session = await ort.createSession(
+              path.join(stagingDir.path, name),
+              threads: 1,
+              role: role,
+              verify: true,
+            );
+            await session.close();
+          }
+        } on PlatformException {
+          throw const FormatException('此模型无法用于音频识别');
+        }
+      }
+
+      if (custom) {
+        await File(path.join(stagingDir.path, 'custom.id'))
+            .writeAsString(DateTime.now().microsecondsSinceEpoch.toString());
+      }
+      final targetDir = Directory(fullDir);
+      final previous = Directory('${fullDir}_previous');
+      if (await previous.exists()) await previous.delete(recursive: true);
+      final replace = await targetDir.exists();
+      if (replace) await targetDir.rename(previous.path);
+      try {
+        await stagingDir.rename(fullDir);
+        _installed = null;
+      } catch (_) {
+        if (replace) await previous.rename(fullDir);
+        rethrow;
+      }
+      if (replace) {
+        try {
+          await previous.delete(recursive: true);
+        } on FileSystemException {
+          // 安装已完成，下一次替换前再清理旧目录。
+        }
+      }
+    } catch (_) {
+      try {
+        if (await stagingDir.exists()) {
+          await stagingDir.delete(recursive: true);
+        }
+      } catch (_) {}
+      rethrow;
+    }
+  }
+
+  Future<void> deleteFullModel() async {
+    final dir = Directory(fullDir);
+    if (await dir.exists()) {
+      await dir.delete(recursive: true);
+    }
+    _installed = null;
+  }
+}

@@ -1,21 +1,27 @@
-import 'dart:async' show StreamSubscription, Timer;
+import 'dart:async' show StreamSubscription, Timer, unawaited;
+import 'dart:io' show Platform;
 import 'dart:math' as math;
 
-import 'package:PiliPlus/common/widgets/dialog/simple_dialog_option.dart';
 import 'package:PiliPlus/common/widgets/progress_bar/segment_progress_bar.dart';
 import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/sponsor_block.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
+import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
+import 'package:PiliPlus/pages/sponsor_block/results.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
+import 'package:collection/collection.dart';
 import 'package:easy_debounce/easy_throttle.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/foundation.dart' show kDebugMode, debugPrint;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
-import 'package:material_design_icons_flutter/material_design_icons_flutter.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 
@@ -41,7 +47,67 @@ mixin BlockMixin on GetxController {
   StreamSubscription<Duration>? _blockListener;
   StreamSubscription<Duration>? get blockListener => _blockListener;
   late final List<SegmentModel> _segmentList = <SegmentModel>[];
+  late final List<SegmentItemModel> _rawItems = <SegmentItemModel>[];
   late final RxList<Segment> segmentProgressList = <Segment>[].obs;
+  final sbSegmentListRx = <SegmentModel>[].obs;
+  final _localStatus = const SbEngineStatus().obs;
+  final _dismissed = <SegmentModel>[];
+  SegmentModel? _preview;
+  Object _sbOwner = Object();
+  bool sbPageClosed = false;
+  int _binding = 0;
+
+  bool _isCurrent(Object owner) =>
+      !isClosed && !sbPageClosed && identical(_sbOwner, owner);
+
+  void cancelActiveSbScanIfOwned() {
+    sbPageClosed = true;
+    if (_sbBvid != null) SbAiEngine.instance.cancelForVideo(_sbOwner);
+  }
+
+  SbEngineStatus get sbStatus {
+    final st = SbAiEngine.instance.status.value;
+    if (_sbBvid != null && st.bvid == _sbBvid && st.cid == _sbCid) return st;
+    return _localStatus.value;
+  }
+
+  bool get canRescanSbWithAi =>
+      sbHasAudioStream.value &&
+      Platform.isAndroid &&
+      isUgc &&
+      !isFileSource &&
+      blockConfig.enableSponsorBlock &&
+      !sbPageClosed;
+
+  bool get hasUnsavedLiveSbSegments =>
+      sbSegmentListRx.any((s) => s.source == SbSegmentSource.aiLive.code);
+
+  // 同一段在后续窗口中可能微调边界，按实际重合范围保留用户的修改。
+  static bool _overlaps(int start, int end, int a, int b) {
+    final overlap = math.min(end, b) - math.max(start, a);
+    return overlap > 0 && overlap * 2 >= math.min(end - start, b - a);
+  }
+
+  bool _keepPrediction(SbPredictedSegment prediction) {
+    final start = (prediction.startSec * 1000).round();
+    final end = (prediction.endSec * 1000).round();
+    bool matches(int a, int b) => _overlaps(start, end, a, b);
+    return !_dismissed.any((s) => matches(s.segment.$1, s.segment.$2)) &&
+        !_rawItems.any(
+          (s) =>
+              s.source == SbSegmentSource.manual.code &&
+              matches(s.segment[0], s.segment[1]),
+        );
+  }
+
+  /// 当前视频是否命中了本地已保存记录
+  final RxBool sbHitLocalDb = false.obs;
+  final RxBool sbHasAudioStream = false.obs;
+
+  String? _sbBvid;
+  int? _sbCid;
+  AudioItem? _sbAudioItem;
+  String? _sbResolvedAudioUrl;
 
   Timer? _skipTimer;
   late final listKey = GlobalKey<AnimatedListState>();
@@ -59,60 +125,310 @@ mixin BlockMixin on GetxController {
   bool get isFileSource => false;
   late final isBlock = isUgc || !blockConfig.enablePgcSkip;
 
-  Future<void> querySponsorBlock({
+  /// 是否在播放器顶栏显示空降助手按钮
+  bool get showSbHeaderButton {
+    final hasSegments = sbSegmentListRx.isNotEmpty;
+    final hasAudio = sbHasAudioStream.value;
+    final st = SbAiEngine.instance.status.value;
+    if (hasSegments) return true;
+    if (st.bvid == _sbBvid &&
+        st.cid == _sbCid &&
+        (st.phase.isActive ||
+            st.phase == SbEnginePhase.paused ||
+            st.phase == SbEnginePhase.completed ||
+            st.phase == SbEnginePhase.error)) {
+      return true;
+    }
+    return Platform.isAndroid &&
+        isUgc &&
+        !isFileSource &&
+        blockConfig.enableSponsorBlock &&
+        hasAudio;
+  }
+
+  Future<void>? _sbQueryFuture;
+
+  Future<void> querySponsorBlock({required String bvid, required int cid}) {
+    final future = _querySponsorBlock(bvid: bvid, cid: cid);
+    _sbQueryFuture = future;
+    return future;
+  }
+
+  Future<void> _querySponsorBlock({
     required String bvid,
     required int cid,
   }) async {
+    if (sbPageClosed || isClosed) return;
     resetBlock();
+    final owner = _sbOwner;
+    _sbBvid = bvid;
+    _sbCid = cid;
 
     final result = await SponsorBlock.getSkipSegments(bvid: bvid, cid: cid);
+    if (!_isCurrent(owner)) return;
     switch (result) {
       case Success<List<SegmentItemModel>>(:final response):
-        handleSBData(response);
+        sbHitLocalDb.value = true;
+        final firstSrc = SbSegmentSource.fromCode(
+          response.first.source ?? SbSegmentSource.legacy.code,
+        );
+        _localStatus.value = SbEngineStatus(
+          phase: SbEnginePhase.hitLocal,
+          bvid: bvid,
+          cid: cid,
+          detail: '已匹配${firstSrc.badge}标记，共 ${response.length} 段',
+        );
+        await handleSBData(response);
       case Error(:final code) when code != 404:
         if (kDebugMode) {
           result.toast();
         }
       default:
+        sbHitLocalDb.value = false;
     }
   }
 
-  void initSkip() {
+  /// 音轨解析完毕后绑定音频流；若本地无标记记录，自动启动本地流式识别
+  Future<void> attachSbAudioStream({
+    required String bvid,
+    required int cid,
+    required AudioItem? audioItem,
+    required String? resolvedAudioUrl,
+  }) async {
+    if (isClosed || sbPageClosed) return;
+    final owner = _sbOwner;
+    final binding = ++_binding;
+    bool stale() => !_isCurrent(owner) || binding != _binding;
+    _sbBvid = bvid;
+    _sbCid = cid;
+    _sbAudioItem = audioItem;
+    _sbResolvedAudioUrl = resolvedAudioUrl;
+    final validAudio =
+        audioItem != null &&
+        resolvedAudioUrl != null &&
+        resolvedAudioUrl.isNotEmpty;
+    sbHasAudioStream.value = validAudio;
+
+    if (!Platform.isAndroid ||
+        !isUgc ||
+        isFileSource ||
+        !blockConfig.enableSponsorBlock ||
+        !validAudio) {
+      return;
+    }
+
+    final query = _sbQueryFuture;
+    if (query != null) await query;
+    if (stale()) return;
+
+    final st = SbAiEngine.instance.status.value;
+    final wasScanningThis =
+        st.bvid == bvid &&
+        st.cid == cid &&
+        (st.phase.isActive || st.phase == SbEnginePhase.paused);
+
+    // 已命中本地导入、自动保存或手动标记时，除非当前正在重扫该视频，否则不重复推理
+    if (sbHitLocalDb.value && !wasScanningThis) {
+      return;
+    }
+
+    if (!wasScanningThis) {
+      final modelKey = await SbModelManager.instance.activeModelKey();
+      if (stale()) return;
+      final scanComplete = await SbDatabase.instance.isAiScanComplete(
+        bvid: bvid,
+        cid: cid,
+        modelKey: modelKey,
+      );
+      if (stale()) return;
+      if (scanComplete) {
+        _localStatus.value = SbEngineStatus(
+          phase: SbEnginePhase.completed,
+          bvid: bvid,
+          cid: cid,
+          detail: '已识别，未发现广告或片头片尾',
+        );
+        return;
+      }
+    }
+
+    _triggerAiAnalysis(forceRescan: false);
+  }
+
+  void _triggerAiAnalysis({required bool forceRescan}) {
+    final bvid = _sbBvid;
+    final cid = _sbCid;
+    final audioItem = _sbAudioItem;
+    final audioUrl = _sbResolvedAudioUrl;
+    final owner = _sbOwner;
+    if (!_isCurrent(owner)) return;
+    final durMs = timeLength ?? 0;
+    if (bvid == null ||
+        cid == null ||
+        audioItem == null ||
+        audioUrl == null ||
+        audioUrl.isEmpty ||
+        durMs <= 0) {
+      if (forceRescan) {
+        SmartDialog.showToast('当前视频暂无可用音频分段');
+      }
+      return;
+    }
+
+    unawaited(
+      SbAiEngine.instance.startStreamingAnalysis(
+        owner: owner,
+        keepPrediction: _keepPrediction,
+        bvid: bvid,
+        cid: cid,
+        durationMs: durMs,
+        audioItem: audioItem,
+        resolvedAudioUrl: audioUrl,
+        getPlayheadMs: () => currPosInMilliseconds,
+        isPlayerDisposed: () => !_isCurrent(owner),
+        forceRescan: forceRescan,
+        onSegmentsUpdated: (items, isFinal) {
+          if (!_isCurrent(owner)) return;
+          if (isFinal &&
+              items.any((i) => i.source == SbSegmentSource.aiCache.code)) {
+            sbHitLocalDb.value = true;
+          }
+          // 自动保存关闭时，保留用户在扫描途中明确保存的片段。
+          _mergeScanResults(items);
+        },
+      ),
+    );
+  }
+
+  void _mergeScanResults(List<SegmentItemModel> items) {
+    final saved = _rawItems
+        .where(
+          (e) =>
+              e.source != SbSegmentSource.aiLive.code &&
+              (!Pref.sbAutoSaveHit || e.source != SbSegmentSource.aiCache.code),
+        )
+        .toList();
+    _replaceActiveSegments([
+      ...saved,
+      for (final item in items)
+        if (!saved.any(
+          (s) =>
+              s.uuid == item.uuid ||
+              (s.source == SbSegmentSource.aiCache.code &&
+                  _overlaps(
+                    item.segment[0],
+                    item.segment[1],
+                    s.segment[0],
+                    s.segment[1],
+                  )),
+        ))
+          item,
+    ]);
+  }
+
+  /// 手动重新运行本地识别
+  Future<void> rescanWithAi() async {
+    final bvid = _sbBvid;
+    final cid = _sbCid;
+    if (!canRescanSbWithAi || bvid == null || cid == null) return;
+    final owner = _sbOwner;
+    final binding = ++_binding;
+    SbAiEngine.instance.cancelForVideo(owner);
+    await SbDatabase.instance.deleteVideoAiSegments(bvid, cid);
+    if (!_isCurrent(owner) || binding != _binding) return;
+    final remaining = await SbDatabase.instance.querySegments(
+      bvid: bvid,
+      cid: cid,
+    );
+    if (!_isCurrent(owner) || binding != _binding) return;
+    _dismissed.clear();
+    _localStatus.value = const SbEngineStatus();
+    sbHitLocalDb.value = remaining.isNotEmpty;
+    _replaceActiveSegments(remaining);
+    SmartDialog.showToast('开始重新识别...');
+    _triggerAiAnalysis(forceRescan: true);
+  }
+
+  void _replaceActiveSegments(List<SegmentItemModel> list) {
+    final skippedIds = _segmentList
+        .where((s) => s.hasSkipped)
+        .map((s) => '${s.segmentType.index}_${s.segment.$1 ~/ 2000}')
+        .toSet();
+    videoLabel?.value = '';
+    _segmentList.clear();
+    _rawItems.clear();
+    segmentProgressList.clear();
+    sbSegmentListRx.clear();
+    handleSBData(list);
+    final preview = _preview;
+    if (preview != null) {
+      _preview = _segmentList.firstWhereOrNull(
+        (s) =>
+            s.uuid == preview.uuid ||
+            _overlaps(
+              s.segment.$1,
+              s.segment.$2,
+              preview.segment.$1,
+              preview.segment.$2,
+            ),
+      );
+    }
+    for (final s in _segmentList) {
+      final fuzzyKey = '${s.segmentType.index}_${s.segment.$1 ~/ 2000}';
+      if (skippedIds.contains(fuzzyKey)) {
+        s.hasSkipped = true;
+      }
+    }
+  }
+
+  Future<void> initSkip() async {
     if (isClosed) return;
     if (_segmentList.isNotEmpty) {
       _blockListener?.cancel();
-      _blockListener = player?.stream.position.listen((position) {
-        int currentPos = position.inSeconds;
-        if (currentPos != _lastBlockPos) {
-          _lastBlockPos = currentPos;
-          final msPos = currentPos * 1000;
-          for (SegmentModel item in _segmentList) {
-            // if (kDebugMode) {
-            //   debugPrint(
-            //       '${position.inSeconds},,${item.segment.first},,${item.segment.second},,${item.skipType.name},,${item.hasSkipped}');
-            // }
-            if (msPos <= item.segment.$1 && item.segment.$1 <= msPos + 1000) {
-              switch (item.skipType) {
-                case SkipType.alwaysSkip:
-                  onSkip(item, isSeek: false);
-                  break;
-                case SkipType.skipOnce:
-                  if (!item.hasSkipped) {
-                    item.hasSkipped = true;
-                    onSkip(item, isSeek: false);
-                  }
-                  break;
-                case SkipType.skipManually:
-                  onAddItem(item);
-                  break;
-                default:
-                  break;
+      await player?.stream.buffer.first;
+      if (isClosed) return;
+      _blockListener = player?.stream.position.listen(_onPosChanged);
+    }
+  }
+
+  void _onPosChanged(Duration position) {
+    final currentPos = position.inSeconds;
+    if (currentPos != _lastBlockPos) {
+      _lastBlockPos = currentPos;
+      final msPos = position.inMilliseconds;
+      final preview = _preview;
+      if (preview != null && msPos >= preview.segment.$2) _preview = null;
+      for (final SegmentModel item in _segmentList) {
+        if (_preview != null && item.segment == _preview!.segment) continue;
+        if (msPos >= item.segment.$1 && msPos < item.segment.$2) {
+          switch (item.skipType) {
+            case SkipType.alwaysSkip:
+              onSkip(item);
+              break;
+            case SkipType.skipOnce:
+              if (!item.hasSkipped) {
+                item.hasSkipped = true;
+                onSkip(item);
               }
               break;
-            }
+            case SkipType.skipManually:
+              if (!item.hasSkipped) {
+                item.hasSkipped = true;
+                onAddItem(item);
+              }
+              break;
+            default:
+              break;
+          }
+          break;
+        } else {
+          switch (item.skipType) {
+            case .skipManually:
+              item.hasSkipped = false;
+            default:
           }
         }
-      });
+      }
     }
   }
 
@@ -121,75 +437,119 @@ mixin BlockMixin on GetxController {
 
     if (list.isNotEmpty) {
       try {
+        _rawItems.addAll(list);
         Future<void>? future;
-        final duration = list.first.videoDuration ?? timeLength!;
-        // segmentList
-        _segmentList.addAll(
-          list
-              .where(
-                (item) =>
-                    blockConfig.enableList.contains(item.category) &&
-                    item.segment[1] >= item.segment[0],
-              )
-              .map(
-                (item) {
-                  final segmentModel = SegmentModel.fromItemModel(
-                    item,
-                    isBlock ? blockConfig : null,
-                  );
-                  if (segmentModel.segment == const (0, 0)) {
-                    videoLabel?.value +=
-                        '${videoLabel!.value.isNotEmpty ? '/' : ''}${segmentModel.segmentType.title}';
-                  }
-
-                  if (_blockListener == null && autoPlay && player != null) {
-                    final currPos = currPosInMilliseconds;
-
-                    if (segmentModel.segment.contains(currPos)) {
-                      _lastBlockPos = currPos;
-
-                      switch (segmentModel.skipType) {
-                        case SkipType.alwaysSkip:
-                        case SkipType.skipOnce:
-                          segmentModel.hasSkipped = true;
-                          if (!isFileSource && player!.state.playing) {
-                            future = onSkip(segmentModel);
-                          } else {
-                            player!.stream.playing.firstWhere((e) {
-                              if (e) {
-                                future = onSkip(segmentModel);
-                                return true;
-                              }
-                              return false;
-                            }, orElse: () => false);
-                          }
-                          break;
-                        case SkipType.skipManually:
-                          onAddItem(segmentModel);
-                          break;
-                        default:
-                          break;
-                      }
-                    }
-                  }
-
-                  return segmentModel;
-                },
+        final duration = list.first.videoDuration ?? timeLength ?? 0;
+        final durationMs = duration.round();
+        final all = list
+            .where(
+              (item) =>
+                  item.segment[1] >= item.segment[0] &&
+                  SegmentType.values.any((cat) => cat.name == item.category),
+            )
+            .map(
+              (item) => SegmentModel.fromItemModel(
+                item,
+                isBlock ? blockConfig : null,
+                videoDurationMs: durationMs,
               ),
-        );
+            )
+            .toList();
 
-        // _segmentProgressList
-        segmentProgressList.addAll(
-          _segmentList.map((e) {
-            double start = (e.segment.$1 / duration).clamp(0.0, 1.0);
-            double end = (e.segment.$2 / duration).clamp(0.0, 1.0);
-            return Segment(
-              start: start,
-              end: end,
-              color: blockConfig._getColor(e.segmentType),
-            );
-          }),
-        );
+        final models = all
+            .where((s) => blockConfig.enableList.contains(s.segmentType.name))
+            .toList();
+        sbSegmentListRx.assignAll([...sbSegmentListRx, ...all]..sort());
+        // 连续跳过跨度 >= 75% 总时长时，降级为手动跳过提示，防止直接跳至片尾
+        if (isBlock && durationMs >= 30000 && models.isNotEmpty) {
+          final sorted = [...models]..sort();
+          int i = 0;
+          while (i < sorted.length) {
+            final first = sorted[i];
+            if (first.segment.isEq ||
+                (first.skipType != SkipType.alwaysSkip &&
+                    first.skipType != SkipType.skipOnce)) {
+              i++;
+              continue;
+            }
+            final chainStart = first.segment.$1;
+            int chainEnd = first.segment.$2;
+            int j = i + 1;
+            while (j < sorted.length) {
+              final nxt = sorted[j];
+              if (!nxt.segment.isEq &&
+                  (nxt.skipType == SkipType.alwaysSkip ||
+                      nxt.skipType == SkipType.skipOnce) &&
+                  nxt.segment.$1 <= chainEnd + 2000) {
+                chainEnd = math.max(chainEnd, nxt.segment.$2);
+                j++;
+              } else {
+                break;
+              }
+            }
+            if (chainEnd - chainStart >= (durationMs * 0.75).round()) {
+              for (int k = i; k < j; k++) {
+                sorted[k].skipType = SkipType.skipManually;
+              }
+            }
+            i = j;
+          }
+        }
+
+        for (final segmentModel in models) {
+          _segmentList.add(segmentModel);
+          if (segmentModel.segment == const (0, 0)) {
+            final title = segmentModel.segmentType.title;
+            final current = videoLabel?.value ?? '';
+            if (!current.split('/').contains(title)) {
+              videoLabel?.value =
+                  '$current${current.isNotEmpty ? '/' : ''}$title';
+            }
+          }
+
+          if (_blockListener == null && autoPlay && player != null) {
+            final currPos = currPosInMilliseconds;
+            if (segmentModel.segment.contains(currPos)) {
+              _lastBlockPos = currPos;
+              switch (segmentModel.skipType) {
+                case SkipType.alwaysSkip:
+                case SkipType.skipOnce:
+                  segmentModel.hasSkipped = true;
+                  if (!isFileSource && player!.state.playing) {
+                    future = onSkip(segmentModel);
+                  } else {
+                    player!.stream.playing.firstWhere((e) {
+                      if (e) {
+                        future = onSkip(segmentModel);
+                        return true;
+                      }
+                      return false;
+                    }, orElse: () => false);
+                  }
+                  break;
+                case SkipType.skipManually:
+                  onAddItem(segmentModel);
+                  break;
+                default:
+                  break;
+              }
+            }
+          }
+        }
+
+        segmentProgressList
+          ..clear()
+          ..addAll(
+            _segmentList.where((e) => !e.segment.isEq).map((e) {
+              final start = (e.segment.$1 / duration).clamp(0.0, 1.0);
+              final end = (e.segment.$2 / duration).clamp(0.0, 1.0);
+              return Segment(
+                start: start,
+                end: end,
+                color: blockConfig._getColor(e.segmentType),
+              );
+            }),
+          );
 
         if (_blockListener == null && (autoPlay || preInitPlayer)) {
           await future;
@@ -247,8 +607,9 @@ mixin BlockMixin on GetxController {
     if (autoPlay && Pref.blockToast) {
       _showBlockToast('已跳过${item.segmentType.shortTitle}片段');
     }
-    if (isBlock && Pref.blockTrack) {
-      SponsorBlock.viewedVideoSponsorTime(item.uuid);
+    if (isBlock) {
+      final skippedMs = math.max(0, item.segment.$2 - item.segment.$1);
+      unawaited(SbDatabase.instance.recordSkippedSegment(skippedMs));
     }
   }
 
@@ -258,10 +619,7 @@ mixin BlockMixin on GetxController {
     bool isSeek = true,
   }) async {
     try {
-      await seekTo(
-        Duration(milliseconds: item.segment.$2),
-        isSeek: isSeek,
-      );
+      await seekTo(Duration(milliseconds: item.segment.$2), isSeek: isSeek);
       if (isSkip) {
         _skipToast(item);
       } else {
@@ -277,6 +635,20 @@ mixin BlockMixin on GetxController {
     }
   }
 
+  Future<void> jumpToSegmentStart(SegmentModel item) async {
+    try {
+      item.hasSkipped = true;
+      _preview = item;
+      await seekTo(Duration(milliseconds: item.segment.$1), isSeek: false);
+      _showBlockToast(
+        '已跳至 ${DurationUtils.formatDuration(item.segment.$1 / 1000)}',
+      );
+    } catch (_) {
+      _preview = null;
+      _showBlockToast('跳转失败');
+    }
+  }
+
   void _showBlockToast(String msg) {
     SmartDialog.showToast(
       msg,
@@ -284,182 +656,119 @@ mixin BlockMixin on GetxController {
     );
   }
 
-  void _showVoteDialog(SegmentModel segment) {
-    showDialog(
-      context: Get.context!,
-      builder: (context) => SimpleDialog(
-        clipBehavior: .hardEdge,
-        contentPadding: const .symmetric(vertical: 10),
-        children: [
-          DialogOption(
-            child: const Text('赞成票', style: TextStyle(fontSize: 14)),
-            onPressed: () {
-              Get.back();
-              _doVote(segment.uuid, 1);
-            },
-          ),
-          DialogOption(
-            child: const Text('反对票', style: TextStyle(fontSize: 14)),
-            onPressed: () {
-              Get.back();
-              _doVote(segment.uuid, 0);
-            },
-          ),
-          DialogOption(
-            child: const Text('更改类别', style: TextStyle(fontSize: 14)),
-            onPressed: () {
-              Get.back();
-              _showCategoryDialog(segment);
-            },
-          ),
-        ],
-      ),
-    );
+  Future<void> removeSbSegment(SegmentModel segment) async {
+    final owner = _sbOwner;
+    final bvid = _sbBvid;
+    final cid = _sbCid;
+    if (bvid == null || cid == null || !_isCurrent(owner)) return;
+    _dismissed.add(segment);
+    final res = await SponsorBlock.deleteSegment(segment.uuid);
+    if (!_isCurrent(owner)) return;
+    if (!res.isSuccess) {
+      _dismissed.remove(segment);
+      SmartDialog.showToast('删除失败');
+      return;
+    }
+    final kept = _rawItems.where((e) => e.uuid != segment.uuid).toList();
+    _replaceActiveSegments(kept);
+    if (kept.isEmpty) {
+      sbHitLocalDb.value = false;
+      _localStatus.value = const SbEngineStatus(phase: SbEnginePhase.completed);
+      await SbDatabase.instance.markAiScanComplete(
+        bvid: bvid,
+        cid: cid,
+        modelKey: await SbModelManager.instance.activeModelKey(),
+      );
+    }
+    SmartDialog.showToast('已删除标记');
   }
 
-  void _doVote(String uuid, int type) => SponsorBlock.voteOnSponsorTime(
-    uuid: uuid,
-    type: type,
-  ).then((i) => SmartDialog.showToast(i.isSuccess ? '投票成功' : '投票失败: $i'));
+  Future<void> changeSbSegmentCategory(
+    SegmentModel segment,
+    SegmentType category,
+  ) async {
+    final owner = _sbOwner;
+    final bvid = _sbBvid;
+    final cid = _sbCid;
+    final raw = _rawItems.firstWhereOrNull((e) => e.uuid == segment.uuid);
+    if (raw == null || bvid == null || cid == null || !_isCurrent(owner))
+      return;
+    final updated = SegmentItemModel.fromNormalizedJson(raw.toJson())
+      ..category = category.name
+      ..source = SbSegmentSource.manual.code;
+    _dismissed.add(segment);
+    try {
+      if (segment.source == SbSegmentSource.aiLive.code) {
+        await SbDatabase.instance.persistLiveSegments(
+          bvid: bvid,
+          cid: cid,
+          durationMs: timeLength ?? 0,
+          items: [updated],
+        );
+      } else {
+        await SbDatabase.instance.updateSegmentCategory(segment.uuid, category);
+      }
+    } catch (_) {
+      _dismissed.remove(segment);
+      SmartDialog.showToast('修改失败');
+      return;
+    }
+    if (!_isCurrent(owner)) return;
+    sbHitLocalDb.value = true;
+    _replaceActiveSegments([
+      for (final e in _rawItems)
+        if (e.uuid != segment.uuid) e,
+      updated,
+    ]);
+    SmartDialog.showToast('已修改为${category.title}');
+  }
 
-  void _showCategoryDialog(SegmentModel segment) {
-    showDialog(
-      context: Get.context!,
-      builder: (context) => SimpleDialog(
-        clipBehavior: .hardEdge,
-        contentPadding: const .symmetric(vertical: 10),
-        children: SegmentType.values
-            .map(
-              (item) => ListTile(
-                dense: true,
-                onTap: () {
-                  Get.back();
-                  SponsorBlock.voteOnSponsorTime(
-                    uuid: segment.uuid,
-                    category: item,
-                  ).then((i) {
-                    SmartDialog.showToast(
-                      '类别更改${i.isSuccess ? '成功' : '失败: $i'}',
-                    );
-                  });
-                },
-                title: Text.rich(
-                  TextSpan(
-                    children: [
-                      WidgetSpan(
-                        alignment: PlaceholderAlignment.middle,
-                        child: Container(
-                          height: 10,
-                          width: 10,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: blockConfig._getColor(item),
-                          ),
-                        ),
-                        style: const TextStyle(fontSize: 14, height: 1),
-                      ),
-                      TextSpan(
-                        text: ' ${item.title}',
-                        style: const TextStyle(fontSize: 14, height: 1),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            )
-            .toList(),
-      ),
-    );
+  Future<void> saveLiveSbSegments() async {
+    final owner = _sbOwner;
+    final bvid = _sbBvid;
+    final cid = _sbCid;
+    final live = _rawItems
+        .where((e) => e.source == SbSegmentSource.aiLive.code)
+        .toList();
+    if (bvid == null || cid == null || live.isEmpty) return;
+    try {
+      await SbDatabase.instance.persistLiveSegments(
+        bvid: bvid,
+        cid: cid,
+        durationMs: timeLength ?? 0,
+        items: live,
+      );
+    } catch (_) {
+      SmartDialog.showToast('保存失败');
+      return;
+    }
+    if (!_isCurrent(owner)) return;
+    for (final item in live) {
+      item.source = SbSegmentSource.aiCache.code;
+    }
+    sbHitLocalDb.value = true;
+    final latest = _rawItems
+        .where((e) => e.source == SbSegmentSource.aiLive.code)
+        .toList();
+    for (final item in live) {
+      if (!_rawItems.any((e) => e.uuid == item.uuid)) _rawItems.add(item);
+    }
+    _mergeScanResults(latest);
+    SmartDialog.showToast('已保存识别结果');
   }
 
   void showSBDetail() {
     showDialog(
       context: Get.context!,
-      builder: (context) => SimpleDialog(
-        clipBehavior: .hardEdge,
-        contentPadding: const .symmetric(vertical: 10),
-        children: _segmentList
-            .map(
-              (item) => ListTile(
-                onTap: () {
-                  Get.back();
-                  if (isBlock) {
-                    _showVoteDialog(item);
-                  }
-                },
-                dense: true,
-                title: Text.rich(
-                  TextSpan(
-                    children: [
-                      WidgetSpan(
-                        alignment: PlaceholderAlignment.middle,
-                        child: Container(
-                          height: 10,
-                          width: 10,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: blockConfig._getColor(item.segmentType),
-                          ),
-                        ),
-                        style: const TextStyle(fontSize: 14, height: 1),
-                      ),
-                      TextSpan(
-                        text: ' ${item.segmentType.title}',
-                        style: const TextStyle(fontSize: 14, height: 1),
-                      ),
-                    ],
-                  ),
-                ),
-                contentPadding: const EdgeInsets.only(left: 16, right: 8),
-                subtitle: Text(
-                  '${DurationUtils.formatDuration(item.segment.$1 / 1000)} 至 ${DurationUtils.formatDuration(item.segment.$2 / 1000)}',
-                  style: const TextStyle(fontSize: 13),
-                ),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      item.skipType.label,
-                      style: const TextStyle(fontSize: 13),
-                    ),
-                    if (item.segment.$2 != 0)
-                      SizedBox(
-                        width: 36,
-                        height: 36,
-                        child: IconButton(
-                          tooltip: item.skipType == SkipType.showOnly
-                              ? '跳至此片段'
-                              : '跳过此片段',
-                          onPressed: () {
-                            Get.back();
-                            onSkip(
-                              item,
-                              isSkip: item.skipType != SkipType.showOnly,
-                              isSeek: false,
-                            );
-                          },
-                          style: IconButton.styleFrom(
-                            padding: EdgeInsets.zero,
-                            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          ),
-                          icon: Icon(
-                            item.skipType == SkipType.showOnly
-                                ? Icons.my_location
-                                : MdiIcons.debugStepOver,
-                            size: 18,
-                            color: ColorScheme.of(
-                              context,
-                            ).onSurface.withValues(alpha: 0.7),
-                          ),
-                        ),
-                      )
-                    else
-                      const SizedBox(width: 10),
-                  ],
-                ),
-              ),
-            )
-            .toList(),
+      builder: (context) => AlertDialog(
+        title: const Text('空降助手'),
+        contentPadding: const EdgeInsets.only(top: 12),
+        content: SizedBox(
+          width: 360,
+          height: 410,
+          child: SbResults(controller: this),
+        ),
+        actions: [TextButton(onPressed: Get.back, child: const Text('关闭'))],
       ),
     );
   }
@@ -473,14 +782,28 @@ mixin BlockMixin on GetxController {
 
   void resetBlock() {
     cancelBlockListener();
+    if (_sbBvid != null) SbAiEngine.instance.cancelForVideo(_sbOwner);
+    _sbOwner = Object();
+    _sbQueryFuture = null;
+    _sbBvid = null;
+    _sbCid = null;
+    _sbResolvedAudioUrl = null;
+    _sbAudioItem = null;
+    _preview = null;
+    _dismissed.clear();
+    _localStatus.value = const SbEngineStatus();
+    sbSegmentListRx.clear();
     _lastBlockPos = null;
+    sbHitLocalDb.value = false;
+    sbHasAudioStream.value = false;
     videoLabel?.value = '';
     _segmentList.clear();
+    _rawItems.clear();
     segmentProgressList.clear();
   }
 
   Duration? getFirstSegment([int pos = 0]) {
-    for (var i in _segmentList..sort()) {
+    for (final i in _segmentList..sort()) {
       final (start, end) = i.segment;
       if (start == end) {
         continue;
