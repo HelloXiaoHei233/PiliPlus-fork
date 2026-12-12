@@ -12,7 +12,10 @@ import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/services.dart' show rootBundle;
+import 'package:get/get.dart' show Rxn;
 import 'package:path/path.dart' as path;
+
+typedef SbDownloadProgress = ({String text, double? fraction, bool canCancel});
 
 class SbModelPaths {
   final SbModelTier tier;
@@ -52,8 +55,8 @@ class SbModelManager {
   String get fullDir => path.join(_modelsRootDir, 'v1_full');
 
   CancelToken? _downloadCancelToken;
-  bool get isDownloading =>
-      _downloadCancelToken != null && !_downloadCancelToken!.isCancelled;
+  final download = Rxn<SbDownloadProgress>();
+  bool get isDownloading => download.value != null;
 
   /// 检查完整模型是否已安装就绪
   Future<bool> isFullModelInstalled() async {
@@ -139,15 +142,13 @@ class SbModelManager {
   }
 
   void cancelDownload() {
-    _downloadCancelToken?.cancel('已取消下载');
-    _downloadCancelToken = null;
+    if (download.value?.canCancel == true) _downloadCancelToken?.cancel('已取消下载');
   }
 
   /// 在线下载完整模型包并校验 SHA256 与模型结构
-  Future<void> downloadFullModel({
-    void Function(int received, int total, String stage)? onProgress,
-  }) async {
-    if (isDownloading) return;
+  Future<bool> downloadFullModel() async {
+    if (isDownloading) return false;
+    download.value = (text: '正在连接', fraction: null, canCancel: true);
     final token = _downloadCancelToken = CancelToken();
     final tmpZip = File(
       path.join(
@@ -158,7 +159,9 @@ class SbModelManager {
     try {
       await tmpZip.parent.create(recursive: true);
       final url = resolveFullDownloadUrl();
-      onProgress?.call(0, 1, '正在连接...');
+      final sample = Stopwatch()..start();
+      int lastReceived = 0;
+      double speed = 0;
       await Request.dio.download(
         url,
         tmpZip.path,
@@ -168,21 +171,43 @@ class SbModelManager {
           followRedirects: true,
         ),
         onReceiveProgress: (received, total) {
-          onProgress?.call(received, total, '正在下载完整模型...');
+          final ms = sample.elapsedMilliseconds;
+          final complete = total > 0 && received >= total;
+          if (!complete && ms < 300) return;
+          if (ms > 0 && received > lastReceived) {
+            speed = (received - lastReceived) * 1000 / ms;
+          }
+          sample.reset();
+          lastReceived = received;
+          String mb(num bytes) => (bytes / (1024 * 1024)).toStringAsFixed(1);
+          final rate = speed >= 1024 * 1024
+              ? '${mb(speed)} MB/s'
+              : '${(speed / 1024).round()} KB/s';
+          final fraction = total > 0 ? (received / total).clamp(0.0, 1.0) : null;
+          final size = fraction == null
+              ? '${mb(received)} MB'
+              : '${(fraction * 100).toStringAsFixed(1)}% · ${mb(received)} / ${mb(total)} MB';
+          download.value = (text: '正在下载完整模型 $size · $rate', fraction: fraction, canCancel: !complete);
         },
       );
 
-      onProgress?.call(1, 1, '正在校验文件完整性...');
+      if (token.isCancelled) return false;
+      download.value = (text: '正在校验文件', fraction: null, canCancel: false);
       final digest = await sha256.bind(tmpZip.openRead()).first;
       final actualHash = digest.toString().toLowerCase();
       if (actualHash != v1FullExpectedSha256) {
         throw const FormatException('下载文件校验未通过，请检查网络或下载代理设置');
       }
 
-      onProgress?.call(1, 1, '正在解压模型...');
+      download.value = (text: '正在安装模型', fraction: null, canCancel: false);
       await importFullModelZip(tmpZip.path);
+      return true;
+    } on DioException catch (e) {
+      if (CancelToken.isCancel(e)) return false;
+      rethrow;
     } finally {
       _downloadCancelToken = null;
+      download.value = null;
       try {
         if (await tmpZip.exists()) await tmpZip.delete();
       } catch (_) {}

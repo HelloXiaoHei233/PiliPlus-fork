@@ -66,8 +66,7 @@ class SbDecodedAudioSlice {
 }
 
 /// 音轨分片拉取与 16kHz 单声道 16-bit PCM 解码器
-/// - 开启多线程加速时：通过 [MultiThreadProxy.openAudioTap] 复用当前音轨的共享缓冲；
-/// - 未开启多线程加速或代理切换时：按 `sidx` 索引直连拉取对应字节区间；
+/// - 优先复用播放器的音轨缓冲，直连音轨则自行按范围读取。
 /// - Android 全程纯内存 `MediaDataSource + MediaCodec` 硬解，零临时文件落盘。
 class SbAudioStreamFetcher {
   final AudioItem audioItem;
@@ -89,23 +88,31 @@ class SbAudioStreamFetcher {
     'com.example.piliplus/sb_audio_decoder',
   );
 
+  static Future<void> cancelNativeDecode() =>
+      _androidChannel.invokeMethod<void>('cancelDecode');
+
   Future<List<SbAudioSlicePlan>> preparePlans({
-    double batchDurationSec = 60.0,
+    double batchDurationSec = 30.0,
     int overlapFragments = 1,
   }) async {
     _tap = MultiThreadProxy.openAudioTap(resolvedAudioUrl);
+    if (_tap == null && resolvedAudioUrl.startsWith('http://127.0.0.1:')) {
+      throw const CancelledException();
+    }
     if (_tap != null && !_tap!.isDisposed) {
       try {
         await _tap!.ensureLoaded();
         _initSegmentBytes = _tap!.initSegmentBytes;
         _sidxSegments = _tap!.sidxSegments;
       } on CancelledException {
-        if (cancelToken.isCancelled) rethrow;
+        if (cancelToken.isCancelled || _tap!.isSerial) rethrow;
         _tap = null;
       }
     }
 
+    cancelToken.throwIfCancelled();
     if (_initSegmentBytes == null || _sidxSegments == null) {
+      if (_tap?.isSerial == true) return const [];
       await _probeDirectSidx();
     }
 
@@ -214,11 +221,12 @@ class SbAudioStreamFetcher {
     return audioItem.playUrls.firstOrNull ?? '';
   }
 
-  /// 拉取单个 60s 窗口的 fMP4 字节并在内存中解码为 16kHz 单声道 S16LE PCM
+  /// 拉取单个 30s 窗口的 fMP4 字节并在内存中解码为 16kHz 单声道 S16LE PCM
   Future<SbDecodedAudioSlice?> fetchAndDecodeSlice(
     SbAudioSlicePlan plan,
-    String sessionTag,
-  ) async {
+    String sessionTag, {
+    required void Function() onDecoding,
+  }) async {
     cancelToken.throwIfCancelled();
     final initBytes = _initSegmentBytes;
     if (initBytes == null) return null;
@@ -233,11 +241,12 @@ class SbAudioStreamFetcher {
           cancelToken,
         );
       } on CancelledException {
-        if (cancelToken.isCancelled) rethrow;
+        if (cancelToken.isCancelled || _tap!.isSerial) rethrow;
         _tap = null;
       }
     }
     if (mediaBytes == null || mediaBytes.isEmpty) {
+      if (tap?.isSerial == true) throw const CancelledException();
       final directUrl = _resolveDirectUrl();
       if (directUrl.isEmpty) return null;
       mediaBytes = await _fetchDirectRange(
@@ -270,6 +279,7 @@ class SbAudioStreamFetcher {
               plan.keepEndSec)
         : plan.keepEndSec;
 
+    onDecoding();
     Uint8List? pcmBytes;
     if (Platform.isAndroid) {
       pcmBytes = await _androidChannel.invokeMethod<Uint8List>(

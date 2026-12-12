@@ -27,21 +27,23 @@ abstract final class MultiThreadProxy {
   static const _fallbackAudioRange = 256 * 1024;
   static const _keepBehindSeconds = 30;
   static const _maxVideoBufferBytes = 96 * 1024 * 1024;
-  static const _maxAudioBufferBytes = 16 * 1024 * 1024;
+  static const _maxAudioBufferBytes = 24 * 1024 * 1024;
 
   static HttpServer? _server;
-  static Future<HttpServer>? _starting;
+  static Future<void>? _starting;
+  static bool get shareAudio => Platform.isAndroid && Pref.enableSponsorBlock;
+  static bool get isRunning => _server != null;
   static final _entries = <String, _Track>{};
   static final _random = Random.secure();
   static final _semaphore = PrioritySemaphore(threads);
   static final _downloader = RangeDownloader(_semaphore);
   static final _bans = CdnBanList();
 
-  static Future<void> start() async {
-    if (_server != null) return;
-    _starting ??= HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+  static Future<void> start() => _starting ??= _bind();
+
+  static Future<void> _bind() async {
     try {
-      final server = await _starting!;
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       _server = server;
       server.listen(_onRequest);
       if (kDebugMode) {
@@ -61,11 +63,32 @@ abstract final class MultiThreadProxy {
     _bans.reset();
   }
 
+  /// 旧路由晚于新视频销毁时，只释放自己仍持有的地址。
+  static void release(String? url) {
+    if (url == null || !url.startsWith('http://127.0.0.1:')) return;
+    _entries[url.split('/').last]?.dispose();
+  }
+
   /// 返回本地代理地址；未开启或服务未就绪时原样返回 [url]
-  static String wrap(String url, BaseItem item, {bool isAudio = false}) {
+  static String wrap(String url, BaseItem item, {
+    bool isAudio = false, bool forAnalysis = false, String? previousAudioUrl,
+  }) {
     final server = _server;
-    if (!enable || server == null) return url;
-    if (!isAudio) cancelAll();
+    if (server == null) return url;
+    if (!enable) {
+      if (!isAudio) return url;
+      final previous = openAudioTap(previousAudioUrl);
+      if (previous != null) {
+        if (forAnalysis && shareAudio && previous.isSerial &&
+            identical(previous._track.item, item)) {
+          return previousAudioUrl!;
+        }
+        previous._track.dispose();
+      }
+      if (!forAnalysis || !shareAudio) return url;
+    } else if (!isAudio) {
+      cancelAll();
+    }
     final selected = isAudio && VideoUtils.disableAudioCDN
         ? item.playUrls.first
         : url;
@@ -78,7 +101,7 @@ abstract final class MultiThreadProxy {
     final token = base64Url.encode(
       List.generate(16, (_) => _random.nextInt(256)),
     );
-    _entries[token] = _Track(item, resolver, isAudio)..preload();
+    _entries[token] = _Track(item, resolver, isAudio, enable ? threads : 1, !enable)..preload();
     while (_entries.length > _maxEntries) {
       _entries.remove(_entries.keys.first)?.dispose();
     }
@@ -263,6 +286,7 @@ class AudioSidecarTap {
   AudioSidecarTap._(this._track);
 
   bool get isDisposed => _track.disposed;
+  bool get isSerial => _track.serial;
 
   Future<int> ensureLoaded() => _track.load();
 
@@ -291,6 +315,8 @@ class _Track {
   final BaseItem item;
   final CdnResolver resolver;
   final bool isAudio;
+  final int concurrency;
+  final bool serial;
   final buffer = MediaBuffer();
 
   CancelToken? reader;
@@ -318,7 +344,7 @@ class _Track {
   Object? _error;
   final _waiters = <Completer<void>>[];
 
-  _Track(this.item, this.resolver, this.isAudio);
+  _Track(this.item, this.resolver, this.isAudio, this.concurrency, this.serial);
 
   int get _bandwidth => max(0, item.bandWidth ?? 0);
 
@@ -340,6 +366,25 @@ class _Track {
       base?['initialization'] ?? base?['Initialization'],
     );
     final index = _parseRange(base?['index_range'] ?? base?['indexRange']);
+    if (serial) {
+      // 相邻的初始化段和索引合并读取，不参与多 CDN 起播探测。
+      final end = index == null ? minChunkBytes - 1 : max(index.end, init?.end ?? 0);
+      final head = await _downloader.downloadSerial(ByteRange(0, end), resolver, _session);
+      _session.throwIfCancelled();
+      final total = head.total;
+      if (total == null) throw const HttpException('CDN 未返回文件长度');
+      buffer.add(0, head.bytes);
+      final segments = index == null
+          ? parseSidx(head.bytes, 0)
+          : parseSidx(Uint8List.sublistView(head.bytes, index.start), index.start);
+      if (segments != null) {
+        initBytes = head.bytes;
+        sidxSegments = segments;
+      }
+      _ranges = segments == null ? _buildFixedRanges(total) : _buildRanges(segments, total);
+      _total = total;
+      return total;
+    }
     if (init != null && index != null) {
       final results = await Future.wait([
         _downloader.downloadStartupRange(init, resolver, _playUrls, _session),
@@ -540,6 +585,28 @@ class _Track {
     _fail(const CancelledException());
   }
 
+  // 播放器和识别器共用同一把锁。等待期间另一路可能已填好部分或全部缺口。
+  final _serialQueue = PrioritySemaphore(1);
+  Future<Uint8List> _readSerial(int pos, int end, CancelToken token, int priority) async {
+    await _serialQueue.acquire(token, priority);
+    try {
+      token.throwIfCancelled();
+      final cached = buffer.read(pos, end - pos + 1);
+      if (cached != null) return cached;
+      final next = buffer.nextChunkStartAfter(pos);
+      // 限制单次占用，拖动进度条后的播放请求可在下一块优先执行。
+      final last = min(next == null ? end : min(end, next - 1), pos + 512 * 1024 - 1);
+      final piece = await _downloader.downloadSerial(ByteRange(pos, last), resolver, token);
+      token.throwIfCancelled();
+      buffer.add(pos, piece.bytes);
+      _trim();
+      _notify();
+      return piece.bytes;
+    } finally {
+      _serialQueue.release();
+    }
+  }
+
   /// 旁路只读读取 [start..end]（含）：优先零拷贝命中 MediaBuffer，缺失段以低优先级拉取并写回共享缓冲池
   Future<Uint8List> readSidecarBytes(
     int start,
@@ -547,6 +614,7 @@ class _Track {
     CancelToken cancel,
   ) async {
     await load();
+    cancel.throwIfCancelled();
     final clampedEnd = min(end, _total - 1);
     if (start > clampedEnd) return Uint8List(0);
     final totalLen = clampedEnd - start + 1;
@@ -565,6 +633,12 @@ class _Track {
           continue;
         }
 
+        if (serial) {
+          final bytes = await _readSerial(pos, clampedEnd, token, 18);
+          out.setRange(pos - start, pos - start + bytes.length, bytes);
+          pos += bytes.length;
+          continue;
+        }
         final nextCachedStart = buffer.nextChunkStartAfter(pos);
         final holeEnd = nextCachedStart == null
             ? clampedEnd
@@ -575,7 +649,7 @@ class _Track {
           ByteRange(pos, holeEnd),
           resolver,
           token,
-          concurrency: max(1, min(4, MultiThreadProxy.threads ~/ 2)),
+          concurrency: max(1, min(4, concurrency ~/ 2)),
           isAudio: isAudio,
           startup: false,
           priority: 18, // 低于正常播放缓冲优先级(30~120)，绝不抢占起播带宽
@@ -629,7 +703,7 @@ class _Track {
           if (_secondsAt(buffer.bufferedEnd(_cursor) + 1) - current >= ahead) {
             break;
           }
-          final windowSize = _started ? (isAudio ? 4 : 3) : 1;
+          final windowSize = _started && !serial ? (isAudio ? 4 : 3) : 1;
           var projectedEnd = _secondsAt(buffer.bufferedEnd(_cursor) + 1);
           for (var offset = 0; offset < windowSize; offset++) {
             final index = _nextIndex + offset;
@@ -687,13 +761,20 @@ class _Track {
     // 起播段从播放器读取位置开始
     final start = startup ? max(range.start, _resumeFrom) : range.start;
     var position = start;
+    if (serial) {
+      while (position <= range.end) {
+        final bytes = await _readSerial(position, range.end, cancel, priority);
+        position += bytes.length;
+      }
+      return;
+    }
     final token = cancel.child();
     try {
       await _downloader.downloadRange(
         ByteRange(start, range.end),
         resolver,
         token,
-        concurrency: MultiThreadProxy.threads,
+        concurrency: concurrency,
         isAudio: isAudio,
         startup: startup,
         priority: priority,
@@ -722,7 +803,7 @@ class _Track {
 
   /// 丢弃读取位置之前 30 秒以外的数据
   void _prune() {
-    if (_ranges.isEmpty || buffer.bytes == 0) return;
+    if (serial || _ranges.isEmpty || buffer.bytes == 0) return;
     final keepFrom = _secondsAt(_cursor) - MultiThreadProxy._keepBehindSeconds;
     if (keepFrom <= 0) return;
     var index = _rangeIndexAt(_cursor);

@@ -99,6 +99,7 @@ class SbEngineStatus {
   final String? bvid;
   final int? cid;
   final double scannedSec;
+  final double speedMultiplier;
   final double totalSec;
   final String detail;
   final SbModelTier activeTier;
@@ -108,6 +109,7 @@ class SbEngineStatus {
     this.bvid,
     this.cid,
     this.scannedSec = 0,
+    this.speedMultiplier = 0,
     this.totalSec = 0,
     this.detail = '',
     this.activeTier = SbModelTier.lite,
@@ -121,6 +123,7 @@ class SbEngineStatus {
     String? bvid,
     int? cid,
     double? scannedSec,
+    double? speedMultiplier,
     double? totalSec,
     String? detail,
     SbModelTier? activeTier,
@@ -130,6 +133,7 @@ class SbEngineStatus {
       bvid: bvid ?? this.bvid,
       cid: cid ?? this.cid,
       scannedSec: scannedSec ?? this.scannedSec,
+      speedMultiplier: speedMultiplier ?? this.speedMultiplier,
       totalSec: totalSec ?? this.totalSec,
       detail: detail ?? this.detail,
       activeTier: activeTier ?? this.activeTier,

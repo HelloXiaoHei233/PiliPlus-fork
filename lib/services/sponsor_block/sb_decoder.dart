@@ -758,7 +758,7 @@ List<SbPredictedSegment> stabilizeStreamingSegments({
   double frontierGuardSec = 10.0,
   double settledMarginSec = 90.0,
   double antiJitterThresholdSec = 4.0,
-  double minUnfinishedIslandSec = 110.0,
+  double minUnfinishedIslandSec = 120.0,
 }) {
   final outside = <SbPredictedSegment>[];
   final insideOld = <SbPredictedSegment>[];

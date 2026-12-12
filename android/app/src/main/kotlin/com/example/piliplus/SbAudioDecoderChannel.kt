@@ -5,6 +5,7 @@ import android.media.MediaCodec
 import android.media.MediaDataSource
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import io.flutter.embedding.engine.FlutterEngine
@@ -12,7 +13,9 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
 import kotlin.math.min
 
@@ -33,11 +36,22 @@ object SbAudioDecoderChannel {
     }
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    private val decodeGeneration = AtomicInteger()
+
+    private fun checkActive(generation: Int) {
+        if (generation != decodeGeneration.get()) throw CancellationException("Audio decode cancelled")
+    }
+
     fun register(flutterEngine: FlutterEngine) {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "cancelDecode" -> {
+                        decodeGeneration.incrementAndGet()
+                        result.success(null)
+                    }
                     "decodeBytesTo16kMonoPcm" -> {
+                        val generation = decodeGeneration.get()
                         val initBytes = call.argument<ByteArray>("initBytes") ?: ByteArray(0)
                         val mediaBytes = call.argument<ByteArray>("mediaBytes")
                         if (mediaBytes == null || mediaBytes.isEmpty()) {
@@ -46,7 +60,8 @@ object SbAudioDecoderChannel {
                         }
                         executor.execute {
                             try {
-                                val pcmBytes = decodeBytesTo16kMonoS16Le(initBytes, mediaBytes)
+                                checkActive(generation)
+                                val pcmBytes = decodeBytesTo16kMonoS16Le(initBytes, mediaBytes, generation)
                                 mainHandler.post { result.success(pcmBytes) }
                             } catch (t: Throwable) {
                                 mainHandler.post {
@@ -92,7 +107,11 @@ object SbAudioDecoderChannel {
         override fun close() {}
     }
 
-    private fun decodeBytesTo16kMonoS16Le(initBytes: ByteArray, mediaBytes: ByteArray): ByteArray {
+    private fun decodeBytesTo16kMonoS16Le(
+        initBytes: ByteArray,
+        mediaBytes: ByteArray,
+        generation: Int,
+    ): ByteArray {
         val extractor = MediaExtractor()
         val dataSource = ConcatMediaDataSource(initBytes, mediaBytes)
         var codec: MediaCodec? = null
@@ -127,6 +146,10 @@ object SbAudioDecoderChannel {
             }
             var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
 
+            checkActive(generation)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                trackFormat.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
+            }
             codec = MediaCodec.createDecoderByType(mime)
             codec.configure(trackFormat, null, null, 0)
             codec.start()
@@ -150,6 +173,7 @@ object SbAudioDecoderChannel {
             }
 
             while (!sawOutputEOS) {
+                checkActive(generation)
                 if (!sawInputEOS) {
                     val inIdx = codec.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
@@ -289,6 +313,27 @@ object SbAudioDecoderChannel {
                     out[f] = (sum * invCh).coerceIn(-1f, 1f)
                 }
                 out
+            }
+            AudioFormat.ENCODING_PCM_24BIT_PACKED -> {
+                var off = buf.position()
+                FloatArray(byteLen / 3 / ch) {
+                    var sum = 0f
+                    repeat(ch) {
+                        val lo = buf.get(off++).toInt() and 0xff
+                        val mid = buf.get(off++).toInt() and 0xff
+                        val hi = buf.get(off++).toInt() // Sign-extend the high byte.
+                        sum += (lo or (mid shl 8) or (hi shl 16)) / 8388608f
+                    }
+                    (sum * invCh).coerceIn(-1f, 1f)
+                }
+            }
+            AudioFormat.ENCODING_PCM_32BIT -> {
+                val samples = buf.asIntBuffer()
+                FloatArray(byteLen / 4 / ch) {
+                    var sum = 0f
+                    repeat(ch) { sum += samples.get() / 2147483648f }
+                    (sum * invCh).coerceIn(-1f, 1f)
+                }
             }
             else -> {
                 val totalShorts = byteLen / 2

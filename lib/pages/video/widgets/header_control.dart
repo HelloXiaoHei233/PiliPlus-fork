@@ -60,7 +60,6 @@ import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:collection/collection.dart';
 import 'package:easy_debounce/easy_throttle.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:get/get.dart';
@@ -1782,25 +1781,10 @@ class HeaderControlState extends State<HeaderControl>
                       ),
                     ),
                   ],
-                  if (kDebugMode || plPlayerController.enableSponsorBlock)
-                    SizedBox(
-                      width: btnWidth,
-                      height: btnHeight,
-                      child: IconButton(
-                        tooltip: '提交片段',
-                        style: btnStyle,
-                        onPressed: () => videoDetailCtr.onBlock(context),
-                        icon: const Icon(
-                          CustomIcons.shield_play_arrow,
-                          size: 20,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ),
                 ],
                 if (plPlayerController.enableBlock)
                   Obx(() {
-                    if (!videoDetailCtr.showSbHeaderButton) {
+                    if (!plPlayerController.enableSponsorBlock && !videoDetailCtr.showSbHeaderButton) {
                       return const SizedBox.shrink();
                     }
                     final st = SbAiEngine.instance.status.value;
@@ -1812,16 +1796,16 @@ class HeaderControlState extends State<HeaderControl>
                       width: btnWidth,
                       height: btnHeight,
                       child: IconButton(
-                        tooltip: '片段信息',
+                        tooltip: '空降助手',
                         style: btnStyle,
-                        onPressed: videoDetailCtr.showSBDetail,
+                        onPressed: () => videoDetailCtr.onBlock(context),
                         icon: Stack(
                           clipBehavior: Clip.none,
                           alignment: Alignment.center,
                           children: [
                             const Icon(
-                              MdiIcons.advertisements,
-                              size: 19,
+                              CustomIcons.shield_play_arrow,
+                              size: 20,
                               color: Colors.white,
                             ),
                             if (isScanningThis)

@@ -27,6 +27,9 @@ object SbOrtChannel {
         }
     }
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val runLock = Any()
+    private var generation = 0
+    private var activeRun: OrtSession.RunOptions? = null
     private val sessions = ConcurrentHashMap<String, OrtSession>()
 
     @Volatile
@@ -62,7 +65,16 @@ object SbOrtChannel {
                         }
                     }
 
+                    "cancelRun" -> {
+                        synchronized(runLock) {
+                            generation++
+                            activeRun?.setTerminate(true)
+                        }
+                        result.success(null)
+                    }
+
                     "run" -> {
+                        val requestedGeneration = generation
                         val sessionId = call.argument<String>("sessionId")
                         val inputs = call.argument<List<Map<String, Any?>>>("inputs")
                         if (sessionId.isNullOrEmpty() || inputs == null) {
@@ -71,7 +83,17 @@ object SbOrtChannel {
                         }
                         executor.execute {
                             try {
-                                val resp = runInference(sessionId, inputs)
+                                val resp = OrtSession.RunOptions().use { options ->
+                                    synchronized(runLock) {
+                                        check(requestedGeneration == generation) { "Inference cancelled" }
+                                        activeRun = options
+                                    }
+                                    try {
+                                        runInference(sessionId, inputs, options)
+                                    } finally {
+                                        synchronized(runLock) { activeRun = null }
+                                    }
+                                }
                                 mainHandler.post { result.success(resp) }
                             } catch (t: Throwable) {
                                 mainHandler.post {
@@ -157,6 +179,7 @@ object SbOrtChannel {
     private fun runInference(
         sessionId: String,
         inputs: List<Map<String, Any?>>,
+        options: OrtSession.RunOptions,
     ): Map<String, Map<String, Any>> {
         val session = sessions[sessionId]
             ?: throw IllegalStateException("ORT session not found: $sessionId")
@@ -184,7 +207,7 @@ object SbOrtChannel {
                 tensors[name] = tensor
             }
 
-            val ortResult = session.run(tensors)
+            val ortResult = session.run(tensors, options)
             try {
                 val outputs = HashMap<String, Map<String, Any>>()
                 for ((outName, onnxVal) in ortResult) {

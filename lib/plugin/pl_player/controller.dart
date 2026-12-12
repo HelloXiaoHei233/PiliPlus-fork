@@ -1136,11 +1136,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             //tcp: ffurl_read returned 0xdfb9b0bb
             //tcp: ffurl_read returned 0xffffff99
             event.startsWith('tcp: ffurl_read returned ') ||
-            // 多线程加速开启时播放地址为本地代理
-            (MultiThreadProxy.enable &&
-                (event.startsWith("Failed to open http://") ||
+            // 多线程加速或空降助手可能使用本地代理
+            (MultiThreadProxy.isRunning &&
+                (event.startsWith("Failed to open http://127.0.0.1:") ||
                     event.startsWith(
-                      "Can not open external file http://",
+                      "Can not open external file http://127.0.0.1:",
                     )))) {
           EasyThrottle.throttle(
             'controllerStream.error.listen',

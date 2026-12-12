@@ -117,6 +117,8 @@ class SbOrtClient {
     return outputs;
   }
 
+  Future<void> cancelRun() => _channel.invokeMethod<void>('cancelRun');
+
   Future<void> closeSession(SbOrtSession session) async {
     await _channel.invokeMethod<void>('closeSession', {
       'sessionId': session.id,

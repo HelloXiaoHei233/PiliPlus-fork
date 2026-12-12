@@ -324,6 +324,7 @@ class RangeDownloader {
     List<String> preferred, {
     bool startup = false,
     bool probe = false,
+    bool serial = false,
     int priority = 0,
   }) async {
     final stopwatch = Stopwatch()..start();
@@ -338,7 +339,7 @@ class RangeDownloader {
       }
       final candidates = _pieceCandidates(piece, resolver, preferred, round);
       final limit = min(8, candidates.length);
-      final batchWidth = probe ? limit : 2;
+      final batchWidth = serial ? 1 : (probe ? limit : 2);
       final tried = <String>{};
       while (tried.length < limit) {
         cancel.throwIfCancelled();
@@ -424,6 +425,14 @@ class RangeDownloader {
       }
     }
   }
+
+  /// 音轨共享模式：整段只发一个请求，失败后才切换节点。
+  Future<PieceResult> downloadSerial(
+    ByteRange range, CdnResolver resolver, CancelToken cancel,
+  ) => _downloadPiece(
+    _Piece(0, range.start, range.end), resolver, cancel,
+    resolver.rescueCandidates(), serial: true,
+  );
 
   /// 元数据范围（初始化段、索引）：最多三个候选错峰抢跑，三轮重试
   Future<RangeResult> downloadStartupRange(

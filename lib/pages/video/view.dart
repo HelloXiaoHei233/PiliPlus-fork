@@ -333,6 +333,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
 
   @override
   void dispose() {
+    videoDetailController.cancelActiveSbScanIfOwned();
     plPlayerController
       ?..removeStatusLister(playerListener)
       ..removePositionListener(positionListener);
@@ -1210,8 +1211,10 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
         !isFullScreen &&
         !videoDetailController.plPlayerController.isDesktopPip &&
         (videoDetailController.horizontalScreen || isPortrait),
-    onPopInvokedWithResult:
-        videoDetailController.plPlayerController.onPopInvokedWithResult,
+    onPopInvokedWithResult: (didPop, result) {
+      if (didPop) videoDetailController.cancelActiveSbScanIfOwned();
+      videoDetailController.plPlayerController.onPopInvokedWithResult(didPop, result);
+    },
     child: Obx(
       () =>
           !videoDetailController.videoState.value ||

@@ -120,7 +120,10 @@ abstract final class Pref {
     final list = _setting.get(SettingBoxKey.blockSettings) as List?;
     if (list == null || list.length > SegmentType.values.length) {
       return SegmentType.values
-          .map((i) => Pair(first: i, second: SkipType.skipOnce))
+          .map((i) => Pair(
+            first: i,
+            second: i == SegmentType.sponsor ? SkipType.skipOnce : SkipType.skipManually,
+          ))
           .toList();
     }
     return SegmentType.values

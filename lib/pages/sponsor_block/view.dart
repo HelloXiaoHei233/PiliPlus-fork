@@ -9,6 +9,7 @@ import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
 import 'package:PiliPlus/pages/setting/slide_color_picker.dart';
 import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
 import 'package:PiliPlus/pages/setting/widgets/slider_dialog.dart';
+import 'package:PiliPlus/pages/sponsor_block/status_card.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_archive_codec.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
@@ -23,6 +24,7 @@ import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart' show FilteringTextInputFormatter;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 import 'package:hive_ce/hive.dart';
@@ -64,16 +66,20 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   final RxBool _fullInstalled = false.obs;
   final RxBool _busy = false.obs;
   final RxString _busyStage = ''.obs;
-  final RxDouble _downloadProgress = (-1.0).obs;
+  late final Worker _downloadWatcher;
 
   @override
   void initState() {
     super.initState();
+    _downloadWatcher = ever<SbDownloadProgress?>(SbModelManager.instance.download, (value) {
+      if (value == null) _refreshState();
+    });
     _refreshState();
   }
 
   @override
   void dispose() {
+    _downloadWatcher.dispose();
     _textController.dispose();
     super.dispose();
   }
@@ -83,6 +89,9 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     final localStats = await SbDatabase.instance.getLocalStats();
     if (!mounted) return;
     _fullInstalled.value = fullReady;
+    if (_modelTier.code != Pref.sbModelTier) {
+      setState(() => _modelTier = SbModelTier.fromCode(Pref.sbModelTier));
+    }
     _stats.value = localStats;
   }
 
@@ -184,33 +193,17 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   }
 
   Future<void> _onDownloadFullModel() async {
-    if (_busy.value) return;
-    _busy.value = true;
-    _downloadProgress.value = 0.0;
-    _busyStage.value = '正在连接...';
+    if (_busy.value || SbModelManager.instance.isDownloading) return;
     try {
-      await SbModelManager.instance.downloadFullModel(
-        onProgress: (received, total, stage) {
-          _busyStage.value = stage;
-          if (total > 0) {
-            _downloadProgress.value = (received / total).clamp(0.0, 1.0);
-          }
-        },
-      );
-      await SbAiEngine.instance.unloadModels();
-      await _refreshState();
-      if (!mounted) return;
-      setState(() {
-        _modelTier = SbModelTier.full;
-      });
+      if (!await SbModelManager.instance.downloadFullModel()) {
+        SmartDialog.showToast('已取消下载');
+        return;
+      }
       await _setting.put(SettingBoxKey.sbModelTier, SbModelTier.full.code);
-      SmartDialog.showToast('完整模型下载完成，已切换启用');
+      if (!SbAiEngine.instance.hasActiveScan) await SbAiEngine.instance.unloadModels();
+      SmartDialog.showToast('完整模型下载完成');
     } catch (e) {
       SmartDialog.showToast('下载失败：$e');
-    } finally {
-      _busy.value = false;
-      _downloadProgress.value = -1.0;
-      _busyStage.value = '';
     }
   }
 
@@ -265,27 +258,8 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                       size: 20,
                     ),
                     const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '本地识别 · ${st.phase.label}',
-                            style: const TextStyle(
-                              fontSize: 14,
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                          Text(
-                            st.detail.isNotEmpty
-                                ? st.detail
-                                : (loaded ? '模型已就绪' : '未加载模型'),
-                            style: TextStyle(fontSize: 12, color: cs.outline),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (loaded)
+                    Expanded(child: SbScanProgress(st)),
+                    if (loaded && !SbAiEngine.instance.hasActiveScan)
                       TextButton(
                         onPressed: () async {
                           await SbAiEngine.instance.unloadModels();
@@ -323,9 +297,9 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                   ],
                 );
               }),
+              const SbDownloadIndicator(),
               Obx(() {
                 if (!_busy.value) return const SizedBox.shrink();
-                final dl = _downloadProgress.value;
                 return Padding(
                   padding: const EdgeInsets.only(top: 14),
                   child: Column(
@@ -339,16 +313,10 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                               style: TextStyle(fontSize: 12, color: cs.primary),
                             ),
                           ),
-                          if (SbModelManager.instance.isDownloading)
-                            TextButton(
-                              onPressed: SbModelManager.instance.cancelDownload,
-                              child: const Text('取消'),
-                            ),
                         ],
                       ),
                       const SizedBox(height: 4),
                       LinearProgressIndicator(
-                        value: dl >= 0 ? dl : null,
                         minHeight: 4,
                         borderRadius: BorderRadius.circular(2),
                       ),
@@ -450,7 +418,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                   : SbModelTier.lite.title,
               style: TextStyle(fontSize: 13, color: theme.colorScheme.primary),
             ),
-            onTap: () => _showModelTierDialog(theme),
+            onTap: SbModelManager.instance.isDownloading ? null : () => _showModelTierDialog(theme),
           );
         }),
         ListTile(
@@ -494,8 +462,8 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           title: Text('超前扫描范围', style: titleStyle),
           subtitle: Text(
             _lookaheadMinutes <= 0
-                ? '一次性识别整个视频'
-                : '领先当前播放位置 $_lookaheadMinutes 分钟后暂停，随播放继续',
+                ? '不限制超前范围，一次性识别完整视频'
+                : '领先播放位置 $_lookaheadMinutes 分钟后暂停，随播放继续',
             style: subTitleStyle,
           ),
           trailing: Text(
@@ -773,18 +741,9 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   Future<void> _showLookaheadDialog() async {
     final res = await showDialog<int>(
       context: context,
-      builder: (_) => SelectDialog<int>(
-        title: '超前扫描范围',
-        value: _lookaheadMinutes,
-        values: const [
-          (3, '3 分钟'),
-          (5, '5 分钟'),
-          (10, '10 分钟'),
-          (0, '完整视频'),
-        ],
-      ),
+      builder: (_) => _LookaheadDialog(minutes: _lookaheadMinutes),
     );
-    if (res != null && res != _lookaheadMinutes) {
+    if (mounted && res != null && res != _lookaheadMinutes) {
       setState(() => _lookaheadMinutes = res);
       await _setting.put(SettingBoxKey.sbLookaheadMinutes, res);
     }
@@ -1197,4 +1156,74 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
       },
     );
   }
+}
+
+class _LookaheadDialog extends StatefulWidget {
+  final int minutes;
+  const _LookaheadDialog({required this.minutes});
+
+  @override
+  State<_LookaheadDialog> createState() => _LookaheadDialogState();
+}
+
+class _LookaheadDialogState extends State<_LookaheadDialog> {
+  late bool _whole = widget.minutes <= 0;
+  late final _minutes = TextEditingController(text: _whole ? '5' : widget.minutes.toString());
+  final _form = GlobalKey<FormState>();
+
+  @override
+  void dispose() {
+    _minutes.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    if (_whole || _form.currentState!.validate()) {
+      Navigator.pop(context, _whole ? 0 : int.parse(_minutes.text));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: const Text('超前扫描范围'),
+    scrollable: true,
+    content: Form(
+      key: _form,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('扫描完整视频'),
+            value: _whole,
+            onChanged: (v) => setState(() => _whole = v),
+          ),
+          if (!_whole) ...[
+            const SizedBox(height: 8),
+            TextFormField(
+              controller: _minutes,
+              keyboardType: TextInputType.number,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              decoration: const InputDecoration(labelText: '超前时长', suffixText: '分钟', border: OutlineInputBorder()),
+              validator: (v) => (int.tryParse(v ?? '') ?? 0) > 0 ? null : '请输入正整数',
+              onFieldSubmitted: (_) => _save(),
+            ),
+            const SizedBox(height: 12),
+            Wrap(spacing: 8, runSpacing: 4, children: [
+              for (final m in [2, 5, 10, 15, 30])
+                ActionChip(label: Text('$m 分钟'), onPressed: () {
+                  _minutes.text = '$m';
+                  _form.currentState!.validate();
+                }),
+            ]),
+          ],
+        ],
+      ),
+    ),
+    actions: [
+      TextButton(onPressed: Get.back, child: const Text('取消')),
+      TextButton(onPressed: _save, child: const Text('保存')),
+    ],
+  );
 }
