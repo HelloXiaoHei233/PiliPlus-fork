@@ -13,6 +13,7 @@ import 'package:PiliPlus/services/sponsor_block/sb_audio_fetcher.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_decoder.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_fbank.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ort_client.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
@@ -262,6 +263,8 @@ class SbAiEngine with WidgetsBindingObserver {
   SbOrtSession? _headSession;
   CmvnStats? _cmvn;
   SbModelTier? _loadedTier;
+  SbModelInfo? _loadedInfo;
+  SbModelInfo? get loadedInfo => modelLoadedRx.value ? _loadedInfo : null;
   int? _loadedThreads;
   String? _loadedModelKey;
   bool _headHasAcoustic = true;
@@ -331,6 +334,7 @@ class SbAiEngine with WidgetsBindingObserver {
     _headSession = null;
     _cmvn = null;
     _loadedTier = null;
+    _loadedInfo = null;
     _loadedThreads = null;
     _loadedModelKey = null;
     modelLoadedRx.value = false;
@@ -371,10 +375,15 @@ class SbAiEngine with WidgetsBindingObserver {
         _activeCache = keepCache;
       }
 
+      final manager = SbModelManager.instance;
+      final info = paths.tier == SbModelTier.lite
+          ? await manager.builtinInfo
+          : await manager.installedInfo();
+      cancel.throwIfCancelled();
       status.value = status.value.copyWith(
         phase: SbEnginePhase.loadingModel,
         activeTier: paths.tier,
-        detail: '正在加载${paths.tier.title}...',
+        detail: '正在加载${info?.title ?? paths.tier.title}...',
       );
 
       final cmvnJson = jsonDecode(await File(paths.cmvnPath).readAsString());
@@ -406,6 +415,7 @@ class SbAiEngine with WidgetsBindingObserver {
       _headSession = head;
       _headHasAcoustic = head.inputNames.contains('acoustic_feats');
       _loadedTier = paths.tier;
+      _loadedInfo = info;
       _loadedThreads = throttle.intraThreads;
       _loadedModelKey = modelKey;
       modelLoadedRx.value = true;

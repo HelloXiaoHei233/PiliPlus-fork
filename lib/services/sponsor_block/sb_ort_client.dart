@@ -60,6 +60,7 @@ class SbOrtClient {
     String modelPath, {
     required int threads,
     String? role,
+    bool verify = false,
   }) async {
     final result = await _channel.invokeMapMethod<String, dynamic>(
       'createSession',
@@ -67,6 +68,7 @@ class SbOrtClient {
         'modelPath': modelPath,
         'threads': threads,
         if (role != null) 'role': role,
+        if (verify) 'verify': true,
       },
     );
     if (result == null) {

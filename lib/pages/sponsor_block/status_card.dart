@@ -1,4 +1,5 @@
 import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
@@ -137,10 +138,19 @@ class SbStatusCard extends StatelessWidget {
                   Row(
                     children: [
                       Flexible(
-                        child: Text(
-                          tier.title,
-                          style: theme.textTheme.titleSmall,
-                        ),
+                        child: !loaded && tier == SbModelTier.full
+                            ? FutureBuilder<SbModelInfo?>(
+                                future: SbModelManager.instance.installedInfo(),
+                                builder: (_, snapshot) => Text(
+                                  snapshot.data?.title ??
+                                      SbModelTier.lite.title,
+                                  style: theme.textTheme.titleSmall,
+                                ),
+                              )
+                            : Text(
+                                engine.loadedInfo?.title ?? tier.title,
+                                style: theme.textTheme.titleSmall,
+                              ),
                       ),
                       const SizedBox(width: 8),
                       DecoratedBox(

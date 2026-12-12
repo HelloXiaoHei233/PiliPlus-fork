@@ -49,13 +49,14 @@ object SbOrtChannel {
                         val modelPath = call.argument<String>("modelPath")
                         val threads = call.argument<Int>("threads") ?: 1
                         val role = call.argument<String>("role")
+                        val verify = call.argument<Boolean>("verify") == true
                         if (modelPath.isNullOrEmpty()) {
                             result.error("INVALID_ARGS", "Missing modelPath", null)
                             return@setMethodCallHandler
                         }
                         executor.execute {
                             try {
-                                val resp = createSession(modelPath, threads, role)
+                                val resp = createSession(modelPath, threads, role, verify)
                                 mainHandler.post { result.success(resp) }
                             } catch (t: Throwable) {
                                 mainHandler.post {
@@ -130,6 +131,7 @@ object SbOrtChannel {
         modelPath: String,
         threads: Int,
         role: String?,
+        verify: Boolean,
     ): Map<String, Any> {
         val file = File(modelPath)
         require(file.isFile && file.length() > 0L) { "Model file missing or empty: $modelPath" }
@@ -162,6 +164,8 @@ object SbOrtChannel {
                         outputNames.contains("frame_probs")
                 ) { "Head model signature mismatch" }
             }
+
+            if (verify) checkSbModel(env(), session, requireNotNull(role))
 
             val id = UUID.randomUUID().toString()
             sessions[id] = session

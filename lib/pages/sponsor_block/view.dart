@@ -13,6 +13,7 @@ import 'package:PiliPlus/pages/sponsor_block/status_card.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_archive_codec.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/extension/file_ext.dart';
@@ -60,10 +61,10 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   double _otherThreshold = Pref.sbOtherThreshold;
   int _lookaheadMinutes = Pref.sbLookaheadMinutes;
   bool _batteryProtect = Pref.sbBatteryProtect;
-  String _mirrorPrefix = Pref.sbMirrorPrefix;
 
   final Rx<SbLocalStats> _stats = const SbLocalStats().obs;
-  final RxBool _fullInstalled = false.obs;
+  final _builtinInfo = Rxn<SbModelInfo>();
+  final _installedInfo = Rxn<SbModelInfo>();
   final RxBool _busy = false.obs;
   final RxString _busyStage = ''.obs;
   late final Worker _downloadWatcher;
@@ -85,10 +86,13 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   }
 
   Future<void> _refreshState() async {
-    final fullReady = await SbModelManager.instance.isFullModelInstalled();
+    final manager = SbModelManager.instance;
+    final builtin = await manager.builtinInfo;
+    final installed = await manager.installedInfo();
     final localStats = await SbDatabase.instance.getLocalStats();
     if (!mounted) return;
-    _fullInstalled.value = fullReady;
+    _installedInfo.value = installed;
+    _builtinInfo.value = builtin;
     if (_modelTier.code != Pref.sbModelTier) {
       setState(() => _modelTier = SbModelTier.fromCode(Pref.sbModelTier));
     }
@@ -192,16 +196,20 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     }
   }
 
-  Future<void> _onDownloadFullModel() async {
+  Future<void> _onDownloadFullModel({String? customUrl}) async {
     if (_busy.value || SbModelManager.instance.isDownloading) return;
     try {
-      if (!await SbModelManager.instance.downloadFullModel()) {
+      final installed = await SbModelManager.instance.downloadFullModel(
+        customUrl: customUrl,
+      );
+      if (!installed) {
         SmartDialog.showToast('已取消下载');
         return;
       }
       await _setting.put(SettingBoxKey.sbModelTier, SbModelTier.full.code);
       if (!SbAiEngine.instance.hasActiveScan) await SbAiEngine.instance.unloadModels();
-      SmartDialog.showToast('完整模型下载完成');
+      if (mounted) setState(() => _modelTier = SbModelTier.full);
+      SmartDialog.showToast(customUrl == null ? '完整模型下载完成' : '自定义模型已安装');
     } catch (e) {
       SmartDialog.showToast('下载失败：$e');
     }
@@ -225,7 +233,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
         _modelTier = SbModelTier.full;
       });
       await _setting.put(SettingBoxKey.sbModelTier, SbModelTier.full.code);
-      SmartDialog.showToast('完整模型导入成功');
+      SmartDialog.showToast('自定义模型已导入');
     } catch (e) {
       SmartDialog.showToast('模型导入失败：$e');
     } finally {
@@ -402,23 +410,26 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           },
         ),
         Obx(() {
-          final fullOk = _fullInstalled.value;
+          final installed = _installedInfo.value;
+          final selected = _modelTier == SbModelTier.full ? installed : null;
           return ListTile(
             dense: true,
             title: Text('识别模型', style: titleStyle),
             subtitle: Text(
-              _modelTier == SbModelTier.full && !fullOk
+              _modelTier == SbModelTier.full && installed == null
                   ? '完整模型尚未安装，当前使用轻量模型'
-                  : _modelTier.subtitle,
+                  : selected != null && selected.custom
+                      ? selected.version
+                      : _modelTier.subtitle,
               style: subTitleStyle,
             ),
             trailing: Text(
-              _modelTier == SbModelTier.full && fullOk
-                  ? SbModelTier.full.title
-                  : SbModelTier.lite.title,
+              selected?.title ?? SbModelTier.lite.title,
               style: TextStyle(fontSize: 13, color: theme.colorScheme.primary),
             ),
-            onTap: SbModelManager.instance.isDownloading ? null : () => _showModelTierDialog(theme),
+            onTap: SbModelManager.instance.isDownloading || _busy.value
+                ? null
+                : () => _showModelTierDialog(theme),
           );
         }),
         ListTile(
@@ -533,7 +544,10 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     showDialog(
       context: context,
       builder: (ctx) => Obx(() {
-        final fullOk = _fullInstalled.value;
+        final installed = _installedInfo.value;
+        final fullOk = installed != null;
+        final custom = installed?.custom == true;
+        final modelTitle = installed?.title ?? SbModelTier.full.title;
         return AlertDialog(
           title: const Text('识别模型', style: TextStyle(fontSize: 16)),
           content: RadioGroup<SbModelTier>(
@@ -569,13 +583,11 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                   value: SbModelTier.full,
                   enabled: fullOk,
                   title: Text(
-                    fullOk
-                        ? SbModelTier.full.title
-                        : '${SbModelTier.full.title} · 未安装',
+                    installed?.title ?? '${SbModelTier.full.title} · 未安装',
                     style: const TextStyle(fontSize: 14),
                   ),
                   subtitle: Text(
-                    SbModelTier.full.subtitle,
+                    custom ? installed!.version : SbModelTier.full.subtitle,
                     style: const TextStyle(fontSize: 12),
                   ),
                 ),
@@ -590,7 +602,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                         _onDownloadFullModel();
                       },
                       icon: const Icon(Icons.cloud_download_outlined, size: 16),
-                      label: Text(fullOk ? '重新下载完整模型' : '下载完整模型'),
+                      label: Text(fullOk && !custom ? '重新下载完整模型' : '下载完整模型'),
                     ),
                     OutlinedButton.icon(
                       onPressed: () {
@@ -603,11 +615,9 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                     TextButton(
                       onPressed: () {
                         Get.back();
-                        _showMirrorDialog();
+                        _showCustomModelDialog();
                       },
-                      child: Text(
-                        _mirrorPrefix.isEmpty ? '下载加速地址' : '修改加速地址',
-                      ),
+                      child: const Text('自定义模型'),
                     ),
                     if (fullOk)
                       TextButton(
@@ -623,10 +633,10 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                           }
                           await SbAiEngine.instance.unloadModels();
                           await _refreshState();
-                          SmartDialog.showToast('已删除完整模型');
+                          SmartDialog.showToast('已删除$modelTitle');
                         },
                         child: Text(
-                          '删除完整模型',
+                          '删除$modelTitle',
                           style: TextStyle(color: theme.colorScheme.error),
                         ),
                       ),
@@ -643,42 +653,48 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     );
   }
 
-  void _showMirrorDialog() {
-    _textController.text = _mirrorPrefix;
-    showDialog(
+  Future<void> _showCustomModelDialog() async {
+    _textController.clear();
+    final form = GlobalKey<FormState>();
+    final url = await showDialog<String>(
       context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('下载加速地址', style: TextStyle(fontSize: 16)),
-        content: TextFormField(
-          controller: _textController,
-          autofocus: true,
-          decoration: const InputDecoration(
-            hintText: '留空直连，或填写如 https://ghfast.top/',
-            helperText: '仅用于在线下载完整模型，下载完成后会校验文件完整性',
-            helperMaxLines: 2,
+      builder: (ctx) {
+        void submit() {
+          if (form.currentState!.validate()) {
+            Navigator.pop(ctx, _textController.text.trim());
+          }
+        }
+
+        return AlertDialog(
+          title: const Text('自定义模型', style: TextStyle(fontSize: 16)),
+          content: Form(
+            key: form,
+            child: TextFormField(
+              controller: _textController,
+              autofocus: true,
+              keyboardType: TextInputType.url,
+              autocorrect: false,
+              decoration: const InputDecoration(hintText: '输入模型链接'),
+              validator: (value) {
+                final uri = Uri.tryParse(value?.trim() ?? '');
+                if (uri == null ||
+                    !(uri.isScheme('https') || uri.isScheme('http')) ||
+                    uri.host.isEmpty) {
+                  return '请输入有效的模型链接';
+                }
+                return null;
+              },
+              onFieldSubmitted: (_) => submit(),
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              Get.back();
-              setState(() => _mirrorPrefix = '');
-              _setting.put(SettingBoxKey.sbMirrorPrefix, '');
-            },
-            child: const Text('清空'),
-          ),
-          TextButton(onPressed: Get.back, child: const Text('取消')),
-          TextButton(
-            onPressed: () {
-              Get.back();
-              setState(() => _mirrorPrefix = _textController.text.trim());
-              _setting.put(SettingBoxKey.sbMirrorPrefix, _mirrorPrefix);
-            },
-            child: const Text('确定'),
-          ),
-        ],
-      ),
+          actions: [
+            TextButton(onPressed: Get.back, child: const Text('取消')),
+            TextButton(onPressed: submit, child: const Text('确定')),
+          ],
+        );
+      },
     );
+    if (url != null && mounted) await _onDownloadFullModel(customUrl: url);
   }
 
   Future<void> _showThrottleDialog() async {
@@ -910,7 +926,14 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   Widget _aboutItem(TextStyle titleStyle, TextStyle subTitleStyle) => ListTile(
     dense: true,
     title: Text('音频识别模型', style: titleStyle),
-    subtitle: Text('SponsorSkipperNet · $_projectUrl', style: subTitleStyle),
+    subtitle: Obx(() {
+      final engine = SbAiEngine.instance;
+      final phase = engine.status.value.phase;
+      final running = phase.isActive || phase == SbEnginePhase.paused;
+      final selected = _modelTier == SbModelTier.full ? _installedInfo.value : null;
+      final current = (running ? engine.loadedInfo : null) ?? selected ?? _builtinInfo.value;
+      return Text(current?.description ?? '', style: subTitleStyle);
+    }),
     onTap: () => PageUtils.launchURL(_projectUrl),
   );
 
@@ -1168,7 +1191,9 @@ class _LookaheadDialog extends StatefulWidget {
 
 class _LookaheadDialogState extends State<_LookaheadDialog> {
   late bool _whole = widget.minutes <= 0;
-  late final _minutes = TextEditingController(text: _whole ? '5' : widget.minutes.toString());
+  late final _minutes = TextEditingController(
+    text: widget.minutes > 0 ? widget.minutes.toString() : '5',
+  );
   final _form = GlobalKey<FormState>();
 
   @override
@@ -1209,14 +1234,6 @@ class _LookaheadDialogState extends State<_LookaheadDialog> {
               validator: (v) => (int.tryParse(v ?? '') ?? 0) > 0 ? null : '请输入正整数',
               onFieldSubmitted: (_) => _save(),
             ),
-            const SizedBox(height: 12),
-            Wrap(spacing: 8, runSpacing: 4, children: [
-              for (final m in [2, 5, 10, 15, 30])
-                ActionChip(label: Text('$m 分钟'), onPressed: () {
-                  _minutes.text = '$m';
-                  _form.currentState!.validate();
-                }),
-            ]),
           ],
         ],
       ),
