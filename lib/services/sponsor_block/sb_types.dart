@@ -6,8 +6,7 @@ enum SbSegmentSource {
   legacy(0, '导入', '导入的标记数据'),
   aiCache(1, '自动识别', '自动识别并保存的标记'),
   manual(2, '手动', '本地手动添加或修改的标记'),
-  aiLive(3, '本次识别', '本次播放识别出的标记'),
-  ;
+  aiLive(3, '本次识别', '本次播放识别出的标记');
 
   final int code;
   final String badge;
@@ -24,17 +23,8 @@ enum SbSegmentSource {
 
 /// 模型档位
 enum SbModelTier {
-  lite(
-    0,
-    '轻量模型',
-    '内置，体积小、速度快，适合日常使用',
-  ),
-  full(
-    1,
-    '完整模型',
-    '体积约 175 MB，识别精度略高，耗电与内存占用更大',
-  ),
-  ;
+  lite(0, '轻量模型', '内置，体积小、速度快，适合日常使用'),
+  full(1, '完整模型', '体积约 175 MB，识别精度略高，耗电与内存占用更大');
 
   final int code;
   final String title;
@@ -47,10 +37,9 @@ enum SbModelTier {
 
 /// 本地推理速度档位
 enum SbThrottleMode {
-  full(0, '全速', '不限制占空比，尽快完成识别', 2, 1.0, 0.0),
+  full(0, '全速', '不额外限速，尽快完成识别', 2, 1.0, 0.0),
   balanced(1, '均衡', '平衡识别速度与设备发热', 2, 0.25, 5.0),
-  eco(2, '省电', '单线程低功耗运行，减少资源占用', 1, 0.15, 3.0),
-  ;
+  eco(2, '省电', '单线程低功耗运行，减少资源占用', 1, 0.15, 3.0);
 
   final int code;
   final String title;
@@ -84,8 +73,7 @@ enum SbEnginePhase {
   paused('已暂停识别'),
   completed('识别完成'),
   disabled('未开启自动识别'),
-  error('识别出错'),
-  ;
+  error('识别出错');
 
   final String label;
   const SbEnginePhase(this.label);
@@ -103,6 +91,11 @@ class SbEngineStatus {
   final double totalSec;
   final String detail;
   final SbModelTier activeTier;
+  final bool lowBattery;
+  final bool forceRescan;
+
+  bool get running =>
+      phase.isActive || (phase == SbEnginePhase.paused && !lowBattery);
 
   const SbEngineStatus({
     this.phase = SbEnginePhase.idle,
@@ -113,6 +106,8 @@ class SbEngineStatus {
     this.totalSec = 0,
     this.detail = '',
     this.activeTier = SbModelTier.lite,
+    this.lowBattery = false,
+    this.forceRescan = false,
   });
 
   double get progress =>
@@ -127,6 +122,7 @@ class SbEngineStatus {
     double? totalSec,
     String? detail,
     SbModelTier? activeTier,
+    bool? lowBattery,
   }) {
     return SbEngineStatus(
       phase: phase ?? this.phase,
@@ -137,6 +133,8 @@ class SbEngineStatus {
       totalSec: totalSec ?? this.totalSec,
       detail: detail ?? this.detail,
       activeTier: activeTier ?? this.activeTier,
+      lowBattery: lowBattery ?? this.lowBattery,
+      forceRescan: forceRescan,
     );
   }
 }

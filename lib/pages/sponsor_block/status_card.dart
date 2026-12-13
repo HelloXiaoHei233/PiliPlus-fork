@@ -128,56 +128,62 @@ class SbStatusCard extends StatelessWidget {
           children: [
             Obx(() {
               final engine = SbAiEngine.instance;
-              final loaded = engine.modelLoadedRx.value;
-              final tier =
-                  engine.loadedTier ?? SbModelTier.fromCode(Pref.sbModelTier);
-              final minutes = Pref.sbLookaheadMinutes;
+              final resident = engine.loadedInfo;
+              final current = status.running ? engine.currentInfo : null;
+              final minutes = status.forceRescan ? 0 : Pref.sbLookaheadMinutes;
+              Widget modelName(SbModelInfo? info) => Text(
+                info == null
+                    ? SbModelTier.fromCode(Pref.sbModelTier).title
+                    : info.version == '版本未知'
+                    ? info.title
+                    : '${info.title} · ${info.version}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.titleSmall,
+              );
+              Widget modelLine(SbModelInfo? info) {
+                final loaded = info != null && identical(resident, info);
+                return Row(
+                  children: [
+                    Flexible(child: modelName(info)),
+                    const SizedBox(width: 8),
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: loaded
+                            ? cs.secondaryContainer
+                            : cs.surfaceContainerHighest,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 3,
+                        ),
+                        child: Text(
+                          loaded ? '已加载' : '未加载',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: loaded
+                                ? cs.onSecondaryContainer
+                                : cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                );
+              }
+
               final mode = SbThrottleMode.fromCode(Pref.sbThrottleMode).title;
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Row(
-                    children: [
-                      Flexible(
-                        child: !loaded && tier == SbModelTier.full
-                            ? FutureBuilder<SbModelInfo?>(
-                                future: SbModelManager.instance.installedInfo(),
-                                builder: (_, snapshot) => Text(
-                                  snapshot.data?.title ??
-                                      SbModelTier.lite.title,
-                                  style: theme.textTheme.titleSmall,
-                                ),
-                              )
-                            : Text(
-                                engine.loadedInfo?.title ?? tier.title,
-                                style: theme.textTheme.titleSmall,
-                              ),
-                      ),
-                      const SizedBox(width: 8),
-                      DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: loaded
-                              ? cs.secondaryContainer
-                              : cs.surfaceContainerHighest,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 3,
-                          ),
-                          child: Text(
-                            loaded ? '已加载' : '未加载',
-                            style: theme.textTheme.labelSmall?.copyWith(
-                              color: loaded
-                                  ? cs.onSecondaryContainer
-                                  : cs.onSurfaceVariant,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
+                  if (current != null)
+                    modelLine(current)
+                  else
+                    FutureBuilder<SbModelInfo>(
+                      future: SbModelManager.instance.selectedInfo(),
+                      builder: (_, snapshot) => modelLine(snapshot.data),
+                    ),
                   const SizedBox(height: 5),
                   Text(
                     '$mode · ${minutes <= 0 ? '完整视频' : '超前 $minutes 分钟'}',

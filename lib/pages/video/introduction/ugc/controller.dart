@@ -124,6 +124,7 @@ class UgcIntroController extends CommonIntroController with ReloadMixin {
           ..isPageReversed = currentDetail.isPageReversed;
       }
       videoDetail.value = response;
+      videoDetailCtr.onSbPartInfoReady();
       updateIndex(data: response);
       try {
         if (videoDetailCtr.cover.value.isEmpty ||

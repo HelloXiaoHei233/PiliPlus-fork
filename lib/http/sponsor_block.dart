@@ -9,9 +9,11 @@ abstract final class SponsorBlock {
   static Future<LoadingState<List<SegmentItemModel>>> getSkipSegments({
     required String bvid,
     required int cid,
+    bool singlePart = false,
   }) async {
     try {
       final list = await SbDatabase.instance.querySegments(
+        singlePart: singlePart,
         bvid: bvid,
         cid: cid,
       );

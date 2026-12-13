@@ -36,6 +36,47 @@ abstract final class SbArchiveCodec {
     for (final a in ActionType.values) a.name: a.index,
   };
 
+  // Preserve explicit provenance: a manually edited prediction keeps its ai- UUID.
+  static int importSource(String value, String agent, String uuid) {
+    final explicit = switch (value.trim().toLowerCase()) {
+      '0' || 'legacy' => SbSegmentSource.legacy,
+      '1' || 'ai' || 'aicache' || 'local-onnx' => SbSegmentSource.aiCache,
+      '2' || 'manual' => SbSegmentSource.manual,
+      _ => null,
+    };
+    if (explicit != null) return explicit.code;
+    final ua = agent.toLowerCase();
+    if (ua == 'piliplus/manual' || uuid.startsWith('manual-')) {
+      return SbSegmentSource.manual.code;
+    }
+    if (ua.contains('sponsorskippernet') || uuid.startsWith('ai-')) {
+      return SbSegmentSource.aiCache.code;
+    }
+    return SbSegmentSource.legacy.code;
+  }
+
+  static const _columns =
+      'uuid,bvid,cid,start_ms,end_ms,category,action_type,duration_ms,'
+      'votes,source,confidence,created_at';
+  // 0..2 are the only persisted sources. Equal priority restores a backup;
+  // an old in-memory marker (3) must not outrank a manual edit.
+  static const _mergeRow =
+      '''
+    INSERT OR REPLACE INTO segments ($_columns)
+    SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (
+      SELECT 1 FROM segments WHERE uuid = ? AND source BETWEEN 0 AND 2 AND source > ?
+    )
+  ''';
+  static const _mergeTable =
+      '''
+    INSERT OR REPLACE INTO segments ($_columns)
+    SELECT $_columns FROM ext_db.segments AS incoming
+    WHERE incoming.source = ? AND NOT EXISTS (
+      SELECT 1 FROM segments AS local WHERE local.uuid = incoming.uuid
+        AND local.source BETWEEN 0 AND 2 AND local.source > incoming.source
+    )
+  ''';
+
   /// 自动识别并导入压缩包（支持原生 database.zip、单文件 sponsorTimes.csv、混合版 zip、或 .db 快照）
   static Future<SbImportSummary> importArchiveFile(
     String filePath, {
@@ -155,57 +196,30 @@ abstract final class SbArchiveCodec {
   }) async {
     onProgress?.call(0, '正在合并本地标记数据...');
     final db = await SbDatabase.instance.database;
-    final attachPath = sqliteFile.path.replaceAll("'", "''");
-    await db.execute("ATTACH DATABASE '$attachPath' AS ext_db");
-    int imported = 0;
-    int legacyCnt = 0;
-    int aiCnt = 0;
-    int manualCnt = 0;
+    await db.execute('ATTACH DATABASE ? AS ext_db', [sqliteFile.path]);
     try {
-      final before = Sqflite.firstIntValue(
-            await db.rawQuery('SELECT COUNT(*) FROM segments'),
-          ) ??
-          0;
-      await db.execute('''
-        INSERT OR REPLACE INTO segments (
-          uuid, bvid, cid, start_ms, end_ms, category, action_type,
-          duration_ms, votes, source, confidence, created_at
-        )
-        SELECT
-          uuid, bvid, cid, start_ms, end_ms, category, action_type,
-          duration_ms, votes, source, confidence, created_at
-        FROM ext_db.segments
-      ''');
-      final after = Sqflite.firstIntValue(
-            await db.rawQuery('SELECT COUNT(*) FROM segments'),
-          ) ??
-          before;
-      final extCounts = await db.rawQuery(
-        'SELECT source, COUNT(*) as cnt FROM ext_db.segments GROUP BY source',
-      );
-      for (final r in extCounts) {
-        final s = (r['source'] as int?) ?? 0;
-        final c = (r['cnt'] as int?) ?? 0;
-        imported += c;
-        if (s == SbSegmentSource.legacy.code) {
-          legacyCnt += c;
-        } else if (s == SbSegmentSource.aiCache.code) {
-          aiCnt += c;
-        } else {
-          manualCnt += c;
+      return await db.transaction((txn) async {
+        final total =
+            Sqflite.firstIntValue(
+              await txn.rawQuery('SELECT COUNT(*) FROM ext_db.segments'),
+            ) ??
+            0;
+        final counts = <int>[];
+        for (final source in [0, 1, 2]) {
+          counts.add(await txn.rawUpdate(_mergeTable, [source]));
         }
-      }
-      if (imported == 0) imported = after - before;
+        final imported = counts[0] + counts[1] + counts[2];
+        return SbImportSummary(
+          importedCount: imported,
+          skippedCount: total - imported,
+          legacyCount: counts[0],
+          aiCount: counts[1],
+          manualCount: counts[2],
+        );
+      });
     } finally {
       await db.execute('DETACH DATABASE ext_db');
     }
-    return SbImportSummary(
-      importedCount: imported,
-      skippedCount: 0,
-      legacyCount: legacyCnt,
-      aiCount: aiCnt,
-      manualCount: manualCnt,
-    );
   }
 
   static Future<SbImportSummary> _importCsvFile(
@@ -228,6 +242,7 @@ abstract final class SbArchiveCodec {
     int manualCnt = 0;
 
     const batchSize = 4000;
+    final columns = _columns.split(',');
     var pending = <Map<String, Object?>>[];
 
     Future<void> flushPending() async {
@@ -237,15 +252,33 @@ abstract final class SbArchiveCodec {
       await db.transaction((txn) async {
         final batch = txn.batch();
         for (final row in toCommit) {
-          batch.insert(
-            'segments',
-            row,
-            conflictAlgorithm: ConflictAlgorithm.replace,
-          );
+          batch.rawUpdate(_mergeRow, [
+            for (final name in columns) row[name],
+            row['uuid'],
+            row['source'],
+          ]);
         }
-        await batch.commit(noResult: true);
+        final writes = await batch.commit();
+        for (var i = 0; i < writes.length; i++) {
+          if (writes[i] == 0) {
+            skipped++;
+            continue;
+          }
+          imported++;
+          switch (toCommit[i]['source']) {
+            case 0:
+              legacyCnt++;
+            case 1:
+              aiCnt++;
+            case 2:
+              manualCnt++;
+          }
+        }
       });
-      onProgress?.call(baseCount + imported, '已导入 ${baseCount + imported} 条标记...');
+      onProgress?.call(
+        baseCount + imported,
+        '已导入 ${baseCount + imported} 条标记...',
+      );
       // 让出事件循环保持 UI 帧率流畅
       await Future<void>.delayed(Duration.zero);
     }
@@ -254,9 +287,7 @@ abstract final class SbArchiveCodec {
       if (rawLine.trim().isEmpty) continue;
       final fields = _parseCsvLine(rawLine);
       if (colIdx == null) {
-        colIdx = {
-          for (int i = 0; i < fields.length; i++) fields[i].trim(): i,
-        };
+        colIdx = {for (int i = 0; i < fields.length; i++) fields[i].trim(): i};
         if (!colIdx.containsKey('videoID') && !colIdx.containsKey('bvid')) {
           throw const FormatException('CSV 表头缺少 videoID / bvid 字段');
         }
@@ -325,34 +356,13 @@ abstract final class SbArchiveCodec {
           ? rawUuid
           : 'csv-$bvid-$cid-$catIdx-$startMs-$endMs';
 
-      int src = forcedSource ?? SbSegmentSource.legacy.code;
-      if (forcedSource == null) {
-        final explicitSrc = fieldAt('source').trim();
-        final ua = fieldAt('userAgent').toLowerCase();
-        if (explicitSrc == '1' ||
-            explicitSrc == 'ai' ||
-            explicitSrc == 'local-onnx' ||
-            ua.contains('sponsorskippernet') ||
-            uuid.startsWith('ai-')) {
-          src = SbSegmentSource.aiCache.code;
-        } else if (explicitSrc == '2' ||
-            explicitSrc == 'manual' ||
-            uuid.startsWith('manual-')) {
-          src = SbSegmentSource.manual.code;
-        }
-      }
+      final src =
+          forcedSource ??
+          importSource(fieldAt('source'), fieldAt('userAgent'), uuid);
 
       final conf = double.tryParse(fieldAt('confidence'));
       final createdAt =
           int.tryParse(fieldAt('timeSubmitted', 'created_at')) ?? 0;
-
-      if (src == SbSegmentSource.legacy.code) {
-        legacyCnt++;
-      } else if (src == SbSegmentSource.aiCache.code) {
-        aiCnt++;
-      } else {
-        manualCnt++;
-      }
 
       pending.add({
         'uuid': uuid,
@@ -368,8 +378,6 @@ abstract final class SbArchiveCodec {
         'confidence': conf,
         'created_at': createdAt,
       });
-      imported++;
-
       if (pending.length >= batchSize) {
         await flushPending();
       }
@@ -399,7 +407,10 @@ abstract final class SbArchiveCodec {
         .first;
     final modeTag = includeLegacy ? 'hybrid_full' : 'ai_and_manual';
     final workDir = Directory(
-      path.join(tmpDirPath, 'sb_export_${DateTime.now().millisecondsSinceEpoch}'),
+      path.join(
+        tmpDirPath,
+        'sb_export_${DateTime.now().millisecondsSinceEpoch}',
+      ),
     );
     await workDir.create(recursive: true);
     final csvPath = path.join(workDir.path, 'sponsorTimes.csv');
@@ -445,8 +456,7 @@ abstract final class SbArchiveCodec {
           final uuid = _escapeCsv(r['uuid'] as String? ?? '');
           final createdAt = (r['created_at'] as int?) ?? 0;
           final catIdx = (r['category'] as int?) ?? 0;
-          final catName =
-              (catIdx >= 0 && catIdx < SegmentType.values.length)
+          final catName = (catIdx >= 0 && catIdx < SegmentType.values.length)
               ? SegmentType.values[catIdx].name
               : 'sponsor';
           final actIdx = (r['action_type'] as int?) ?? 0;

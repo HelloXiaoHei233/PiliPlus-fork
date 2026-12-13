@@ -252,7 +252,9 @@ class _PostPanelState extends State<PostPanel>
             icon: const Icon(Icons.settings_outlined),
             onPressed: () async {
               await Get.toNamed('/sponsorBlock');
-              if (mounted) setState(() {});
+              if (!mounted) return;
+              controller.refreshSbRules();
+              setState(() {});
             },
           ),
           IconButton(

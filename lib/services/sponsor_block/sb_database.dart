@@ -112,6 +112,7 @@ class SbDatabase {
 
   /// 查询指定视频的本地片段：优先匹配精确 cid 或 cid == 0 的通用标记
   Future<List<SegmentItemModel>> querySegments({
+    bool singlePart = false,
     required String bvid,
     required int cid,
   }) async {
@@ -123,8 +124,8 @@ class SbDatabase {
       whereArgs: [normBvid, cid],
       orderBy: 'source DESC, votes DESC, start_ms ASC',
     );
-    if (rows.isEmpty) {
-      // 若多P视频没有精确匹配 cid 的记录，检查该 BV 下唯一的 cid 记录兜底
+    if (rows.isEmpty && singlePart && cid > 0) {
+      // A re-upload may change a single-part CID. Count all sources first.
       final fallback = await db.query(
         'segments',
         where: 'bvid = ?',
@@ -133,8 +134,10 @@ class SbDatabase {
       );
       if (fallback.isEmpty) return const [];
       final distinctCids = fallback.map((r) => r['cid'] as int).toSet();
-      if (distinctCids.length > 1) return const [];
-      return _rowsToModels(fallback);
+      if (distinctCids.length != 1 || distinctCids.single <= 0) return const [];
+      return _rowsToModels(fallback.where(
+        (row) => row['source'] == SbSegmentSource.legacy.code,
+      ).toList());
     }
     return _rowsToModels(rows);
   }
@@ -360,12 +363,13 @@ class SbDatabase {
     });
   }
 
-  Future<void> updateSegmentCategory(String uuid, SegmentType category) async {
+  Future<void> updateSegmentCategory(String uuid, SegmentType category, {int? newCid}) async {
     final db = await database;
     await db.update(
       'segments',
       {
         'category': category.index,
+        if (newCid != null) 'cid': newCid,
         'source': SbSegmentSource.manual.code,
       },
       where: 'uuid = ?',

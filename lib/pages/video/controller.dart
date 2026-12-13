@@ -570,6 +570,14 @@ class VideoDetailController extends GetxController
   @override
   BlockConfigMixin get blockConfig => plPlayerController;
   @override
+  bool confirmedSinglePart(String bvid, int cid) {
+    if (!isUgc || !Get.isRegistered<UgcIntroController>(tag: heroTag)) return false;
+    final detail = ugcIntroCtr.videoDetail.value;
+    final pages = detail.pages;
+    return detail.bvid == bvid && (detail.videos ?? 1) == 1 &&
+        pages != null && pages.length == 1 && pages.first.cid == cid;
+  }
+  @override
   Player? get player => plPlayerController.videoPlayerController;
   @override
   bool get isFullScreen => plPlayerController.isFullScreen.value;
@@ -578,6 +586,8 @@ class VideoDetailController extends GetxController
   set autoPlay(bool value) => _autoPlay.value = value;
   @override
   bool get preInitPlayer => plPlayerController.preInitPlayer;
+  @override
+  int get pendingStartMs => defaultST?.inMilliseconds ?? 0;
   @override
   int get currPosInMilliseconds =>
       defaultST?.inMilliseconds ?? plPlayerController.positionInMilliseconds;
@@ -724,7 +734,8 @@ class VideoDetailController extends GetxController
     final currentVideoQa = this.currentVideoQa.value;
     if (currentVideoQa == null) return;
     _autoPlay.value = true;
-    playedTime = plPlayerController.videoPlayerController?.state.position;
+    playedTime = plPlayerController.initialSeekFor(bvid, cid.value)?.position ??
+        plPlayerController.videoPlayerController?.state.position;
     plPlayerController
       ..isBuffering.value = false
       ..buffered.value = 0;

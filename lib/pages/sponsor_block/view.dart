@@ -45,6 +45,9 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   static const _projectUrl =
       'https://github.com/std-microblock/SponsorSkipperNet';
 
+  static String _errorText(Object error) =>
+      error is FormatException ? error.message : error.toString();
+
   final _textController = TextEditingController();
   final Box _setting = GStorage.setting;
 
@@ -130,9 +133,10 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
         },
       );
       await _refreshState();
-      SmartDialog.showToast('已导入 ${summary.importedCount} 条标记');
+      final skipped = summary.skippedCount == 0 ? '' : '，跳过 ${summary.skippedCount} 条';
+      SmartDialog.showToast('已导入 ${summary.importedCount} 条标记$skipped');
     } catch (e) {
-      SmartDialog.showToast('导入失败：$e');
+      SmartDialog.showToast('导入失败：${_errorText(e)}');
     } finally {
       _busy.value = false;
       _busyStage.value = '';
@@ -186,7 +190,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
         SmartDialog.showToast('导出完成');
       }
     } catch (e) {
-      SmartDialog.showToast('导出失败：$e');
+      SmartDialog.showToast('导出失败：${_errorText(e)}');
     } finally {
       _busy.value = false;
       _busyStage.value = '';
@@ -206,12 +210,11 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
         SmartDialog.showToast('已取消下载');
         return;
       }
-      await _setting.put(SettingBoxKey.sbModelTier, SbModelTier.full.code);
       if (!SbAiEngine.instance.hasActiveScan) await SbAiEngine.instance.unloadModels();
       if (mounted) setState(() => _modelTier = SbModelTier.full);
       SmartDialog.showToast(customUrl == null ? '完整模型下载完成' : '自定义模型已安装');
     } catch (e) {
-      SmartDialog.showToast('下载失败：$e');
+      SmartDialog.showToast('下载失败：${_errorText(e)}');
     }
   }
 
@@ -226,16 +229,12 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     _busyStage.value = '正在校验并安装模型...';
     try {
       await SbModelManager.instance.importFullModelZip(picked.xFile.path);
-      await SbAiEngine.instance.unloadModels();
+      if (!SbAiEngine.instance.hasActiveScan) await SbAiEngine.instance.unloadModels();
       await _refreshState();
       if (!mounted) return;
-      setState(() {
-        _modelTier = SbModelTier.full;
-      });
-      await _setting.put(SettingBoxKey.sbModelTier, SbModelTier.full.code);
       SmartDialog.showToast('自定义模型已导入');
     } catch (e) {
-      SmartDialog.showToast('模型导入失败：$e');
+      SmartDialog.showToast('模型导入失败：${_errorText(e)}');
     } finally {
       _busy.value = false;
       _busyStage.value = '';
@@ -559,8 +558,8 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
               if (v == SbModelTier.full && !fullOk) return;
               Get.back();
               setState(() => _modelTier = v);
-              await _setting.put(SettingBoxKey.sbModelTier, v.code);
-              await SbAiEngine.instance.unloadModels();
+              await SbModelManager.instance.select(v);
+              if (!SbAiEngine.instance.hasActiveScan) await SbAiEngine.instance.unloadModels();
             },
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -624,14 +623,11 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                         onPressed: () async {
                           Get.back();
                           await SbModelManager.instance.deleteFullModel();
-                          if (_modelTier == SbModelTier.full) {
-                            setState(() => _modelTier = SbModelTier.lite);
-                            await _setting.put(
-                              SettingBoxKey.sbModelTier,
-                              SbModelTier.lite.code,
-                            );
+                          final engine = SbAiEngine.instance;
+                          if (!engine.hasActiveScan ||
+                              identical(engine.currentInfo, installed)) {
+                            await engine.unloadModels();
                           }
-                          await SbAiEngine.instance.unloadModels();
                           await _refreshState();
                           SmartDialog.showToast('已删除$modelTitle');
                         },
@@ -928,10 +924,8 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     title: Text('音频识别模型', style: titleStyle),
     subtitle: Obx(() {
       final engine = SbAiEngine.instance;
-      final phase = engine.status.value.phase;
-      final running = phase.isActive || phase == SbEnginePhase.paused;
       final selected = _modelTier == SbModelTier.full ? _installedInfo.value : null;
-      final current = (running ? engine.loadedInfo : null) ?? selected ?? _builtinInfo.value;
+      final current = engine.currentInfo ?? selected ?? _builtinInfo.value;
       return Text(current?.description ?? '', style: subTitleStyle);
     }),
     onTap: () => PageUtils.launchURL(_projectUrl),

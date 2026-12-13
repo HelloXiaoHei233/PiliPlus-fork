@@ -246,6 +246,7 @@ class AudioController extends GetxController
 
   void _updateCurrItem(DetailItem item) {
     audioItem.value = item;
+    onSbPartInfoReady();
     hasLike.value = item.stat.hasLike_7;
     coinNum.value = item.stat.hasCoin_8 ? 2 : 0;
     hasFav.value = item.stat.hasFav;
@@ -814,6 +815,14 @@ class AudioController extends GetxController
 
   @override
   BlockConfigMixin get blockConfig => this;
+
+  @override
+  bool confirmedSinglePart(String bvid, int cid) {
+    final item = audioItem.value;
+    return item != null && item.item.oid == oid &&
+        IdUtils.av2bv(oid.toInt()) == bvid && item.parts.length == 1 &&
+        item.parts.first.subId.toInt() == cid;
+  }
 
   @override
   int get currPosInMilliseconds => player?.state.position.inMilliseconds ?? 0;

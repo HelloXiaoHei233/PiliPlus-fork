@@ -16,7 +16,7 @@ class SbResults extends StatelessWidget {
 
   String _source(List<SegmentModel> items, SbEngineStatus st) {
     if (items.isEmpty) {
-      return st.phase.isActive || st.phase == SbEnginePhase.paused
+      return st.running
           ? '本次音频识别'
           : '';
     }
@@ -39,7 +39,7 @@ class SbResults extends StatelessWidget {
     return Obx(() {
       final st = controller.sbStatus;
       final items = controller.sbSegmentListRx.toList();
-      final scanning = st.phase.isActive || st.phase == SbEnginePhase.paused;
+      final scanning = st.running;
       return ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: EdgeInsets.fromLTRB(

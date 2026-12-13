@@ -854,5 +854,8 @@ List<SbPredictedSegment> stabilizeStreamingSegments({
     }
   }
 
-  return mergeDiscoveredSegments(outside, stabilizedInside);
+  // Distinct audio islands may be only 2.25 s apart. The usual 2.5 s
+  // segment merge must never bridge an unread region between them.
+  return [...outside, ...mergeDiscoveredSegments(const [], stabilizedInside)]
+    ..sort((a, b) => a.startSec.compareTo(b.startSec));
 }

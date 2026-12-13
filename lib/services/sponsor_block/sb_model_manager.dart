@@ -9,7 +9,10 @@ import 'package:PiliPlus/services/sponsor_block/sb_ort_client.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/accounts/account.dart' show NoAccount;
 import 'package:PiliPlus/utils/path_utils.dart';
+import 'package:PiliPlus/utils/storage.dart';
+import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
+import 'package:synchronized/synchronized.dart';
 import 'package:archive/archive_io.dart';
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
@@ -72,7 +75,38 @@ class SbModelManager {
   File get _customMarker => File(path.join(fullDir, 'custom.id'));
 
   Future<SbModelInfo?>? _installed;
-  Future<SbModelInfo?> installedInfo() => _installed ??= _readInstalledInfo();
+  // Serialize staging separately: downloads and test runs never hold the
+  // publication lock used to open the two sessions.
+  final _install = Lock();
+  final _publication = Lock();
+
+  Future<SbModelInfo?> installedInfo() =>
+      _publication.synchronized(_installedInfo);
+
+  Future<SbModelInfo?> _installedInfo() => _installed ??= _readInstalledInfo();
+
+  Future<SbModelInfo> selectedInfo() async {
+    if (Pref.sbModelTier == SbModelTier.full.code) {
+      final installed = await installedInfo();
+      if (installed != null) return installed;
+    }
+    return builtinInfo;
+  }
+
+  Future<void> select(SbModelTier tier) => _publication.synchronized(
+    () => GStorage.setting.put(SettingBoxKey.sbModelTier, tier.code),
+  );
+
+  Future<T> withActiveModel<T>(
+    Future<T> Function(SbModelPaths paths, String key, SbModelInfo info) use,
+  ) => _publication.synchronized(() async {
+    final paths = await _resolveActiveModelPaths();
+    final key = await _modelKey(paths);
+    final info = paths.tier == SbModelTier.lite
+        ? await builtinInfo
+        : (await _installedInfo())!;
+    return use(paths, key, info);
+  });
 
   Future<SbModelInfo?> _readInstalledInfo() async {
     if (!await isFullModelInstalled()) return null;
@@ -97,7 +131,7 @@ class SbModelManager {
   }
 
   /// 获取当前选定档位的模型文件路径；完整模型未安装时自动回退到内置轻量模型
-  Future<SbModelPaths> resolveActiveModelPaths() async {
+  Future<SbModelPaths> _resolveActiveModelPaths() async {
     final preferred = SbModelTier.fromCode(Pref.sbModelTier);
     if (preferred == SbModelTier.full && await isFullModelInstalled()) {
       final metaFile = File(path.join(fullDir, 'sponsor_head_meta.json'));
@@ -120,8 +154,7 @@ class SbModelManager {
     );
   }
 
-  Future<String> activeModelKey() async {
-    final paths = await resolveActiveModelPaths();
+  Future<String> _modelKey(SbModelPaths paths) async {
     // 同尺寸的不同自定义权重不能复用特征、会话或已扫描状态。
     if (paths.tier == SbModelTier.full && await _customMarker.exists()) {
       return 'custom:${await _customMarker.readAsString()}';
@@ -272,7 +305,10 @@ class SbModelManager {
   }
 
   /// 从本地 ZIP 压缩包导入模型，校验必要文件与模型输入输出签名
-  Future<void> importFullModelZip(String zipPath, {bool custom = true}) async {
+  Future<void> importFullModelZip(String zipPath, {bool custom = true}) =>
+      _install.synchronized(() => _installZip(zipPath, custom));
+
+  Future<void> _installZip(String zipPath, bool custom) async {
     final zipFile = File(zipPath);
     if (!await zipFile.exists()) {
       throw FileSystemException('模型压缩包不存在', zipPath);
@@ -348,25 +384,31 @@ class SbModelManager {
         await File(path.join(stagingDir.path, 'custom.id'))
             .writeAsString(DateTime.now().microsecondsSinceEpoch.toString());
       }
-      final targetDir = Directory(fullDir);
-      final previous = Directory('${fullDir}_previous');
-      if (await previous.exists()) await previous.delete(recursive: true);
-      final replace = await targetDir.exists();
-      if (replace) await targetDir.rename(previous.path);
-      try {
-        await stagingDir.rename(fullDir);
-        _installed = null;
-      } catch (_) {
-        if (replace) await previous.rename(fullDir);
-        rethrow;
-      }
-      if (replace) {
+      await _publication.synchronized(() async {
+        final targetDir = Directory(fullDir);
+        final previous = Directory('${fullDir}_previous');
+        if (await previous.exists()) await previous.delete(recursive: true);
+        final replace = await targetDir.exists();
+        if (replace) await targetDir.rename(previous.path);
         try {
-          await previous.delete(recursive: true);
-        } on FileSystemException {
-          // 安装已完成，下一次替换前再清理旧目录。
+          await stagingDir.rename(fullDir);
+          _installed = null;
+        } catch (_) {
+          if (replace) await previous.rename(fullDir);
+          rethrow;
         }
-      }
+        if (replace) {
+          try {
+            await previous.delete(recursive: true);
+          } on FileSystemException {
+            // 安装已完成，下一次替换前再清理旧目录。
+          }
+        }
+        await GStorage.setting.put(
+          SettingBoxKey.sbModelTier,
+          SbModelTier.full.code,
+        );
+      });
     } catch (_) {
       try {
         if (await stagingDir.exists()) {
@@ -377,11 +419,15 @@ class SbModelManager {
     }
   }
 
-  Future<void> deleteFullModel() async {
+  Future<void> deleteFullModel() => _publication.synchronized(() async {
     final dir = Directory(fullDir);
     if (await dir.exists()) {
       await dir.delete(recursive: true);
     }
     _installed = null;
-  }
+    await GStorage.setting.put(
+      SettingBoxKey.sbModelTier,
+      SbModelTier.lite.code,
+    );
+  });
 }

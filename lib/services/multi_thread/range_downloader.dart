@@ -137,6 +137,14 @@ class PrioritySemaphore {
       return Future.value();
     }
     final waiter = _Waiter(cancel, priority, _sequence++);
+    void onCancel() {
+      // After a grant the caller owns the permit, even before its await resumes.
+      if (_queue.remove(waiter)) {
+        waiter.completer.completeError(const CancelledException());
+      }
+    }
+
+    cancel?.add(onCancel);
     _queue
       ..add(waiter)
       ..sort(
@@ -145,7 +153,7 @@ class PrioritySemaphore {
             : a.sequence - b.sequence,
       );
     _drain();
-    return waiter.completer.future;
+    return waiter.completer.future.whenComplete(() => cancel?.remove(onCancel));
   }
 
   void release() {

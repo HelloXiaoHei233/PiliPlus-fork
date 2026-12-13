@@ -18,6 +18,7 @@ import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/models_new/video/video_shot/data.dart';
 import 'package:PiliPlus/pages/danmaku/danmaku_model.dart';
 import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_scan_scheduler.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/double_tap_type.dart';
@@ -725,6 +726,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     bool autoFullScreenFlag = false,
     int? rotate,
   }) async {
+    final revision = ++_seekRevision;
     try {
       _processing = true;
       this.isLive = isLive;
@@ -738,9 +740,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       // 初始化全屏方向
       _isVertical = isVertical ?? false;
       _aid = aid;
-      _seekRevision++;
       _bvid = bvid;
       this.cid = cid;
+      _publishTarget(seekTo ?? Duration.zero, positionInMilliseconds);
       _epid = epid;
       _seasonId = seasonId;
       _pgcType = pgcType;
@@ -780,6 +782,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       await _initializePlayer();
       onInit?.call();
     } catch (err, stackTrace) {
+      if (revision == _seekRevision) _seekTarget?.invalid = true;
       dataStatus.value = DataStatus.error;
       if (kDebugMode) {
         debugPrint(stackTrace.toString());
@@ -1078,6 +1081,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       /// position
       stream.position.listen((Duration position) {
+        _seekTarget?.observe(position.inMilliseconds);
         final posInSeconds = position.inSeconds;
 
         if (posInSeconds != this.position.value) {
@@ -1187,11 +1191,33 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _subscriptions = null;
   }
 
-  final _seeks = StreamController<Duration>.broadcast(sync: true);
+  final _seeks = StreamController<SbSeekTarget>.broadcast(sync: true);
   int _seekRevision = 0;
+  SbSeekTarget? _seekTarget;
+
+  void _publishTarget(Duration position, int originMs) {
+    _seekTarget?.invalid = true;
+    final target = SbSeekTarget(position, originMs);
+    _seekTarget = target;
+    _seeks.add(target);
+  }
 
   @override
-  Stream<Duration> seeksFor(String bvid, int cid) =>
+  int? nativePositionFor(String bvid, int cid) =>
+      _bvid == bvid && this.cid == cid ? positionInMilliseconds : null;
+
+  @override
+  SbSeekTarget? initialSeekFor(String bvid, int cid) {
+    final target = _seekTarget;
+    if (_bvid != bvid || this.cid != cid || target == null || target.expired) {
+      return null;
+    }
+    target.observe(positionInMilliseconds);
+    return target.confirmed ? null : target;
+  }
+
+  @override
+  Stream<SbSeekTarget> seeksFor(String bvid, int cid) =>
       _seeks.stream.where((_) => _bvid == bvid && this.cid == cid);
 
   /// 跳转至指定位置。只通知最后一次成功提交的落点，不跟随拖动预览。
@@ -1199,6 +1225,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     final player = _videoPlayerController;
     if (_playerCount == 0 || player == null) return;
     final revision = ++_seekRevision;
+    final origin = positionInMilliseconds;
 
     _heartDuration = position.inSeconds;
 
@@ -1206,7 +1233,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     try {
       await player.seek(position);
       if (revision != _seekRevision || player != _videoPlayerController) return;
-      _seeks.add(position);
+      _publishTarget(position, origin);
       _updateIOSPip(position);
     } catch (e) {
       if (kDebugMode) debugPrint('seek failed: $e');
@@ -1706,6 +1733,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     _removeListeners();
+    _seekTarget?.invalid = true;
     _seeks.close();
     _positionListeners.clear();
     _statusListeners.clear();
