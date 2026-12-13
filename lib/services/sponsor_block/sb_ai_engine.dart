@@ -16,6 +16,7 @@ import 'package:PiliPlus/services/sponsor_block/sb_fbank.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ort_client.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_scan_scheduler.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:battery_plus/battery_plus.dart';
@@ -178,6 +179,8 @@ class _MediaFeatureCache {
   final Float32List acoustic4Hz;
   final Uint8List filledMask4Hz;
   int filledBinsCount = 0;
+  // A seek can preempt Head after a window has already committed features.
+  final pendingPredictions = <int>{};
   List<SbPredictedSegment> stabilizedSegments = const [];
 
   _MediaFeatureCache({
@@ -234,6 +237,7 @@ class _MediaFeatureCache {
         filledBinsCount++;
       }
     }
+    pendingPredictions.add(copyStart);
     return (copyStart, copyEnd);
   }
 }
@@ -448,6 +452,7 @@ class SbAiEngine with WidgetsBindingObserver {
     required AudioItem audioItem,
     required String resolvedAudioUrl,
     required int Function() getPlayheadMs,
+    required Stream<Duration> seekEvents,
     required bool Function() isPlayerDisposed,
     required void Function(List<SegmentItemModel> segments, bool isFinal)
     onSegmentsUpdated,
@@ -498,6 +503,30 @@ class SbAiEngine with WidgetsBindingObserver {
       resolvedAudioUrl: resolvedAudioUrl,
       cancelToken: cancel,
     );
+
+    final cursor = SbScanCursor(getPlayheadMs, totalDurationSec);
+    CancelToken? step;
+    SbAudioSlicePlan? activePlan;
+    final seeks = seekEvents.listen((position) {
+      if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) {
+        return;
+      }
+      cursor.seek(position);
+      final current = step;
+      if (current == null || current.isCancelled) return;
+      if (activePlan?.contains(cursor.seconds) == true) return;
+
+      // Only preempt this window. The session, SIDX, completed ranges and
+      // playback's own requests all outlive a seek.
+      current.cancel();
+      unawaited(SbAudioStreamFetcher.cancelNativeDecode());
+      unawaited(_ort.cancelRun());
+      status.value = status.value.copyWith(
+        phase: SbEnginePhase.scanning,
+        scannedSec: _activeCache?.scannedSec ?? 0,
+        detail: '正在定位音频 ${_fmtTime(cursor.seconds)}',
+      );
+    });
 
     try {
       final lowBattery = !forceRescan && await _shouldPauseForLowBattery();
@@ -597,7 +626,11 @@ class SbAiEngine with WidgetsBindingObserver {
         }
       }
 
-      Future<void> runIncrementalHead({required bool isFinalPass}) async {
+      Future<void> runIncrementalHead({
+        required bool isFinalPass,
+        required CancelToken work,
+        double? focus,
+      }) async {
         if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) {
           return;
         }
@@ -619,6 +652,7 @@ class SbAiEngine with WidgetsBindingObserver {
               allIncoming.addAll(
                 await _predictHeadOnIsland(
                   cache: cache,
+                  work: work,
                   b0: b0,
                   b1: b1,
                   totalDurationSec: effectiveTotalSec,
@@ -641,14 +675,19 @@ class SbAiEngine with WidgetsBindingObserver {
           return;
         }
 
-        final seed = lastWrittenRange;
+        final bin = focus == null
+            ? null
+            : (focus * sponsorV2Hz).floor().clamp(0, cache.totalBins - 1);
+        if (bin != null && cache.filledMask4Hz[bin] == 0) return;
+        final seed = bin == null ? lastWrittenRange : (bin, bin + 1);
         if (seed == null) return;
         final (b0, b1) = _findContiguousIsland(
           cache.filledMask4Hz,
           seed.$1,
           seed.$2,
         );
-        if (b1 - b0 <= 4) return;
+        bool inIsland(int bin) => bin >= b0 && bin < b1;
+        if (b1 - b0 <= 4 || !cache.pendingPredictions.any(inIsland)) return;
 
         final islandStart = b0 * sponsorV2StepSec;
         final islandEnd = math.min(effectiveTotalSec, b1 * sponsorV2StepSec);
@@ -661,11 +700,12 @@ class SbAiEngine with WidgetsBindingObserver {
 
         final incoming = await _predictHeadOnIsland(
           cache: cache,
+          work: work,
           b0: b0,
           b1: b1,
           totalDurationSec: effectiveTotalSec,
         );
-        if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) {
+        if (work.isCancelled || gen != _jobGeneration || isPlayerDisposed()) {
           return;
         }
         cache.stabilizedSegments = stabilizeStreamingSegments(
@@ -676,6 +716,7 @@ class SbAiEngine with WidgetsBindingObserver {
           totalDuration: effectiveTotalSec,
           isFinalPass: false,
         );
+        cache.pendingPredictions.removeWhere(inIsland);
         batchesSincePredict = 0;
         await emitCurrentSegments(isFinal: false);
       }
@@ -684,154 +725,159 @@ class SbAiEngine with WidgetsBindingObserver {
         await emitCurrentSegments(isFinal: false);
       }
 
+      bool holding = false;
+      bool missedAudio = false;
       while (remaining.isNotEmpty) {
         if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) {
           return;
         }
-
-        final playheadSec = math.max(0.0, getPlayheadMs() / 1000.0);
-        final nextIdx = _pickNextPlanIndex(plans, remaining, playheadSec);
-        if (nextIdx == null) break;
-        final nextPlan = plans[nextIdx];
-
-        // 超前缓冲休眠（带滞回区间与休眠前 Head 刷新）
-        final lookaheadMin = Pref.sbLookaheadMinutes;
-        if (lookaheadMin > 0 && !forceRescan) {
-          final targetLeadSec = lookaheadMin * 60.0;
-          final resumeMarginSec = math.min(60.0, targetLeadSec * 0.35);
-          final leadAhead = _computeLeadAheadSec(
-            cache.filledMask4Hz,
-            playheadSec,
-          );
-          final isImmediateBatch =
-              nextPlan.keepStartSec <= playheadSec + 15.0 &&
-              nextPlan.keepEndSec >= playheadSec - 2.0;
-
-          if (!isImmediateBatch && leadAhead >= targetLeadSec) {
-            if (batchesSincePredict > 0) {
-              await runIncrementalHead(isFinalPass: false);
-              if (cancel.isCancelled ||
-                  gen != _jobGeneration ||
-                  isPlayerDisposed()) {
-                return;
-              }
-            }
-
-            elapsed.stop();
-            while (!cancel.isCancelled &&
-                Pref.sbLookaheadMinutes == lookaheadMin &&
-                gen == _jobGeneration &&
-                !isPlayerDisposed()) {
-              final curPlayhead = math.max(0.0, getPlayheadMs() / 1000.0);
-              final curLead = _computeLeadAheadSec(
-                cache.filledMask4Hz,
-                curPlayhead,
-              );
-              if (curLead < math.max(15.0, targetLeadSec - resumeMarginSec)) {
-                break;
-              }
-              status.value = status.value.copyWith(
-                phase: SbEnginePhase.paused,
-                scannedSec: cache.scannedSec,
-                totalSec: effectiveTotalSec,
-                detail:
-                    '已读取前方 ${(curLead / 60.0).toStringAsFixed(1)} 分钟音频，随播放继续',
-              );
-              await _interruptibleSleep(const Duration(seconds: 1), cancel);
-            }
-            elapsed.start();
-            continue;
-          }
-        }
-
-        if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) {
-          return;
-        }
-
-        (int, int)? written;
-        try {
-          written = await _processAudioPlanIntoCache(
-            fetcher: fetcher,
-            plan: nextPlan,
-            sessionTag: sessionTag,
-            cache: cache,
-            effectiveTotalSec: effectiveTotalSec,
-            throttle: throttle,
-            getPlayheadMs: getPlayheadMs,
-            cancel: cancel,
-            generation: gen,
-            onStage: (scanned, detail) {
-              if (cancel.isCancelled) return;
-              status.value = status.value.copyWith(
-                phase: SbEnginePhase.scanning,
-                scannedSec: math.max(status.value.scannedSec, math.min(effectiveTotalSec, scanned)),
-                detail: detail,
-              );
-            },
-          );
-        } on CancelledException {
-          rethrow;
-        } catch (sliceErr) {
-          if (cancel.isCancelled || gen != _jobGeneration) return;
-          final fails = (failCounts[nextIdx] ?? 0) + 1;
-          failCounts[nextIdx] = fails;
-          if (kDebugMode) {
-            debugPrint(
-              'SbAiEngine slice $nextIdx retry $fails error: $sliceErr',
-            );
-          }
-          if (fails >= 3) {
-            remaining.remove(nextIdx);
-          } else {
-            await _interruptibleSleep(
-              const Duration(milliseconds: 1200),
-              cancel,
-            );
-          }
+        final delay = cursor.settleDelay;
+        if (delay > Duration.zero) {
+          await _interruptibleSleep(delay, cancel);
           continue;
         }
 
-        if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) {
-          return;
-        }
-
-        remaining.remove(nextIdx);
-        batchesProcessed++;
-        if (written != null) {
-          lastWrittenRange = written;
-          batchesSincePredict++;
-        }
-
-        status.value = status.value.copyWith(
-          phase: SbEnginePhase.scanning,
-          scannedSec: math.max(cache.scannedSec, status.value.scannedSec),
-          speedMultiplier: (cache.scannedSec - initialScanned) * 1000 / math.max(1, elapsed.elapsedMilliseconds),
-          totalSec: effectiveTotalSec,
+        final moved = cursor.hasSeek;
+        if (moved) holding = false;
+        final playhead = cursor.takePlayhead();
+        final lookahead = forceRescan ? 0 : Pref.sbLookaheadMinutes;
+        final (lead, context) = lookahead > 0
+            ? _bufferAt(cache.filledMask4Hz, playhead)
+            : (0.0, 0.0);
+        final nextIdx = nextSbWindow(
+          plans: plans,
+          pending: remaining,
+          playhead: playhead,
+          leadSec: lead,
+          contextSec: context,
+          targetSec: lookahead * 60.0,
+          minContextSec: _minUnfinishedIslandSec,
+          holding: holding,
         );
 
-        final isFinalPass = remaining.isEmpty;
-        final curPlayhead = math.max(0.0, getPlayheadMs() / 1000.0);
-        final nearPlayhead =
-            nextPlan.keepStartSec <= curPlayhead + 90.0 &&
-            nextPlan.keepEndSec >= curPlayhead - 15.0;
+        final work = cancel.child();
+        step = work;
+        try {
+          if ((moved || (nextIdx == null && !holding)) &&
+              cache.pendingPredictions.isNotEmpty) {
+            await runIncrementalHead(
+              isFinalPass: false,
+              work: work,
+              focus: playhead,
+            );
+            work.throwIfCancelled();
+          }
+          if (nextIdx == null) {
+            holding = true;
+            elapsed.stop();
+            status.value = status.value.copyWith(
+              phase: SbEnginePhase.paused,
+              scannedSec: cache.scannedSec,
+              totalSec: effectiveTotalSec,
+              detail: '已读取前方 ${(lead / 60).toStringAsFixed(1)} 分钟音频，随播放继续',
+            );
+            await _interruptibleSleep(const Duration(seconds: 1), work);
+            continue;
+          }
 
-        if (isFinalPass ||
-            batchesProcessed <= 4 ||
-            batchesSincePredict >= 4 ||
-            nearPlayhead) {
-          await runIncrementalHead(isFinalPass: isFinalPass);
+          holding = false;
+          elapsed.start();
+          final plan = plans[nextIdx];
+          activePlan = plan;
+          (int, int)? written;
+          try {
+            written = await _processAudioPlanIntoCache(
+              fetcher: fetcher,
+              plan: plan,
+              sessionTag: sessionTag,
+              cache: cache,
+              effectiveTotalSec: effectiveTotalSec,
+              throttle: throttle,
+              playheadSec: () => cursor.seconds,
+              cancel: work,
+              generation: gen,
+              onStage: (scanned, detail) {
+                if (work.isCancelled) return;
+                status.value = status.value.copyWith(
+                  phase: SbEnginePhase.scanning,
+                  scannedSec: math.min(effectiveTotalSec, scanned),
+                  detail: detail,
+                );
+              },
+            );
+            work.throwIfCancelled();
+            if (written == null) throw StateError('未能解码音频片段');
+          } on CancelledException {
+            rethrow;
+          } catch (error) {
+            work.throwIfCancelled();
+            final fails = (failCounts[nextIdx] ?? 0) + 1;
+            failCounts[nextIdx] = fails;
+            if (kDebugMode) {
+              debugPrint('SbAiEngine slice $nextIdx retry $fails error: $error');
+            }
+            if (fails >= 3) {
+              remaining.remove(nextIdx);
+              missedAudio = true;
+            } else {
+              await _interruptibleSleep(
+                const Duration(milliseconds: 1200),
+                work,
+              );
+            }
+            continue;
+          }
+
+          if (isPlayerDisposed()) return;
+          remaining.remove(nextIdx);
+          batchesProcessed++;
+          lastWrittenRange = written;
+          batchesSincePredict++;
+          status.value = status.value.copyWith(
+            phase: SbEnginePhase.scanning,
+            scannedSec: cache.scannedSec,
+            speedMultiplier:
+                (cache.scannedSec - initialScanned) * 1000 /
+                math.max(1, elapsed.elapsedMilliseconds),
+            totalSec: effectiveTotalSec,
+          );
+
+          final now = cursor.seconds;
+          final nearPlayhead =
+              plan.keepStartSec <= now + 90 && plan.keepEndSec >= now - 15;
+          if (remaining.isNotEmpty &&
+              (batchesProcessed <= 4 ||
+                  batchesSincePredict >= 4 ||
+                  nearPlayhead)) {
+            await runIncrementalHead(isFinalPass: false, work: work);
+          }
+        } catch (_) {
+          // Native cancellation may return a PlatformException. A preempted
+          // window stays pending and never consumes a retry.
+          if (!work.isCancelled) rethrow;
+        } finally {
+          activePlan = null;
+          step = null;
+          work.cancel();
         }
       }
 
       if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) {
         return;
       }
+      // A seek during the final Head cannot invalidate completed features.
+      await runIncrementalHead(isFinalPass: !missedAudio, work: cancel);
+      cancel.throwIfCancelled();
+      if (isPlayerDisposed()) return;
 
-      final finalSegments = cache.stabilizedSegments.where(keepPrediction).toList();
+      final finalSegments = cache.stabilizedSegments
+          .where(keepPrediction)
+          .toList();
       final coverage = cache.totalBins > 0
           ? cache.filledBinsCount / cache.totalBins
           : 0.0;
-      if (coverage >= 0.90) {
+      final complete = !missedAudio && coverage >= 0.90;
+      if (complete) {
         if (Pref.sbAutoSaveHit && finalSegments.isNotEmpty) {
           final savedModels = await SbDatabase.instance.saveAiSegments(
             bvid: bvid,
@@ -861,10 +907,10 @@ class SbAiEngine with WidgetsBindingObserver {
       _activeCache = null;
 
       status.value = status.value.copyWith(
-        phase: coverage >= 0.90 ? SbEnginePhase.completed : SbEnginePhase.error,
-        scannedSec: coverage >= 0.90 ? effectiveTotalSec : finishedScannedSec,
+        phase: complete ? SbEnginePhase.completed : SbEnginePhase.error,
+        scannedSec: complete ? effectiveTotalSec : finishedScannedSec,
         totalSec: effectiveTotalSec,
-        detail: coverage < 0.90
+        detail: !complete
             ? '部分音频读取失败，请重新识别'
             : finalSegments.isEmpty
             ? ''
@@ -889,6 +935,7 @@ class SbAiEngine with WidgetsBindingObserver {
         detail: '识别出错：$e',
       );
     } finally {
+      unawaited(seeks.cancel());
       fetcher.dispose();
       if (_activeJobCancel == cancel) {
         _activeJobCancel = null;
@@ -904,7 +951,7 @@ class SbAiEngine with WidgetsBindingObserver {
     required _MediaFeatureCache cache,
     required double effectiveTotalSec,
     required SbThrottleMode throttle,
-    required int Function() getPlayheadMs,
+    required double Function() playheadSec,
     required CancelToken cancel,
     required int generation,
     required void Function(double, String) onStage,
@@ -919,7 +966,10 @@ class SbAiEngine with WidgetsBindingObserver {
     void stage(double fraction, String label) => onStage(base + span * fraction, '$label $range');
 
     stage(0.12, '正在读取音频');
-    final decoded = await fetcher.fetchAndDecodeSlice(plan, sessionTag,
+    final decoded = await fetcher.fetchAndDecodeSlice(
+      plan,
+      sessionTag,
+      cancelToken: cancel,
       onDecoding: () => stage(0.30, '正在解码音频'),
     );
     if (cancel.isCancelled || generation != _jobGeneration) return null;
@@ -970,8 +1020,8 @@ class SbAiEngine with WidgetsBindingObserver {
       );
 
       stage(0.50 + 0.42 * (++encoded / dspOut.chunks.length), '正在分析音频');
-      final playhead = math.max(0.0, getPlayheadMs() / 1000.0);
-      final lead = _computeLeadAheadSec(cache.filledMask4Hz, playhead);
+      final playhead = playheadSec();
+      final (lead, _) = _bufferAt(cache.filledMask4Hz, playhead);
       final isCatchUp =
           lead < 120.0 ||
           (playhead >= chunk.keepStartSec - 15.0 &&
@@ -1053,6 +1103,7 @@ class SbAiEngine with WidgetsBindingObserver {
 
   Future<List<SbPredictedSegment>> _predictHeadOnIsland({
     required _MediaFeatureCache cache,
+    required CancelToken work,
     required int b0,
     required int b1,
     required double totalDurationSec,
@@ -1116,6 +1167,7 @@ class SbAiEngine with WidgetsBindingObserver {
 
     final offsetSec = startBin * sponsorV2StepSec;
     final headOut = await _runSlidingWindowHead(
+      job: work,
       feats: sliceFeats,
       acoustic: _headHasAcoustic ? sliceAcoustic : null,
       numSteps: numSteps,
@@ -1123,6 +1175,7 @@ class SbAiEngine with WidgetsBindingObserver {
       totalDurationSec: totalDurationSec,
     );
 
+    work.throwIfCancelled();
     return decodeSegmentsFromProbs(
       frameProbs: headOut.frameProbs,
       numSteps: numSteps,
@@ -1146,13 +1199,14 @@ class SbAiEngine with WidgetsBindingObserver {
     })
   >
   _runSlidingWindowHead({
+    required CancelToken job,
     required Float32List feats,
     required Float32List? acoustic,
     required int numSteps,
     required double offsetSec,
     required double totalDurationSec,
   }) async {
-    final job = _activeJobCancel!;
+    job.throwIfCancelled();
     final maxWinSteps = (_maxWindowSec / sponsorV2StepSec).round();
     if (numSteps <= maxWinSteps) {
       return _runSingleHeadWindow(
@@ -1334,47 +1388,6 @@ class SbAiEngine with WidgetsBindingObserver {
     );
   }
 
-  static int? _pickNextPlanIndex(
-    List<SbAudioSlicePlan> plans,
-    Set<int> remaining,
-    double playheadSec,
-  ) {
-    if (remaining.isEmpty) return null;
-
-    // 1. 优先处理覆盖当前播放头的 30s 批次
-    for (final idx in remaining) {
-      final p = plans[idx];
-      if (playheadSec >= p.keepStartSec - 0.5 &&
-          playheadSec < p.keepEndSec + 0.5) {
-        return idx;
-      }
-    }
-
-    // 2. 向播放头之后顺序推进至片尾
-    int? bestForward;
-    double bestForwardStart = double.infinity;
-    for (final idx in remaining) {
-      final p = plans[idx];
-      if (p.keepStartSec >= playheadSec && p.keepStartSec < bestForwardStart) {
-        bestForwardStart = p.keepStartSec;
-        bestForward = idx;
-      }
-    }
-    if (bestForward != null) return bestForward;
-
-    // 3. 回绕至片头补齐播放头之前的未扫区间
-    int? bestWrap;
-    double bestWrapStart = double.infinity;
-    for (final idx in remaining) {
-      final p = plans[idx];
-      if (p.keepStartSec < bestWrapStart) {
-        bestWrapStart = p.keepStartSec;
-        bestWrap = idx;
-      }
-    }
-    return bestWrap;
-  }
-
   static (int, int) _findContiguousIsland(
     Uint8List mask,
     int seedStart,
@@ -1413,16 +1426,19 @@ class SbAiEngine with WidgetsBindingObserver {
     return (b0, b1);
   }
 
-  static double _computeLeadAheadSec(Uint8List mask, double playheadSec) {
-    if (mask.isEmpty) return 0.0;
+  static (double, double) _bufferAt(Uint8List mask, double playheadSec) {
+    if (mask.isEmpty) return (0.0, 0.0);
     final curBin = (playheadSec * sponsorV2Hz).floor().clamp(0, mask.length - 1);
-    if (mask[curBin] == 0) return 0.0;
-    final (_, b1) = _findContiguousIsland(
+    if (mask[curBin] == 0) return (0.0, 0.0);
+    final (b0, b1) = _findContiguousIsland(
       mask,
       curBin,
       math.min(mask.length, curBin + 1),
     );
-    return math.max(0.0, b1 * sponsorV2StepSec - playheadSec);
+    return (
+      math.max(0.0, b1 * sponsorV2StepSec - playheadSec),
+      (b1 - b0) * sponsorV2StepSec,
+    );
   }
 
   static int _computeCooldownMs({

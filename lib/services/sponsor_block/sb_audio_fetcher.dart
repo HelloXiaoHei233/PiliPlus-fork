@@ -13,6 +13,7 @@ import 'package:PiliPlus/services/multi_thread/range_downloader.dart'
     show ByteRange, CancelToken, CancelledException;
 import 'package:PiliPlus/services/multi_thread/sidx.dart';
 import 'package:PiliPlus/services/multi_thread_proxy.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_scan_scheduler.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:flutter/foundation.dart' show kDebugMode, debugPrint;
 import 'package:flutter/services.dart' show MethodChannel;
@@ -23,15 +24,13 @@ import 'package:media_kit/media_kit.dart';
 import 'package:media_kit/src/player/native/core/initializer.dart';
 import 'package:path/path.dart' as path;
 
-class SbAudioSlicePlan {
+class SbAudioSlicePlan extends SbScanWindow {
   final int index;
   final int byteStart;
   final int byteEnd;
   final int coreByteOffsetInSlice;
   final int? nextCoreByteOffsetInSlice;
   final double decodeStartSec;
-  final double keepStartSec;
-  final double keepEndSec;
   final bool isFirst;
   final bool isLast;
 
@@ -42,8 +41,8 @@ class SbAudioSlicePlan {
     required this.coreByteOffsetInSlice,
     required this.nextCoreByteOffsetInSlice,
     required this.decodeStartSec,
-    required this.keepStartSec,
-    required this.keepEndSec,
+    required super.keepStartSec,
+    required super.keepEndSec,
     required this.isFirst,
     required this.isLast,
   });
@@ -187,11 +186,13 @@ class SbAudioStreamFetcher {
         directUrl,
         initRange.start,
         initRange.end,
+        cancelToken,
       );
       final idxBytes = await _fetchDirectRange(
         directUrl,
         indexRange.start,
         indexRange.end,
+        cancelToken,
       );
       final parsed = parseSidx(idxBytes, indexRange.start);
       if (parsed != null && parsed.isNotEmpty) {
@@ -201,7 +202,7 @@ class SbAudioStreamFetcher {
       }
     }
 
-    final probe = await _fetchDirectRange(directUrl, 0, 65535);
+    final probe = await _fetchDirectRange(directUrl, 0, 65535, cancelToken);
     final cleanInit = _extractCleanFtypMoov(probe);
     final sidxOffset = _findBoxOffset(probe, 'sidx');
     if (cleanInit != null && sidxOffset != null) {
@@ -225,6 +226,7 @@ class SbAudioStreamFetcher {
   Future<SbDecodedAudioSlice?> fetchAndDecodeSlice(
     SbAudioSlicePlan plan,
     String sessionTag, {
+    required CancelToken cancelToken,
     required void Function() onDecoding,
   }) async {
     cancelToken.throwIfCancelled();
@@ -253,6 +255,7 @@ class SbAudioStreamFetcher {
         directUrl,
         plan.byteStart,
         plan.byteEnd,
+        cancelToken,
       );
     }
     cancelToken.throwIfCancelled();
@@ -384,7 +387,12 @@ class SbAudioStreamFetcher {
     }
   }
 
-  Future<Uint8List> _fetchDirectRange(String url, int start, int end) async {
+  Future<Uint8List> _fetchDirectRange(
+    String url,
+    int start,
+    int end,
+    CancelToken cancelToken,
+  ) async {
     final client = _directClient ??= (HttpClient()
       ..connectionTimeout = const Duration(seconds: 8)
       ..idleTimeout = const Duration(seconds: 20)
@@ -399,20 +407,17 @@ class SbAudioStreamFetcher {
     for (final candidate in candidates) {
       if (candidate.isEmpty) continue;
       cancelToken.throwIfCancelled();
+      // This client belongs only to the serial analysis loop, not playback.
+      // Abort connection setup and stalled response bodies as well as headers.
+      cancelToken.add(dispose);
       try {
         final req = await client.getUrl(Uri.parse(candidate));
+        cancelToken.throwIfCancelled();
         req.headers
           ..set(HttpHeaders.rangeHeader, 'bytes=$start-$end')
           ..set(HttpHeaders.userAgentHeader, BrowserUa.pc)
           ..set(HttpHeaders.refererHeader, HttpString.baseUrl);
-        void abort() => req.abort();
-        cancelToken.add(abort);
-        HttpClientResponse resp;
-        try {
-          resp = await req.close().timeout(const Duration(seconds: 12));
-        } finally {
-          cancelToken.remove(abort);
-        }
+        final resp = await req.close().timeout(const Duration(seconds: 12));
         if (resp.statusCode != HttpStatus.partialContent &&
             resp.statusCode != HttpStatus.ok) {
           await resp.drain<void>();
@@ -428,6 +433,8 @@ class SbAudioStreamFetcher {
         lastErr = e;
         if (cancelToken.isCancelled) rethrow;
         if (kDebugMode) debugPrint('SbAudioStreamFetcher direct fetch err: $e');
+      } finally {
+        cancelToken.remove(dispose);
       }
     }
     throw lastErr ?? const HttpException('无法拉取音轨分片');

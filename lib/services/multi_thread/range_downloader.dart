@@ -178,6 +178,10 @@ class RangeDownloader {
     try {
       cancel.throwIfCancelled();
       final request = await _client.getUrl(Uri.parse(url));
+      if (cancel.isCancelled) {
+        request.abort();
+        throw const CancelledException();
+      }
       request.headers
         ..set(HttpHeaders.rangeHeader, 'bytes=${piece.start}-${piece.end}')
         ..set(HttpHeaders.userAgentHeader, BrowserUa.pc)
@@ -220,6 +224,7 @@ class RangeDownloader {
       resolver.success(url, bytes.length / seconds);
       return PieceResult(bytes, contentRange.$3, url);
     } catch (e) {
+      cancel.throwIfCancelled();
       if (e is! CancelledException) resolver.failure(url, e, received);
       rethrow;
     } finally {

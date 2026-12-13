@@ -1,4 +1,4 @@
-import 'dart:async' show StreamSubscription, Timer;
+import 'dart:async' show StreamController, StreamSubscription, Timer;
 import 'dart:convert' show ascii, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show max, min;
@@ -738,6 +738,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       // 初始化全屏方向
       _isVertical = isVertical ?? false;
       _aid = aid;
+      _seekRevision++;
       _bvid = bvid;
       this.cid = cid;
       _epid = epid;
@@ -1186,15 +1187,26 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _subscriptions = null;
   }
 
-  /// 跳转至指定位置
+  final _seeks = StreamController<Duration>.broadcast(sync: true);
+  int _seekRevision = 0;
+
+  @override
+  Stream<Duration> seeksFor(String bvid, int cid) =>
+      _seeks.stream.where((_) => _bvid == bvid && this.cid == cid);
+
+  /// 跳转至指定位置。只通知最后一次成功提交的落点，不跟随拖动预览。
   Future<void> seekTo(Duration position) async {
-    if (_playerCount == 0) return;
+    final player = _videoPlayerController;
+    if (_playerCount == 0 || player == null) return;
+    final revision = ++_seekRevision;
 
     _heartDuration = position.inSeconds;
 
     danmakuController?.clear();
     try {
-      await _videoPlayerController?.seek(position);
+      await player.seek(position);
+      if (revision != _seekRevision || player != _videoPlayerController) return;
+      _seeks.add(position);
       _updateIOSPip(position);
     } catch (e) {
       if (kDebugMode) debugPrint('seek failed: $e');
@@ -1379,7 +1391,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   // 双击播放、暂停
   Future<void> onDoubleTapCenter() async {
     if (!isLive && isCompleted) {
-      await videoPlayerController!.seek(Duration.zero);
+      await seekTo(Duration.zero);
       await videoPlayerController!.play();
     } else if (videoPlayerController!.state.playing) {
       await pause();
@@ -1694,6 +1706,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     _removeListeners();
+    _seeks.close();
     _positionListeners.clear();
     _statusListeners.clear();
     _stopWakeLockTimer();

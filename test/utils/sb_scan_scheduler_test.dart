@@ -1,0 +1,100 @@
+import 'package:PiliPlus/services/sponsor_block/sb_scan_scheduler.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  final plans = List.generate(
+    20,
+    (i) => SbScanWindow(keepStartSec: i * 30.0, keepEndSec: (i + 1) * 30.0),
+  );
+  int? pick(
+    double time,
+    Set<int> pending, {
+    double lead = 0,
+    double context = 0,
+    double target = 0,
+    bool holding = false,
+  }) => nextSbWindow(
+    plans: plans,
+    pending: pending,
+    playhead: time,
+    leadSec: lead,
+    contextSec: context,
+    targetSec: target,
+    minContextSec: 120,
+    holding: holding,
+  );
+
+  test(
+    'latest committed seek wins even across adjacent slice boundaries',
+    () async {
+      var nativeMs = 29500;
+      final cursor = SbScanCursor(() => nativeMs, 600);
+      cursor.seek(const Duration(minutes: 8));
+      cursor.seek(const Duration(minutes: 4));
+      cursor.seek(const Duration(milliseconds: 30100));
+      await Future<void>.delayed(const Duration(milliseconds: 160));
+      expect(cursor.hasSeek, isTrue);
+      expect(pick(cursor.takePlayhead(), {0, 1, 8, 16}), 1);
+      expect(cursor.hasSeek, isFalse);
+      nativeMs = 31200;
+      expect(cursor.seconds, 31.2);
+    },
+  );
+
+  test('a seek to an exact boundary picks the new window, not its padding', () {
+    expect(pick(300, {0, 9, 10, 11}), 10);
+    expect(pick(299.9, {0, 9, 10, 11}), 9);
+  });
+
+  test('scrubbing leaves every uncommitted window available exactly once', () {
+    final pending = {for (var i = 0; i < plans.length; i++) i};
+    expect(pick(2, pending), 0); // interrupted before writing
+    final visited = <int>[];
+    for (final t in [421.0, 63.0, 421.0, 599.0, 599.0, 1.0]) {
+      final i = pick(t, pending)!;
+      visited.add(i);
+      pending.remove(i);
+    }
+    expect(visited, [14, 2, 15, 19, 18, 0]);
+    while (pending.isNotEmpty) {
+      final index = pick(599, pending)!;
+      expect(pending.remove(index), isTrue);
+      visited.add(index);
+    }
+    expect(visited.toSet().length, plans.length);
+    expect(visited.length, plans.length);
+  });
+
+  test(
+    'a seek into a hole overrides lookahead sleep; covered targets can wait',
+    () {
+      const pending = {0, 1, 2, 3, 10, 11, 12};
+      expect(pick(305, pending, target: 60, holding: true), 10);
+      expect(pick(240, pending, lead: 60, context: 180, target: 60), isNull);
+      expect(
+        pick(250, pending, lead: 50, context: 180, target: 60, holding: true),
+        isNull,
+      );
+      expect(
+        pick(270, pending, lead: 30, context: 180, target: 60, holding: true),
+        10,
+      );
+    },
+  );
+
+  test(
+    'one-minute lookahead obtains enough context on either side of a seek',
+    () {
+      expect(pick(0, {2, 3}, lead: 60, context: 60, target: 60), 2);
+      expect(pick(180, {0, 5, 8}, lead: 60, context: 60, target: 60), 5);
+      expect(pick(180, {0, 8}, lead: 60, context: 60, target: 60), 8);
+      expect(pick(180, {0, 3, 8}, lead: 60, context: 120, target: 60), isNull);
+    },
+  );
+
+  test('a tail seek fills adjacent context before resting or backfilling', () {
+    expect(pick(590, {0, 17, 18}, lead: 10, context: 30, target: 60), 18);
+    expect(pick(590, {0, 15}, lead: 10, context: 120, target: 60), isNull);
+    expect(pick(590, {0, 15}, lead: 10, context: 120), 15);
+  });
+}

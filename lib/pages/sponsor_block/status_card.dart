@@ -88,7 +88,7 @@ class SbScanProgress extends StatelessWidget {
           if (!loading) ...[
             const SizedBox(height: 8),
             Text(
-              '已扫描 ${_time(st.scannedSec)} / ${_time(st.totalSec)} · ${(st.progress * 100).toStringAsFixed(1)}%',
+              '累计扫描 ${_time(st.scannedSec)} / ${_time(st.totalSec)} · ${(st.progress * 100).toStringAsFixed(1)}%',
               style: theme.textTheme.bodySmall,
             ),
           ],

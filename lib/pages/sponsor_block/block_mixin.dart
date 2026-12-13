@@ -26,6 +26,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 
 mixin BlockConfigMixin {
+  Stream<Duration> seeksFor(String bvid, int cid) =>
+      const Stream<Duration>.empty();
+
   late final pgcSkipType = Pref.pgcSkipType;
   late final enablePgcSkip = pgcSkipType != SkipType.disable;
   late final enableSponsorBlock = Pref.enableSponsorBlock;
@@ -284,6 +287,7 @@ mixin BlockMixin on GetxController {
         audioItem: audioItem,
         resolvedAudioUrl: audioUrl,
         getPlayheadMs: () => currPosInMilliseconds,
+        seekEvents: blockConfig.seeksFor(bvid, cid),
         isPlayerDisposed: () => !_isCurrent(owner),
         forceRescan: forceRescan,
         onSegmentsUpdated: (items, isFinal) {
