@@ -13,7 +13,12 @@ class SbScanWindow {
 /// Shared by the player and a late subscriber. Expiry is measured from the
 /// original commit, never from a resubscription after switching audio.
 class SbSeekTarget {
-  SbSeekTarget(this.position, this.originMs);
+  SbSeekTarget(this.position, this.originMs, {this.opening = false})
+    : _armed = !opening;
+
+  final bool opening;
+  bool _armed;
+  void arm() => _armed = true;
   final Duration position;
   final int originMs;
   final age = Stopwatch()..start();
@@ -22,19 +27,108 @@ class SbSeekTarget {
 
   // Native playback can already be several seconds ahead by the next batch.
   void observe(int ms) {
+    if (!_armed || expired || confirmed) return;
     final target = position.inMilliseconds;
+    if (opening) {
+      // Only a sample from the post-open subscription may confirm a start.
+      // A stale equal-value sample must not confirm a same-position reopen.
+      if (ms != originMs && ms >= target && ms - target <= 2000) {
+        confirmed = true;
+      }
+      return;
+    }
     // Before SIDX is available, a reverse seek cannot be confirmed merely
     // because the old position moved a little toward the target.
-    if (reached(ms) && (target >= originMs || ms <= target)) confirmed = true;
+    if (reached(ms) &&
+        (target >= originMs ||
+            ms <= target ||
+            (originMs - target > 2000 && ms - target <= 2000))) {
+      confirmed = true;
+    }
   }
 
   bool get expired => invalid || age.elapsed >= const Duration(seconds: 12);
 
   bool reached(int actualMs) {
+    if (!_armed || opening) return false;
     final target = position.inMilliseconds;
     if (actualMs == target) return true;
     if (actualMs == originMs || (actualMs - target).abs() > 2000) return false;
     return target >= originMs ? actualMs >= target : actualMs < originMs;
+  }
+}
+
+/// Opening a source supersedes all requests from its predecessor. A failed
+/// seek never advances the successful sequence or prevents an open from arming.
+class SbSeekTimeline {
+  int _source = 0;
+  int _issued = 0;
+  int _published = 0;
+  bool _opening = false;
+  bool _beforeOpen = false;
+  int get source => _source;
+  SbSeekTarget? _target;
+
+  SbSeekTarget? get pending {
+    final t = _target;
+    return t == null || t.expired || t.confirmed ? null : t;
+  }
+
+  int beginOpen(Duration start, int originMs) {
+    _opening = true;
+    _beforeOpen = true;
+    _target?.invalid = true;
+    _target = SbSeekTarget(start, originMs, opening: true);
+    return ++_source;
+  }
+
+  bool current(int source) => source == _source;
+  bool get beforeOpen => _beforeOpen;
+
+  Duration resumeAt(Duration actual) {
+    final t = pending;
+    if (t == null) return actual;
+    // Do not jump backwards to a stale seek when playback has caught up.
+    if (actual.inMilliseconds != t.originMs &&
+        (actual - t.position).abs() <= const Duration(seconds: 2)) {
+      return actual;
+    }
+    return t.position;
+  }
+
+  void startingPlayerOpen(int source) {
+    if (current(source)) _beforeOpen = false;
+  }
+
+  void opened(int source) {
+    if (!current(source)) return;
+    _opening = false;
+    _beforeOpen = false;
+    _target?.arm();
+  }
+
+  void invalidate() {
+    _source++;
+    _opening = false;
+    _beforeOpen = false;
+    _target?.invalid = true;
+    _target = null;
+  }
+
+  void observe(int source, int ms) {
+    if (current(source) && !_opening) _target?.observe(ms);
+  }
+
+  // While the previous media is still being paused a native seek belongs
+  // to that media, not the new open which is about to replace it.
+  (int, int) request() => (_beforeOpen ? _source - 1 : _source, ++_issued);
+
+  SbSeekTarget? commit((int, int) request, Duration position, int originMs) {
+    final (source, sequence) = request;
+    if (!current(source) || sequence <= _published) return null;
+    _published = sequence;
+    _target?.invalid = true;
+    return _target = SbSeekTarget(position, originMs, opening: _opening);
   }
 }
 

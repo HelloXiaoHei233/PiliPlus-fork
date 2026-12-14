@@ -34,6 +34,23 @@ void main() {
     expect(items, [old, safe]);
   });
 
+  test('final output merges within one island but not across a 9-bin hole', () {
+    SbPredictedSegment span(double a, double b) => SbPredictedSegment(
+      category: SegmentType.sponsor,
+      startSec: a,
+      endSec: b,
+      confidence: 0.9,
+    );
+    final items = finalizeSbIslands([
+      [span(122.25, 145)],
+      [span(90, 99), span(100, 120)],
+    ]);
+    expect(items.map((s) => (s.startSec, s.endSec)), [
+      (90.0, 120.0),
+      (122.25, 145.0),
+    ]);
+  });
+
   test('only a lookahead hold has a running task', () {
     const hold = SbEngineStatus(phase: SbEnginePhase.paused);
     expect(hold.running, isTrue);

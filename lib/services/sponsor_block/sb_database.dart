@@ -47,13 +47,16 @@ class SbDatabase {
     await Directory(appSupportDirPath).create(recursive: true);
     return openDatabase(
       dbPath,
-      version: 2,
+      version: 3,
       onCreate: (db, version) async {
         await _createSchema(db);
       },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await _createScanStateTable(db);
+        }
+        if (oldVersion < 3) {
+          await db.execute('ALTER TABLE segments ADD COLUMN origin_cid INTEGER');
         }
       },
     );
@@ -65,6 +68,7 @@ class SbDatabase {
         uuid TEXT PRIMARY KEY,
         bvid TEXT NOT NULL,
         cid INTEGER NOT NULL DEFAULT 0,
+        origin_cid INTEGER,
         start_ms INTEGER NOT NULL,
         end_ms INTEGER NOT NULL,
         category INTEGER NOT NULL,
@@ -118,28 +122,44 @@ class SbDatabase {
   }) async {
     final db = await database;
     final normBvid = normalizeBvid(bvid);
+    final allowBorrow = singlePart && cid > 0;
     final rows = await db.query(
       'segments',
-      where: 'bvid = ? AND (cid = ? OR cid = 0)',
-      whereArgs: [normBvid, cid],
+      where: allowBorrow ? 'bvid = ?' : 'bvid = ? AND (cid = ? OR cid = 0)',
+      whereArgs: [normBvid, if (!allowBorrow) cid],
       orderBy: 'source DESC, votes DESC, start_ms ASC',
     );
-    if (rows.isEmpty && singlePart && cid > 0) {
-      // A re-upload may change a single-part CID. Count all sources first.
-      final fallback = await db.query(
-        'segments',
-        where: 'bvid = ?',
-        whereArgs: [normBvid],
-        orderBy: 'source DESC, votes DESC, start_ms ASC',
-      );
-      if (fallback.isEmpty) return const [];
-      final distinctCids = fallback.map((r) => r['cid'] as int).toSet();
-      if (distinctCids.length != 1 || distinctCids.single <= 0) return const [];
-      return _rowsToModels(fallback.where(
-        (row) => row['source'] == SbSegmentSource.legacy.code,
-      ).toList());
+    if (!allowBorrow) return _rowsToModels(rows);
+
+    bool direct(Map<String, Object?> r) => r['cid'] == cid || r['cid'] == 0;
+    final exact = rows.where(direct).toList();
+    final others = rows
+        .where((r) => !direct(r))
+        .map((r) => r['cid'] as int)
+        .toSet();
+    if (others.length != 1 || others.single <= 0) return _rowsToModels(exact);
+    final old = others.single;
+    // A manual edit made on a borrowed row is the evidence linking the
+    // timelines. An unrelated local entry or a generic CID is not evidence.
+    final origins = exact
+        .where(
+          (r) => r['cid'] == cid && r['source'] == SbSegmentSource.manual.code,
+        )
+        .map((r) => r['origin_cid'])
+        .whereType<int>()
+        .toSet();
+    if (exact.isNotEmpty && (origins.length != 1 || origins.single != old)) {
+      return _rowsToModels(exact);
     }
-    return _rowsToModels(rows);
+    return _rowsToModels(
+      rows
+          .where(
+            (r) =>
+                direct(r) ||
+                (r['cid'] == old && r['source'] == SbSegmentSource.legacy.code),
+          )
+          .toList(),
+    );
   }
 
   List<SegmentItemModel> _rowsToModels(List<Map<String, Object?>> rows) {
@@ -179,48 +199,11 @@ class SbDatabase {
     required int durationMs,
     required List<SbPredictedSegment> segments,
     bool persistToDb = true,
+    bool Function()? valid,
+    bool Function(SegmentItemModel)? keep,
   }) async {
     final normBvid = normalizeBvid(bvid);
-    final now = DateTime.now().millisecondsSinceEpoch;
     final models = <SegmentItemModel>[];
-
-    final db = persistToDb ? await database : null;
-    await db?.transaction((txn) async {
-      // 仅清理该视频旧的 AI 缓存记录，绝不覆盖手动打点或原生库高赞数据
-      await txn.delete(
-        'segments',
-        where: 'bvid = ? AND cid = ? AND source = ?',
-        whereArgs: [normBvid, cid, SbSegmentSource.aiCache.code],
-      );
-      for (final seg in segments) {
-        final startMs = (seg.startSec * 1000).round();
-        final endMs = (seg.endSec * 1000).round();
-        final id =
-            'ai-${normBvid}_$cid-${seg.category.index}-$startMs-$endMs';
-        await txn.insert(
-          'segments',
-          {
-            'uuid': id,
-            'bvid': normBvid,
-            'cid': cid,
-            'start_ms': startMs,
-            'end_ms': endMs,
-            'category': seg.category.index,
-            'action_type': seg.actionType.index,
-            'duration_ms': durationMs,
-            'votes': 1,
-            'source': SbSegmentSource.aiCache.code,
-            'confidence': seg.confidence,
-            'created_at': now,
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
-      }
-    });
-
-    final srcCode = persistToDb
-        ? SbSegmentSource.aiCache.code
-        : SbSegmentSource.aiLive.code;
     for (final seg in segments) {
       final startMs = (seg.startSec * 1000).round();
       final endMs = (seg.endSec * 1000).round();
@@ -234,55 +217,218 @@ class SbDatabase {
           uuid: id,
           videoDuration: durationMs > 0 ? durationMs : null,
           votes: 1,
-          source: srcCode,
+          source: SbSegmentSource.aiLive.code,
           confidence: seg.confidence,
         ),
       );
     }
-    return models;
+    if (!persistToDb) return models;
+    return persistLiveSegments(
+      bvid: normBvid,
+      cid: cid,
+      durationMs: durationMs,
+      items: models,
+      replaceCache: true,
+      valid: valid,
+      keep: keep,
+    );
   }
 
-  /// 将当前内存中的 AI 实时片段手动持久化到本地库
-  Future<void> persistLiveSegments({
+  // Recheck the page/job after acquiring SQLite, not just before queueing.
+  // Throwing inside a transaction rolls back its own writes only.
+  static void _checkCurrent(bool Function()? valid) {
+    if (valid != null && !valid()) throw const SbWriteSuperseded();
+  }
+
+  Future<List<SegmentItemModel>> persistLiveSegments({
     required String bvid,
     required int cid,
     required int durationMs,
     required List<SegmentItemModel> items,
+    bool replaceCache = false,
+    SegmentItemModel? Function(SegmentItemModel)? resolve,
+    bool Function()? valid,
+    bool Function(SegmentItemModel)? keep,
   }) async {
     final db = await database;
-    final normBvid = normalizeBvid(bvid);
-    final now = DateTime.now().millisecondsSinceEpoch;
-    await db.transaction((txn) async {
-      for (final item in items) {
-        final cat = SegmentType.values.firstWhere(
-          (e) => e.name == item.category,
-          orElse: () => SegmentType.sponsor,
-        );
-        final act = ActionType.values.firstWhere(
-          (e) => e.name == item.actionType,
-          orElse: () => ActionType.skip,
-        );
-        await txn.insert(
-          'segments',
-          {
-            'uuid': item.uuid.isEmpty ? 'local-${_uuid.v4()}' : item.uuid,
-            'bvid': normBvid,
-            'cid': cid,
-            'start_ms': item.segment[0],
-            'end_ms': item.segment[1],
-            'category': cat.index,
-            'action_type': act.index,
-            'duration_ms': durationMs,
-            'votes': 1,
-            'source': item.source == SbSegmentSource.aiLive.code
-                ? SbSegmentSource.aiCache.code
-                : (item.source ?? SbSegmentSource.manual.code),
-            'confidence': item.confidence,
-            'created_at': now,
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace,
-        );
+    final bv = normalizeBvid(bvid);
+    return db.transaction((txn) async {
+      _checkCurrent(valid);
+      final saved = <SegmentItemModel>[];
+      final manual = await txn.query(
+        'segments',
+        columns: ['uuid', 'start_ms', 'end_ms'],
+        where: 'bvid = ? AND (cid = ? OR cid = 0) AND source = ?',
+        whereArgs: [bv, cid, SbSegmentSource.manual.code],
+      );
+      bool protected(SegmentItemModel item) => manual.any(
+        (r) =>
+            r['uuid'] == item.uuid ||
+            sbRangesOverlap(
+              item.segment[0],
+              item.segment[1],
+              r['start_ms'] as int,
+              r['end_ms'] as int,
+            ),
+      );
+      var replaced = false;
+      final seen = <String>{};
+      for (final request in items) {
+        _checkCurrent(valid);
+        final item = resolve == null ? request : resolve(request);
+        if (item == null || (keep != null && !keep(item))) continue;
+        if (item.uuid.isNotEmpty && !seen.add(item.uuid)) continue;
+        final isManual = item.source == SbSegmentSource.manual.code;
+        if (!isManual && protected(item)) continue;
+        if (replaceCache && !replaced) {
+          await txn.delete(
+            'segments',
+            where: 'bvid = ? AND cid = ? AND source = ?',
+            whereArgs: [bv, cid, SbSegmentSource.aiCache.code],
+          );
+          replaced = true;
+        }
+        _checkCurrent(valid);
+        if (keep != null && !keep(item)) continue;
+        final copy = SegmentItemModel.fromNormalizedJson(item.toJson())
+          ..cid = cid.toString()
+          ..source = isManual
+              ? SbSegmentSource.manual.code
+              : SbSegmentSource.aiCache.code;
+        if (copy.uuid.isEmpty) copy.uuid = 'local-${_uuid.v4()}';
+        await _insertItem(txn, bv, cid, durationMs, copy);
+        saved.add(copy);
       }
+      _checkCurrent(valid);
+      return saved;
+    });
+  }
+
+  static Future<void> _insertItem(
+    Transaction txn,
+    String bvid,
+    int cid,
+    int durationMs,
+    SegmentItemModel item,
+  ) async {
+    final cat = SegmentType.values.firstWhere(
+      (e) => e.name == item.category,
+      orElse: () => SegmentType.sponsor,
+    );
+    final act = ActionType.values.firstWhere(
+      (e) => e.name == item.actionType,
+      orElse: () => ActionType.skip,
+    );
+    await txn.insert('segments', {
+      'uuid': item.uuid,
+      'bvid': bvid,
+      'cid': cid,
+      'start_ms': item.segment[0],
+      'end_ms': item.segment[1],
+      'category': cat.index,
+      'action_type': act.index,
+      'duration_ms': durationMs,
+      'votes': 1,
+      'source': item.source,
+      'confidence': item.confidence,
+      'created_at': DateTime.now().millisecondsSinceEpoch,
+    }, conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  /// A user edit, never a compensating delete from an old scan. A prediction
+  /// may have acquired a slightly different UUID while this edit was queued.
+  Future<void> editSegment({
+    required String bvid,
+    required int cid,
+    required int durationMs,
+    required SegmentItemModel item,
+    required SegmentItemModel? replacement,
+    required bool Function() valid,
+  }) async {
+    final db = await database;
+    final bv = normalizeBvid(bvid);
+    await db.transaction((txn) async {
+      _checkCurrent(valid);
+      final origin = int.tryParse(item.cid ?? '') ?? 0;
+      if (item.source == SbSegmentSource.aiLive.code) {
+        // Only a live prediction can drift before it lands. Prefer its exact
+        // UUID, otherwise remove at most one matching successor of that type.
+        final candidates = await txn.query(
+          'segments',
+          columns: ['uuid', 'start_ms', 'end_ms'],
+          where: 'bvid = ? AND cid = ? AND source = ? AND category = ? AND action_type = ?',
+          whereArgs: [
+            bv,
+            cid,
+            SbSegmentSource.aiCache.code,
+            SegmentType.values.byName(item.category).index,
+            ActionType.values.byName(item.actionType ?? 'skip').index,
+          ],
+          orderBy: 'start_ms ASC',
+        );
+        String? selected;
+        int? best;
+        for (final row in candidates) {
+          if (row['uuid'] == item.uuid) {
+            selected = item.uuid;
+            break;
+          }
+          final a = row['start_ms'] as int;
+          final b = row['end_ms'] as int;
+          final distance =
+              (item.segment[0] - a).abs() + (item.segment[1] - b).abs();
+          if ((best == null || distance < best) &&
+              sbRangesOverlap(item.segment[0], item.segment[1], a, b)) {
+            selected = row['uuid'] as String;
+            best = distance;
+          }
+        }
+        if (selected != null) {
+          await txn.delete(
+            'segments',
+            where: 'uuid = ? AND source = ?',
+            whereArgs: [selected, SbSegmentSource.aiCache.code],
+          );
+        }
+        if (replacement != null) {
+          await _insertItem(txn, bv, cid, durationMs, replacement);
+        }
+      } else {
+        const where = 'uuid = ? AND bvid = ? AND cid = ? AND source = ?';
+        final args = [
+          item.uuid,
+          bv,
+          origin,
+          item.source ?? SbSegmentSource.legacy.code,
+        ];
+        if (replacement == null) {
+          final count = await txn.delete(
+            'segments',
+            where: where,
+            whereArgs: args,
+          );
+          if (count != 1) throw StateError('标记已变化');
+        } else {
+          final borrowed =
+              item.source == SbSegmentSource.legacy.code &&
+              origin > 0 &&
+              cid > 0 &&
+              origin != cid;
+          final updated = await txn.update(
+            'segments',
+            {
+              'category': SegmentType.values.byName(replacement.category).index,
+              'source': SbSegmentSource.manual.code,
+              if (borrowed) ...{'origin_cid': origin, 'cid': cid},
+            },
+            where: where,
+            whereArgs: args,
+          );
+          if (updated != 1) throw StateError('标记已变化');
+          if (borrowed) replacement.cid = cid.toString();
+        }
+      }
+      _checkCurrent(valid);
     });
   }
 
@@ -346,10 +492,15 @@ class SbDatabase {
     await db.delete('segments', where: 'uuid = ?', whereArgs: [uuid]);
   }
 
-  Future<void> deleteVideoAiSegments(String bvid, int cid) async {
+  Future<void> deleteVideoAiSegments(
+    String bvid,
+    int cid, {
+    bool Function()? valid,
+  }) async {
     final db = await database;
     final normBvid = normalizeBvid(bvid);
     await db.transaction((txn) async {
+      _checkCurrent(valid);
       await txn.delete(
         'segments',
         where: 'bvid = ? AND (cid = ? OR cid = 0) AND source = ?',
@@ -360,10 +511,15 @@ class SbDatabase {
         where: 'bvid = ? AND (cid = ? OR cid = 0)',
         whereArgs: [normBvid, cid],
       );
+      _checkCurrent(valid);
     });
   }
 
-  Future<void> updateSegmentCategory(String uuid, SegmentType category, {int? newCid}) async {
+  Future<void> updateSegmentCategory(
+    String uuid,
+    SegmentType category, {
+    int? newCid,
+  }) async {
     final db = await database;
     await db.update(
       'segments',
@@ -416,18 +572,19 @@ class SbDatabase {
     required String bvid,
     required int cid,
     required String modelKey,
+    bool Function()? valid,
   }) async {
     final db = await database;
-    await db.insert(
-      'scan_state',
-      {
+    await db.transaction((txn) async {
+      _checkCurrent(valid);
+      await txn.insert('scan_state', {
         'bvid': normalizeBvid(bvid),
         'cid': cid,
         'model_key': modelKey,
         'completed_at': DateTime.now().millisecondsSinceEpoch,
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      _checkCurrent(valid);
+    });
   }
 
   Future<void> recordAiScannedVideo() async {

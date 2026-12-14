@@ -16,9 +16,7 @@ class SbResults extends StatelessWidget {
 
   String _source(List<SegmentModel> items, SbEngineStatus st) {
     if (items.isEmpty) {
-      return st.running
-          ? '本次音频识别'
-          : '';
+      return st.running ? '本次音频识别' : '';
     }
     if (!controller.isBlock) return '番剧片段';
     return items
@@ -39,6 +37,8 @@ class SbResults extends StatelessWidget {
     return Obx(() {
       final st = controller.sbStatus;
       final items = controller.sbSegmentListRx.toList();
+      final identity = controller.sbListIdentity;
+      final resetting = controller.sbResetting;
       final scanning = st.running;
       return ListView(
         physics: const AlwaysScrollableScrollPhysics(),
@@ -78,20 +78,35 @@ class SbResults extends StatelessWidget {
                 if (controller.hasUnsavedLiveSbSegments &&
                     (!Pref.sbAutoSaveHit || !scanning))
                   TextButton.icon(
-                    onPressed: controller.saveLiveSbSegments,
+                    onPressed: resetting
+                        ? null
+                        : () {
+                            if (identical(
+                              identity,
+                              controller.sbListIdentity,
+                            )) {
+                              controller.saveLiveSbSegments();
+                            }
+                          },
                     icon: const Icon(Icons.save_outlined, size: 18),
                     label: const Text('保存识别结果'),
                   ),
               ],
             ),
-            for (final item in items) _segment(context, item),
+            for (final item in items)
+              _segment(context, item, identity, resetting),
           ],
         ],
       );
     });
   }
 
-  Widget _segment(BuildContext context, SegmentModel item) {
+  Widget _segment(
+    BuildContext context,
+    SegmentModel item,
+    Object identity,
+    bool resetting,
+  ) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final source = SbSegmentSource.fromCode(item.source);
@@ -186,7 +201,9 @@ class SbResults extends StatelessWidget {
                     IconButton(
                       tooltip: '改类别',
                       icon: const Icon(Icons.edit_outlined, size: 20),
-                      onPressed: () => _changeCategory(context, item),
+                      onPressed: resetting
+                          ? null
+                          : () => _changeCategory(context, item, identity),
                     ),
                     IconButton(
                       tooltip: '删除',
@@ -195,7 +212,16 @@ class SbResults extends StatelessWidget {
                         size: 20,
                         color: cs.error,
                       ),
-                      onPressed: () => controller.removeSbSegment(item),
+                      onPressed: resetting
+                          ? null
+                          : () {
+                              if (identical(
+                                identity,
+                                controller.sbListIdentity,
+                              )) {
+                                controller.removeSbSegment(item);
+                              }
+                            },
                     ),
                   ],
                 ],
@@ -207,7 +233,11 @@ class SbResults extends StatelessWidget {
     );
   }
 
-  Future<void> _changeCategory(BuildContext context, SegmentModel item) async {
+  Future<void> _changeCategory(
+    BuildContext context,
+    SegmentModel item,
+    Object identity,
+  ) async {
     final selected = await showDialog<SegmentType>(
       context: context,
       builder: (_) => SelectDialog<SegmentType>(
@@ -226,7 +256,9 @@ class SbResults extends StatelessWidget {
         ],
       ),
     );
-    if (selected != null && selected != item.segmentType) {
+    if (selected != null &&
+        selected != item.segmentType &&
+        identical(identity, controller.sbListIdentity)) {
       await controller.changeSbSegmentCategory(item, selected);
     }
   }

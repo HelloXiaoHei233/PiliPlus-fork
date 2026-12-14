@@ -445,6 +445,12 @@ class SbAiEngine with WidgetsBindingObserver {
     required Stream<SbSeekTarget> seekEvents,
     required SbSeekTarget? initialSeek,
     required Future<void> Function(String key) onScanComplete,
+    required void Function(SbEngineStatus completed) onCompleted,
+    required Future<void> Function(
+      List<SbPredictedSegment> predictions,
+      bool Function() current,
+    )
+    onAutoSave,
     required bool Function() isPlayerDisposed,
     required void Function(List<SegmentItemModel> segments, bool isFinal)
     onSegmentsUpdated,
@@ -545,6 +551,7 @@ class SbAiEngine with WidgetsBindingObserver {
             detail: '',
             scannedSec: totalDurationSec,
           );
+          if (!isPlayerDisposed()) onCompleted(status.value);
           return null;
         }
         cancel.throwIfCancelled();
@@ -667,7 +674,7 @@ class SbAiEngine with WidgetsBindingObserver {
           return;
         }
         if (isFinalPass) {
-          final allIncoming = <SbPredictedSegment>[];
+          final islands = <List<SbPredictedSegment>>[];
           int cursor = 0;
           while (cursor < cache.totalBins) {
             while (cursor < cache.totalBins &&
@@ -681,7 +688,7 @@ class SbAiEngine with WidgetsBindingObserver {
               cursor + 1,
             );
             if (b1 - b0 > 4) {
-              allIncoming.addAll(
+              islands.add(
                 await _predictHeadOnIsland(
                   cache: cache,
                   work: work,
@@ -694,14 +701,7 @@ class SbAiEngine with WidgetsBindingObserver {
             }
             cursor = math.max(cursor + 1, b1);
           }
-          cache.stabilizedSegments = stabilizeStreamingSegments(
-            existing: cache.stabilizedSegments,
-            incoming: allIncoming,
-            islandStart: 0.0,
-            islandEnd: effectiveTotalSec,
-            totalDuration: effectiveTotalSec,
-            isFinalPass: true,
-          );
+          cache.stabilizedSegments = finalizeSbIslands(islands);
           batchesSincePredict = 0;
           await emitCurrentSegments(isFinal: true);
           return;
@@ -761,6 +761,7 @@ class SbAiEngine with WidgetsBindingObserver {
 
       bool holding = false;
       bool missedAudio = false;
+      bool audioInterrupted = false;
       while (remaining.isNotEmpty) {
         if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed()) {
           return;
@@ -794,7 +795,8 @@ class SbAiEngine with WidgetsBindingObserver {
         step = work;
         try {
           // Playback can enter a pending island without a seek while holding.
-          if ((moved || nextIdx == null) && cache.pendingPredictions.isNotEmpty) {
+          if ((moved || nextIdx == null) &&
+              cache.pendingPredictions.isNotEmpty) {
             await runIncrementalHead(
               isFinalPass: false,
               work: work,
@@ -850,7 +852,16 @@ class SbAiEngine with WidgetsBindingObserver {
             work.throwIfCancelled();
             if (written == null) throw StateError('未能解码音频片段');
           } on CancelledException {
-            rethrow;
+            // A seek preempts just this step. A lost serial tap with a live
+            // token instead seals the remaining islands for a partial drain.
+            if (work.isCancelled ||
+                cancel.isCancelled ||
+                gen != _jobGeneration ||
+                isPlayerDisposed())
+              rethrow;
+            audioInterrupted = true;
+            missedAudio = true;
+            break;
           } catch (error) {
             work.throwIfCancelled();
             final fails = (failCounts[nextIdx] ?? 0) + 1;
@@ -938,18 +949,16 @@ class SbAiEngine with WidgetsBindingObserver {
           .toList();
       if (complete) {
         if (Pref.sbAutoSaveHit && finalSegments.isNotEmpty) {
-          final savedModels = await SbDatabase.instance.saveAiSegments(
-            bvid: bvid,
-            cid: cid,
-            durationMs: durationMs,
-            segments: finalSegments,
-            persistToDb: true,
+          await onAutoSave(
+            finalSegments,
+            () =>
+                !cancel.isCancelled &&
+                gen == _jobGeneration &&
+                !isPlayerDisposed(),
           );
-          if (!isPlayerDisposed() && gen == _jobGeneration) {
-            onSegmentsUpdated(savedModels, true);
-          }
         }
         cancel.throwIfCancelled();
+        if (isPlayerDisposed()) return;
         await SbDatabase.instance.recordAiScannedVideo();
         cancel.throwIfCancelled();
         await onScanComplete(modelKey);
@@ -963,12 +972,17 @@ class SbAiEngine with WidgetsBindingObserver {
         phase: complete ? SbEnginePhase.completed : SbEnginePhase.error,
         scannedSec: complete ? effectiveTotalSec : finishedScannedSec,
         totalSec: effectiveTotalSec,
-        detail: !complete
+        detail: audioInterrupted
+            ? '音频读取中断，请重新识别'
+            : !complete
             ? '部分音频读取失败，请重新识别'
             : finalSegments.isEmpty
             ? ''
             : '发现 ${finalSegments.length} 个片段',
       );
+      if (complete && !isPlayerDisposed()) onCompleted(status.value);
+    } on SbWriteSuperseded {
+      return;
     } on CancelledException {
       if (cancel.isCancelled || gen != _jobGeneration || isPlayerDisposed())
         return;

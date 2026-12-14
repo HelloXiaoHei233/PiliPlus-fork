@@ -1,6 +1,16 @@
 import 'package:PiliPlus/models/common/sponsor_block/action_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 
+class SbWriteSuperseded implements Exception {
+  const SbWriteSuperseded();
+}
+
+bool sbRangesOverlap(int start, int end, int a, int b) {
+  final overlap = (end < b ? end : b) - (start > a ? start : a);
+  return overlap > 0 &&
+      overlap * 2 >= (end - start < b - a ? end - start : b - a);
+}
+
 /// 片段来源标识
 enum SbSegmentSource {
   legacy(0, '导入', '导入的标记数据'),

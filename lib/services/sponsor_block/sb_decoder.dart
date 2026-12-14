@@ -701,6 +701,14 @@ List<SbPredictedSegment> decodeSegmentsFromProbs({
   return results;
 }
 
+/// A real feature gap can be 2.25 s, shorter than the segment merge margin.
+/// Only coalesce predictions whose features came from the same island.
+List<SbPredictedSegment> finalizeSbIslands(
+  Iterable<List<SbPredictedSegment>> islands,
+) =>
+    [for (final island in islands) ...mergeDiscoveredSegments(const [], island)]
+      ..sort((a, b) => a.startSec.compareTo(b.startSec));
+
 List<SbPredictedSegment> mergeDiscoveredSegments(
   List<SbPredictedSegment> existing,
   List<SbPredictedSegment> incoming,

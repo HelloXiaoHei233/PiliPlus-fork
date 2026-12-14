@@ -62,6 +62,62 @@ void main() {
     },
   );
 
+  test('open is armed by its own source, never by polling an old position', () {
+    final timeline = SbSeekTimeline();
+    final first = timeline.beginOpen(Duration.zero, 0);
+    var ms = 482000;
+    final source = timeline.beginOpen(const Duration(seconds: 482), ms);
+    final target = timeline.pending!;
+    final cursor = SbScanCursor(() => ms, 900)..commit(target);
+    timeline.observe(first, 482050);
+    timeline.observe(source, ms);
+    expect(cursor.takePlayhead(), 482);
+    expect(cursor.seconds, 482);
+    final oldSeek = timeline.request();
+    timeline.startingPlayerOpen(source);
+    expect(timeline.commit(oldSeek, Duration.zero, ms), isNull);
+    timeline.request(); // a failed seek while opening must not block arming
+    timeline.opened(first);
+    timeline.opened(source);
+    timeline.observe(first, 482500);
+    timeline.observe(source, ms);
+    expect(timeline.pending, same(target));
+    expect(timeline.resumeAt(Duration.zero), const Duration(seconds: 482));
+    ms = 0;
+    expect(cursor.seconds, 482);
+    ms = 482100;
+    timeline.observe(source, ms);
+    expect(cursor.seconds, 482.1);
+    expect(timeline.pending, isNull);
+    expect(
+      timeline.resumeAt(const Duration(seconds: 488)),
+      const Duration(seconds: 488),
+    );
+  });
+
+  test(
+    'a later failure does not suppress A; a later success or new source does',
+    () {
+      final t = SbSeekTimeline();
+      t.opened(t.beginOpen(const Duration(seconds: 480), 10000));
+      final a = t.request();
+      t.request(); // B failed
+      expect(t.commit(a, const Duration(seconds: 240), 10000), isNotNull);
+      expect(t.pending!.position.inSeconds, 240);
+      final c = t.request();
+      final d = t.request();
+      t.commit(d, const Duration(seconds: 600), 240000);
+      expect(t.commit(c, Duration.zero, 240000), isNull);
+      expect(t.pending!.position.inSeconds, 600);
+      final late = t.request();
+      t.beginOpen(Duration.zero, 600000);
+      expect(t.commit(late, const Duration(seconds: 200), 600000), isNull);
+      expect(t.pending!.position, Duration.zero);
+      t.invalidate();
+      expect(t.pending, isNull);
+    },
+  );
+
   test('a backward seek waits for the actual SIDX window', () {
     var ms = 31000;
     final cursor = SbScanCursor(() => ms, 600)..windows = plans;

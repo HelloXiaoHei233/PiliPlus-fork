@@ -1,0 +1,122 @@
+import 'dart:io';
+
+import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
+import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_archive_codec.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
+import 'package:PiliPlus/utils/path_utils.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+void main() {
+  final store = SbDatabase.instance;
+  late Directory sandbox;
+  late Database db;
+
+  setUpAll(() async {
+    sqfliteFfiInit();
+    databaseFactory = databaseFactoryFfi;
+    sandbox = await Directory.systemTemp.createTemp('piliplus-sb-');
+    appSupportDirPath = sandbox.path;
+    tmpDirPath = sandbox.path;
+    db = await store.database;
+  });
+
+  tearDownAll(() async {
+    await db.close();
+    await sandbox.delete(recursive: true);
+  });
+
+  Future<List<SegmentItemModel>> query(String bv, {bool single = true}) =>
+      store.querySegments(bvid: bv, cid: 600, singlePart: single);
+
+  test('only an edited borrowed row links the current and old CIDs', () async {
+    final csv = File('${sandbox.path}/sponsorTimes.csv');
+    await csv.writeAsString(
+      'videoID,startTime,endTime,UUID,category,cid,source\n'
+      'BVx,10,30,x1,sponsor,500,0\n'
+      'BVx,300,340,x2,sponsor,500,0\n'
+      'BVy,10,30,y1,selfpromo,600,2\n'
+      'BVy,300,340,y2,sponsor,500,0\n',
+    );
+    await SbArchiveCodec.importArchiveFile(csv.path);
+    final old = (await query('BVx')).firstWhere((e) => e.uuid == 'x1');
+    await store.editSegment(
+      bvid: 'BVx',
+      cid: 600,
+      durationMs: 600000,
+      item: old,
+      replacement: SegmentItemModel.fromNormalizedJson(old.toJson())
+        ..category = SegmentType.selfpromo.name
+        ..source = SbSegmentSource.manual.code,
+      valid: () => true,
+    );
+    expect((await query('BVx')).map((e) => e.uuid), ['x1', 'x2']);
+    expect((await query('BVx', single: false)).single.uuid, 'x1');
+    expect((await query('BVy')).single.uuid, 'y1');
+
+    final backup = await SbArchiveCodec.exportHybridZip(includeLegacy: false);
+    await db.delete('segments', where: 'bvid = ?', whereArgs: ['BVx']);
+    await SbArchiveCodec.importArchiveFile(backup.path);
+    await SbArchiveCodec.importArchiveFile(csv.path);
+    final restored = await query('BVx');
+    expect(restored.map((e) => e.uuid), ['x1', 'x2']);
+    expect(restored.first.category, 'selfpromo');
+    await db.insert('segments', {
+      'uuid': 'conflict',
+      'bvid': 'BVx',
+      'cid': 700,
+      'category': 0,
+      'start_ms': 7000,
+      'end_ms': 11000,
+      'source': 1,
+    });
+    expect((await query('BVx')).single.uuid, 'x1');
+  });
+
+  test(
+    'manual edits survive a delayed save and superseded jobs cannot write',
+    () async {
+      const bv = 'BVjob';
+      final live = await store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        persistToDb: false,
+        segments: [
+          SbPredictedSegment(
+            category: SegmentType.sponsor,
+            startSec: 10,
+            endSec: 30,
+            confidence: 0.96,
+          ),
+        ],
+      );
+      final edited = SegmentItemModel.fromNormalizedJson(live.single.toJson())
+        ..source = SbSegmentSource.manual.code
+        ..category = SegmentType.selfpromo.name;
+      await store.editSegment(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        item: live.single,
+        replacement: edited,
+        valid: () => true,
+      );
+      final saved = await store.persistLiveSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        items: live,
+      );
+      expect(saved, isEmpty);
+      expect((await query(bv)).single.category, 'selfpromo');
+      await expectLater(
+        store.deleteVideoAiSegments(bv, 600, valid: () => false),
+        throwsA(isA<SbWriteSuperseded>()),
+      );
+      expect((await query(bv)).single.source, SbSegmentSource.manual.code);
+    },
+  );
+}

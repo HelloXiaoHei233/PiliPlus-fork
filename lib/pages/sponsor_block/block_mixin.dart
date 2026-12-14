@@ -24,6 +24,7 @@ import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:synchronized/synchronized.dart';
 
 mixin BlockConfigMixin {
   int? nativePositionFor(String bvid, int cid) => null;
@@ -59,29 +60,43 @@ mixin BlockMixin on GetxController {
   final sbSegmentListRx = <SegmentModel>[].obs;
   final _localStatus = const SbEngineStatus().obs;
   final _dismissed = <SegmentModel>[];
-  final _editing = <String>{};
+  final _writes = Lock();
+  final _editing = <String, Object>{};
+  final _resetting = false.obs;
+  bool get sbResetting => _resetting.value;
+  Object get sbListIdentity => _scan;
   SegmentModel? _preview;
   Object _sbOwner = Object();
   bool sbPageClosed = false;
   int _binding = 0;
   // Only a completed job may provide a key. Editing an item can consume
   // that fact, but cannot create one or switch it to the current preference.
-  Object? _scan;
+  // Local-only results also have an identity; null is never a valid generation.
+  Object _scan = Object();
+  bool _currentScan(Object scan) =>
+      identical(scan, _scan) && !isClosed && !sbPageClosed;
   String? _completedKey;
 
-  Future<void> _recordIfSettled(Object? scan) async {
+  Future<void> _recordIfSettled(Object scan) async {
     final key = _completedKey;
-    if (scan == null || !identical(scan, _scan) || key == null ||
-        _editing.isNotEmpty ||
-        _rawItems.any((e) => e.source == SbSegmentSource.aiLive.code)) return;
-    _completedKey = null;
+    bool valid() =>
+        _currentScan(scan) &&
+        !sbResetting &&
+        _editing.isEmpty &&
+        !_rawItems.any(_isLive);
+    if (key == null || !valid()) return;
     try {
       await SbDatabase.instance.markAiScanComplete(
-        bvid: _sbBvid!, cid: _sbCid!, modelKey: key,
+        bvid: _sbBvid!,
+        cid: _sbCid!,
+        modelKey: key,
+        valid: valid,
       );
+      if (_currentScan(scan)) _completedKey = null;
+    } on SbWriteSuperseded {
+      // The edit that won the race will re-evaluate the completion key.
     } catch (_) {
-      if (identical(scan, _scan)) _completedKey = key;
-      SmartDialog.showToast('未能保存识别完成状态');
+      if (_currentScan(scan)) SmartDialog.showToast('未能保存识别完成状态');
     }
   }
 
@@ -97,12 +112,16 @@ mixin BlockMixin on GetxController {
 
   SbEngineStatus get sbStatus {
     final st = SbAiEngine.instance.status.value;
-    if (SbAiEngine.instance.owns(_sbOwner) && _sbBvid != null &&
-        st.bvid == _sbBvid && st.cid == _sbCid) return st;
+    if (SbAiEngine.instance.owns(_sbOwner) &&
+        _sbBvid != null &&
+        st.bvid == _sbBvid &&
+        st.cid == _sbCid)
+      return st;
     return _localStatus.value;
   }
 
   bool get canRescanSbWithAi =>
+      !sbResetting &&
       sbHasAudioStream.value &&
       Platform.isAndroid &&
       isUgc &&
@@ -114,22 +133,31 @@ mixin BlockMixin on GetxController {
       sbSegmentListRx.any((s) => s.source == SbSegmentSource.aiLive.code);
 
   // 同一段在后续窗口中可能微调边界，按实际重合范围保留用户的修改。
-  static bool _overlaps(int start, int end, int a, int b) {
-    final overlap = math.min(end, b) - math.max(start, a);
-    return overlap > 0 && overlap * 2 >= math.min(end - start, b - a);
-  }
+  static bool _isLive(SegmentItemModel item) =>
+      item.source == SbSegmentSource.aiLive.code;
+  static bool _isAi(SegmentItemModel item) =>
+      _isLive(item) || item.source == SbSegmentSource.aiCache.code;
 
-  bool _keepPrediction(SbPredictedSegment prediction) {
-    final start = (prediction.startSec * 1000).round();
-    final end = (prediction.endSec * 1000).round();
-    bool matches(int a, int b) => _overlaps(start, end, a, b);
-    return !_dismissed.any((s) => matches(s.segment.$1, s.segment.$2)) &&
+  bool _allowedRange(int start, int end, [String? id]) {
+    bool matches(int a, int b) => sbRangesOverlap(start, end, a, b);
+    return !_dismissed.any(
+          (s) => s.uuid == id || matches(s.segment.$1, s.segment.$2),
+        ) &&
         !_rawItems.any(
           (s) =>
               s.source == SbSegmentSource.manual.code &&
-              matches(s.segment[0], s.segment[1]),
+              (s.uuid == id || matches(s.segment[0], s.segment[1])),
         );
   }
+
+  bool _keepPrediction(SbPredictedSegment prediction) => _allowedRange(
+    (prediction.startSec * 1000).round(),
+    (prediction.endSec * 1000).round(),
+  );
+
+  bool _keepItem(SegmentItemModel item) =>
+      !_editing.containsKey(item.uuid) &&
+      _allowedRange(item.segment[0], item.segment[1], item.uuid);
 
   /// 当前视频是否命中了本地已保存记录
   final RxBool sbHitLocalDb = false.obs;
@@ -186,15 +214,17 @@ mixin BlockMixin on GetxController {
   void onSbPartInfoReady() {
     final bvid = _sbBvid;
     final cid = _sbCid;
-    if (!_awaitingPartInfo || bvid == null || cid == null ||
-        !confirmedSinglePart(bvid, cid)) return;
+    if (!_awaitingPartInfo ||
+        bvid == null ||
+        cid == null ||
+        !confirmedSinglePart(bvid, cid))
+      return;
     _awaitingPartInfo = false;
     final owner = _sbOwner;
     final first = _sbQueryFuture;
     _sbQueryFuture = () async {
       await first;
-      if (!_isCurrent(owner) || sbHitLocalDb.value || _rawItems.isNotEmpty ||
-          _dismissed.isNotEmpty || sbStatus.forceRescan) return;
+      if (!_isCurrent(owner) || sbResetting || sbStatus.forceRescan) return;
       await _lookupSegments(owner, bvid, cid, singlePart: true, retry: true);
     }();
   }
@@ -222,20 +252,48 @@ mixin BlockMixin on GetxController {
   }
 
   Future<void> _lookupSegments(
-    Object owner, String bvid, int cid, {
-    required bool singlePart, bool retry = false,
+    Object owner,
+    String bvid,
+    int cid, {
+    required bool singlePart,
+    bool retry = false,
   }) async {
     final result = await SponsorBlock.getSkipSegments(
-      bvid: bvid, cid: cid, singlePart: singlePart,
+      bvid: bvid,
+      cid: cid,
+      singlePart: singlePart,
     );
     if (!_isCurrent(owner)) return;
-    if (retry && (sbStatus.forceRescan || sbHitLocalDb.value ||
-        _rawItems.isNotEmpty || _dismissed.isNotEmpty ||
-        !confirmedSinglePart(bvid, cid))) return;
+    if (retry &&
+        (sbResetting ||
+            sbStatus.forceRescan ||
+            !confirmedSinglePart(bvid, cid)))
+      return;
     switch (result) {
       case Success<List<SegmentItemModel>>(:final response):
-        if (retry && _scan != null) {
-          _scan = null;
+        if (retry) {
+          final additions = response
+              .where(
+                (row) =>
+                    row.source == SbSegmentSource.legacy.code &&
+                    row.cid != null &&
+                    row.cid != cid.toString() &&
+                    !_rawItems.any((e) => e.uuid == row.uuid) &&
+                    _keepItem(row),
+              )
+              .toList();
+          if (additions.isEmpty) return;
+          if (_rawItems.isNotEmpty || _dismissed.isNotEmpty) {
+            sbHitLocalDb.value = true;
+            _replaceActiveSegments([..._rawItems, ...additions]);
+            if (_localStatus.value.phase == SbEnginePhase.hitLocal) {
+              _localStatus.value = _localStatus.value.copyWith(
+                detail: '已匹配本地标记，共 ${_rawItems.length} 段',
+              );
+            }
+            return;
+          }
+          _scan = Object();
           _completedKey = null;
           SbAiEngine.instance.cancelForVideo(owner);
         }
@@ -255,7 +313,7 @@ mixin BlockMixin on GetxController {
           result.toast();
         }
       default:
-        sbHitLocalDb.value = false;
+        if (!retry) sbHitLocalDb.value = false;
     }
   }
 
@@ -290,12 +348,14 @@ mixin BlockMixin on GetxController {
 
     final query = _sbQueryFuture;
     if (query != null) await query;
-    if (stale()) return;
-
-    final st = sbStatus;
-    final wasScanningThis = st.bvid == bvid && st.cid == cid && st.running;
-    if (sbHitLocalDb.value && !wasScanningThis) return;
-    _triggerAiAnalysis(forceRescan: wasScanningThis && st.forceRescan);
+    if (stale() || sbResetting) return;
+    await _writes.synchronized(() {
+      if (stale() || sbResetting) return;
+      final st = sbStatus;
+      final wasScanningThis = st.bvid == bvid && st.cid == cid && st.running;
+      if (sbHitLocalDb.value && !wasScanningThis) return;
+      _triggerAiAnalysis(forceRescan: wasScanningThis && st.forceRescan);
+    });
   }
 
   void _triggerAiAnalysis({required bool forceRescan}) {
@@ -320,6 +380,7 @@ mixin BlockMixin on GetxController {
 
     final scan = _scan = Object();
     _completedKey = null;
+    _localStatus.value = const SbEngineStatus();
     unawaited(
       SbAiEngine.instance.startStreamingAnalysis(
         owner: owner,
@@ -330,81 +391,139 @@ mixin BlockMixin on GetxController {
         audioItem: audioItem,
         resolvedAudioUrl: audioUrl,
         // A requested start (defaultST) is not native confirmation of a seek.
-        getPlayheadMs: () => blockConfig.nativePositionFor(bvid, cid) ?? pendingStartMs,
+        getPlayheadMs: () =>
+            blockConfig.nativePositionFor(bvid, cid) ?? pendingStartMs,
         initialSeek: blockConfig.initialSeekFor(bvid, cid),
         seekEvents: blockConfig.seeksFor(bvid, cid),
-        isPlayerDisposed: () => !_isCurrent(owner) || !identical(_scan, scan),
-        onScanComplete: (key) async {
-          if (!_isCurrent(owner) || !identical(_scan, scan)) return;
+        isPlayerDisposed: () =>
+            !_isCurrent(owner) || !_currentScan(scan) || sbResetting,
+        onCompleted: (state) {
+          if (_currentScan(scan) && !sbResetting) _localStatus.value = state;
+        },
+        onAutoSave: (predictions, active) =>
+            _saveFinal(scan, bvid, cid, durMs, predictions, active),
+        onScanComplete: (key) => _writes.synchronized(() async {
+          if (!_currentScan(scan) || sbResetting) return;
           _completedKey = key;
           await _recordIfSettled(scan);
-        },
+        }),
         forceRescan: forceRescan,
         onSegmentsUpdated: (items, isFinal) {
-          if (!_isCurrent(owner)) return;
-          if (isFinal &&
-              items.any((i) => i.source == SbSegmentSource.aiCache.code)) {
-            sbHitLocalDb.value = true;
-          }
-          // 自动保存关闭时，保留用户在扫描途中明确保存的片段。
-          _mergeScanResults(items);
+          if (_currentScan(scan) && !sbResetting) _mergeScanResults(items);
         },
       ),
     );
   }
 
+  Future<void> _saveFinal(
+    Object scan,
+    String bvid,
+    int cid,
+    int durationMs,
+    List<SbPredictedSegment> predictions,
+    bool Function() active,
+  ) => _writes.synchronized(() async {
+    bool valid() => _currentScan(scan) && active() && !sbResetting;
+    if (!valid()) return;
+    final written = await SbDatabase.instance.saveAiSegments(
+      bvid: bvid,
+      cid: cid,
+      durationMs: durationMs,
+      segments: predictions,
+      valid: valid,
+      keep: _keepItem,
+    );
+    if (!valid()) return;
+    _applySaved(written, replace: true);
+  });
+
+  // Keep the latest live predictions, not the snapshot taken before the await.
+  void _applySaved(List<SegmentItemModel> written, {bool replace = false}) {
+    final accepted = written.where(_keepItem).toList();
+    if (accepted.isEmpty) return;
+    final live = _rawItems.where(_isLive).toList();
+    final ids = accepted.map((e) => e.uuid).toSet();
+    _rawItems.removeWhere(
+      (e) =>
+          ids.contains(e.uuid) ||
+          (replace &&
+              e.source == SbSegmentSource.aiCache.code &&
+              !_editing.containsKey(e.uuid)),
+    );
+    _rawItems.addAll(accepted);
+    sbHitLocalDb.value = true;
+    _mergeScanResults(live);
+  }
+
   void _mergeScanResults(List<SegmentItemModel> items) {
     final saved = _rawItems
-        .where(
-          (e) =>
-              _editing.contains(e.uuid) ||
-              (e.source != SbSegmentSource.aiLive.code &&
-              (!Pref.sbAutoSaveHit || e.source != SbSegmentSource.aiCache.code)),
-        )
+        .where((e) => _editing.containsKey(e.uuid) || !_isLive(e))
         .toList();
     _replaceActiveSegments([
       ...saved,
       for (final item in items)
-        if (!saved.any(
-          (s) =>
-              s.uuid == item.uuid ||
-              (s.source == SbSegmentSource.aiCache.code &&
-                  _overlaps(
-                    item.segment[0],
-                    item.segment[1],
-                    s.segment[0],
-                    s.segment[1],
-                  )),
-        ))
+        if (_keepItem(item) &&
+            !saved.any(
+              (s) =>
+                  s.uuid == item.uuid ||
+                  (s.source == SbSegmentSource.aiCache.code &&
+                      s.category == item.category &&
+                      s.actionType == item.actionType &&
+                      sbRangesOverlap(
+                        item.segment[0],
+                        item.segment[1],
+                        s.segment[0],
+                        s.segment[1],
+                      )),
+            ))
           item,
     ]);
   }
 
-  /// 手动重新运行本地识别
+  /// Close admission immediately. Settle accepted edits before clearing AI
+  /// records, so an old callback never has to delete a newer job's writes.
   Future<void> rescanWithAi() async {
     final bvid = _sbBvid;
     final cid = _sbCid;
     if (!canRescanSbWithAi || bvid == null || cid == null) return;
     final owner = _sbOwner;
-    final binding = ++_binding;
-    _scan = null;
-    _completedKey = null;
+    _resetting.value = true;
+    _binding++;
     _awaitingPartInfo = false;
     SbAiEngine.instance.cancelForVideo(owner);
-    await SbDatabase.instance.deleteVideoAiSegments(bvid, cid);
-    if (!_isCurrent(owner) || binding != _binding) return;
-    final remaining = await SbDatabase.instance.querySegments(
-      singlePart: confirmedSinglePart(bvid, cid),
-      bvid: bvid,
-      cid: cid,
-    );
-    if (!_isCurrent(owner) || binding != _binding) return;
-    _dismissed.clear();
-    _localStatus.value = const SbEngineStatus();
-    sbHitLocalDb.value = remaining.isNotEmpty;
-    _replaceActiveSegments(remaining);
-    SmartDialog.showToast('开始重新识别...');
-    _triggerAiAnalysis(forceRescan: true);
+    try {
+      await _writes.synchronized(() async {
+        if (!_isCurrent(owner)) return;
+        final reset = _scan = Object();
+        bool valid() => _isCurrent(owner) && _currentScan(reset);
+        _completedKey = null;
+        _localStatus.value = const SbEngineStatus();
+        await SbDatabase.instance.deleteVideoAiSegments(
+          bvid,
+          cid,
+          valid: valid,
+        );
+        if (!valid()) return;
+        final remaining = await SbDatabase.instance.querySegments(
+          singlePart: confirmedSinglePart(bvid, cid),
+          bvid: bvid,
+          cid: cid,
+        );
+        if (!valid()) return;
+        _dismissed.clear();
+        sbHitLocalDb.value = remaining.isNotEmpty;
+        _replaceActiveSegments(remaining);
+        _resetting.value = false;
+        _triggerAiAnalysis(forceRescan: true);
+        SmartDialog.showToast('开始重新识别...');
+      });
+    } on SbWriteSuperseded {
+      return;
+    } catch (_) {
+      if (_isCurrent(owner)) SmartDialog.showToast('无法重新识别，请重试');
+    } finally {
+      if (_isCurrent(owner)) _resetting.value = false;
+    }
   }
 
   void refreshSbRules() {
@@ -431,7 +550,7 @@ mixin BlockMixin on GetxController {
       _preview = _segmentList.firstWhereOrNull(
         (s) =>
             s.uuid == preview.uuid ||
-            _overlaps(
+            sbRangesOverlap(
               s.segment.$1,
               s.segment.$2,
               preview.segment.$1,
@@ -728,119 +847,141 @@ mixin BlockMixin on GetxController {
     );
   }
 
-  Future<void> removeSbSegment(SegmentModel segment) async {
-    final owner = _sbOwner;
-    final bvid = _sbBvid;
-    final cid = _sbCid;
-    if (bvid == null || cid == null || !_isCurrent(owner)) return;
-    final scan = _scan;
-    if (!_editing.add(segment.uuid)) return;
-    _dismissed.add(segment);
-    final res = await SponsorBlock.deleteSegment(segment.uuid);
-    if (!_isCurrent(owner)) return;
-    _editing.remove(segment.uuid);
-    if (!res.isSuccess) {
-      _dismissed.remove(segment);
-      SmartDialog.showToast('删除失败');
-      return;
-    }
-    final kept = _rawItems.where((e) => e.uuid != segment.uuid).toList();
-    _replaceActiveSegments(kept);
-    if (kept.isEmpty) {
-      sbHitLocalDb.value = false;
-      if (_localStatus.value.phase == SbEnginePhase.hitLocal) {
-        _localStatus.value = const SbEngineStatus();
-      }
-    }
-    await _recordIfSettled(scan);
-    SmartDialog.showToast('已删除标记');
-  }
+  Future<void> removeSbSegment(SegmentModel segment) =>
+      _editSegment(segment, null);
 
   Future<void> changeSbSegmentCategory(
     SegmentModel segment,
     SegmentType category,
-  ) async {
-    final owner = _sbOwner;
+  ) => _editSegment(segment, category);
+
+  SegmentItemModel? _findAi(
+    String id,
+    String category,
+    String? action,
+    int start,
+    int end,
+  ) {
+    SegmentItemModel? best;
+    int? distance;
+    for (final item in _rawItems.where(_isAi)) {
+      if (item.uuid == id) return item;
+      if (item.category != category ||
+          (action != null && item.actionType != action))
+        continue;
+      final a = item.segment[0], b = item.segment[1];
+      if (!sbRangesOverlap(start, end, a, b)) continue;
+      final delta = (a - start).abs() + (b - end).abs();
+      if (distance == null || delta < distance) {
+        distance = delta;
+        best = item;
+      }
+    }
+    return best;
+  }
+
+  Future<void> _editSegment(SegmentModel segment, SegmentType? category) async {
     final bvid = _sbBvid;
     final cid = _sbCid;
-    final raw = _rawItems.firstWhereOrNull((e) => e.uuid == segment.uuid);
-    if (raw == null || bvid == null || cid == null || !_isCurrent(owner))
-      return;
     final scan = _scan;
-    final updated = SegmentItemModel.fromNormalizedJson(raw.toJson())
-      ..category = category.name
-      ..source = SbSegmentSource.manual.code;
-    if (!_editing.add(segment.uuid)) return;
+    if (bvid == null || cid == null || !_currentScan(scan) || sbResetting)
+      return;
+    final raw = segment.source == SbSegmentSource.aiLive.code
+        ? _findAi(
+            segment.uuid,
+            segment.segmentType.name,
+            null,
+            segment.segment.$1,
+            segment.segment.$2,
+          )
+        : _rawItems.firstWhereOrNull((e) => e.uuid == segment.uuid);
+    if (raw == null || _editing.containsKey(raw.uuid)) return;
+    final token = _editing[raw.uuid] = Object();
     _dismissed.add(segment);
-    try {
-      if (segment.source == SbSegmentSource.aiLive.code) {
-        await SbDatabase.instance.persistLiveSegments(
+    bool valid() => _currentScan(scan) && identical(_editing[raw.uuid], token);
+    await _writes.synchronized(() async {
+      try {
+        if (!valid()) return;
+        final updated = category == null
+            ? null
+            : (SegmentItemModel.fromNormalizedJson(raw.toJson())
+                ..category = category.name
+                ..source = SbSegmentSource.manual.code);
+        await SbDatabase.instance.editSegment(
           bvid: bvid,
           cid: cid,
           durationMs: timeLength ?? 0,
-          items: [updated],
+          item: raw,
+          replacement: updated,
+          valid: valid,
         );
-      } else {
-        final oldCid = int.tryParse(raw.cid ?? '');
-        final borrowed = oldCid != null && oldCid > 0 && oldCid != cid &&
-            raw.source == SbSegmentSource.legacy.code;
-        await SbDatabase.instance.updateSegmentCategory(
-          segment.uuid, category, newCid: borrowed ? cid : null,
+        if (!valid()) return;
+        final kept = [
+          for (final e in _rawItems)
+            if (e.uuid != raw.uuid) e,
+          if (updated != null) updated,
+        ];
+        _replaceActiveSegments(kept);
+        sbHitLocalDb.value = kept.any((e) => !_isLive(e));
+        if (kept.isEmpty &&
+            _localStatus.value.phase == SbEnginePhase.hitLocal) {
+          _localStatus.value = const SbEngineStatus();
+        }
+        SmartDialog.showToast(
+          category == null ? '已删除标记' : '已修改为${category.title}',
         );
-        if (borrowed) updated.cid = cid.toString();
+      } on SbWriteSuperseded {
+        return;
+      } catch (_) {
+        if (valid()) {
+          _dismissed.remove(segment);
+          SmartDialog.showToast(category == null ? '删除失败' : '修改失败');
+        }
+        return;
+      } finally {
+        if (identical(_editing[raw.uuid], token)) _editing.remove(raw.uuid);
       }
-    } catch (_) {
-      _dismissed.remove(segment);
-      SmartDialog.showToast('修改失败');
-      return;
-    } finally {
-      if (_isCurrent(owner)) _editing.remove(segment.uuid);
-    }
-    if (!_isCurrent(owner)) return;
-    sbHitLocalDb.value = true;
-    _replaceActiveSegments([
-      for (final e in _rawItems)
-        if (e.uuid != segment.uuid) e,
-      updated,
-    ]);
-    await _recordIfSettled(scan);
-    SmartDialog.showToast('已修改为${category.title}');
+      await _recordIfSettled(scan);
+    });
   }
 
   Future<void> saveLiveSbSegments() async {
-    final owner = _sbOwner;
     final bvid = _sbBvid;
     final cid = _sbCid;
     final scan = _scan;
-    final live = _rawItems
-        .where((e) => e.source == SbSegmentSource.aiLive.code)
-        .toList();
-    if (bvid == null || cid == null || live.isEmpty) return;
-    try {
-      await SbDatabase.instance.persistLiveSegments(
-        bvid: bvid,
-        cid: cid,
-        durationMs: timeLength ?? 0,
-        items: live,
-      );
-    } catch (_) {
-      SmartDialog.showToast('保存失败');
+    if (bvid == null || cid == null || sbResetting || !_currentScan(scan))
       return;
-    }
-    if (!_isCurrent(owner)) return;
-    for (final item in live) {
-      item.source = SbSegmentSource.aiCache.code;
-    }
-    sbHitLocalDb.value = true;
-    final latest = _rawItems
-        .where((e) => e.source == SbSegmentSource.aiLive.code)
-        .toList();
-    for (final item in live) {
-      if (!_rawItems.any((e) => e.uuid == item.uuid)) _rawItems.add(item);
-    }
-    _mergeScanResults(latest);
-    await _recordIfSettled(scan);
-    SmartDialog.showToast('已保存识别结果');
+    final live = _rawItems.where(_isLive).where(_keepItem).toList();
+    if (live.isEmpty) return;
+    await _writes.synchronized(() async {
+      bool valid() => _currentScan(scan);
+      if (!valid()) return;
+      try {
+        final saved = await SbDatabase.instance.persistLiveSegments(
+          bvid: bvid,
+          cid: cid,
+          durationMs: timeLength ?? 0,
+          items: live,
+          valid: valid,
+          resolve: (item) => _findAi(
+            item.uuid,
+            item.category,
+            item.actionType,
+            item.segment[0],
+            item.segment[1],
+          ),
+          keep: (item) => _isLive(item) && _keepItem(item),
+        );
+        if (!valid() || saved.isEmpty) return;
+        _applySaved(saved);
+        await _recordIfSettled(scan);
+        SmartDialog.showToast('已保存识别结果');
+      } on SbWriteSuperseded {
+        return;
+      } catch (_) {
+        if (valid()) SmartDialog.showToast('保存失败');
+      }
+    });
   }
 
   void showSBDetail() {
@@ -870,7 +1011,8 @@ mixin BlockMixin on GetxController {
     cancelBlockListener();
     if (_sbBvid != null) SbAiEngine.instance.cancelForVideo(_sbOwner);
     _sbOwner = Object();
-    _scan = null;
+    _scan = Object();
+    _resetting.value = false;
     _completedKey = null;
     _sbQueryFuture = null;
     _awaitingPartInfo = false;

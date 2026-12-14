@@ -55,27 +55,40 @@ abstract final class SbArchiveCodec {
     return SbSegmentSource.legacy.code;
   }
 
-  static const _columns =
+  static const _baseColumns =
       'uuid,bvid,cid,start_ms,end_ms,category,action_type,duration_ms,'
       'votes,source,confidence,created_at';
+  static const _columns = '$_baseColumns,origin_cid';
   // 0..2 are the only persisted sources. Equal priority restores a backup;
   // an old in-memory marker (3) must not outrank a manual edit.
   static const _mergeRow =
       '''
     INSERT OR REPLACE INTO segments ($_columns)
-    SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS (
+    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(?, (
+      SELECT origin_cid FROM segments WHERE uuid = ? AND bvid = ? AND cid = ?
+      AND source = 2 AND ? = 2
+    )) WHERE NOT EXISTS (
       SELECT 1 FROM segments WHERE uuid = ? AND source BETWEEN 0 AND 2 AND source > ?
     )
   ''';
-  static const _mergeTable =
-      '''
+  static String _mergeTable(bool hasOrigin) {
+    final origin = hasOrigin
+        ? 'CASE WHEN incoming.source = 2 AND incoming.cid > 0 AND incoming.origin_cid > 0 '
+              'AND incoming.origin_cid != incoming.cid THEN incoming.origin_cid END'
+        : 'NULL';
+    return '''
     INSERT OR REPLACE INTO segments ($_columns)
-    SELECT $_columns FROM ext_db.segments AS incoming
+    SELECT $_baseColumns, COALESCE($origin, (
+      SELECT origin_cid FROM segments AS prior WHERE prior.uuid = incoming.uuid
+      AND prior.bvid = incoming.bvid AND prior.cid = incoming.cid
+      AND prior.source = 2 AND incoming.source = 2
+    )) FROM ext_db.segments AS incoming
     WHERE incoming.source = ? AND NOT EXISTS (
       SELECT 1 FROM segments AS local WHERE local.uuid = incoming.uuid
         AND local.source BETWEEN 0 AND 2 AND local.source > incoming.source
     )
   ''';
+  }
 
   /// 自动识别并导入压缩包（支持原生 database.zip、单文件 sponsorTimes.csv、混合版 zip、或 .db 快照）
   static Future<SbImportSummary> importArchiveFile(
@@ -204,9 +217,11 @@ abstract final class SbArchiveCodec {
               await txn.rawQuery('SELECT COUNT(*) FROM ext_db.segments'),
             ) ??
             0;
+        final schema = await txn.rawQuery('PRAGMA ext_db.table_info(segments)');
+        final merge = _mergeTable(schema.any((r) => r['name'] == 'origin_cid'));
         final counts = <int>[];
         for (final source in [0, 1, 2]) {
-          counts.add(await txn.rawUpdate(_mergeTable, [source]));
+          counts.add(await txn.rawUpdate(merge, [source]));
         }
         final imported = counts[0] + counts[1] + counts[2];
         return SbImportSummary(
@@ -254,6 +269,10 @@ abstract final class SbArchiveCodec {
         for (final row in toCommit) {
           batch.rawUpdate(_mergeRow, [
             for (final name in columns) row[name],
+            row['uuid'],
+            row['bvid'],
+            row['cid'],
+            row['source'],
             row['uuid'],
             row['source'],
           ]);
@@ -360,6 +379,7 @@ abstract final class SbArchiveCodec {
           forcedSource ??
           importSource(fieldAt('source'), fieldAt('userAgent'), uuid);
 
+      final origin = int.tryParse(fieldAt('origin_cid').trim());
       final conf = double.tryParse(fieldAt('confidence'));
       final createdAt =
           int.tryParse(fieldAt('timeSubmitted', 'created_at')) ?? 0;
@@ -368,6 +388,12 @@ abstract final class SbArchiveCodec {
         'uuid': uuid,
         'bvid': bvid,
         'cid': cid,
+        if (src == SbSegmentSource.manual.code &&
+            cid > 0 &&
+            origin != null &&
+            origin > 0 &&
+            origin != cid)
+          'origin_cid': origin,
         'start_ms': startMs,
         'end_ms': endMs,
         'category': catIdx,
@@ -421,12 +447,12 @@ abstract final class SbArchiveCodec {
 
     try {
       final sink = File(csvPath).openWrite();
-      // 完全兼容原生 sponsorTimes.csv 列名，并在末尾追加 source 与 confidence 扩展列
+      // 保留原生 sponsorTimes.csv 列顺序；借用证据随手动项一同备份。
       sink.writeln(
         'videoID,startTime,endTime,votes,locked,incorrectVotes,UUID,userID,'
         'timeSubmitted,views,category,actionType,service,videoDuration,hidden,'
         'reputation,shadowHidden,hashedVideoID,userAgent,description,ytbID,'
-        'ytbSegmentUUID,portUUID,cid,source,confidence',
+        'ytbSegmentUUID,portUUID,cid,source,confidence,origin_cid',
       );
 
       const pageSize = 10000;
@@ -466,6 +492,7 @@ abstract final class SbArchiveCodec {
           final durSec = (((r['duration_ms'] as int?) ?? 0) / 1000.0)
               .toStringAsFixed(3);
           final cid = (r['cid'] as int?) ?? 0;
+          final origin = r['origin_cid'] ?? '';
           final src = (r['source'] as int?) ?? 0;
           final conf = (r['confidence'] as num?)?.toStringAsFixed(4) ?? '';
           final ua = src == SbSegmentSource.aiCache.code
@@ -474,7 +501,7 @@ abstract final class SbArchiveCodec {
 
           sb.writeln(
             '$bvid,$startSec,$endSec,$votes,0,0,$uuid,,$createdAt,0,'
-            '$catName,$actName,YouTube,$durSec,0,0,0,,$ua,"",,,,$cid,$src,$conf',
+            '$catName,$actName,YouTube,$durSec,0,0,0,,$ua,"",,,,$cid,$src,$conf,$origin',
           );
           exported++;
         }
