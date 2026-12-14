@@ -31,6 +31,7 @@ import 'package:PiliPlus/plugin/pl_player/models/video_fit_type.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/fullscreen.dart';
 import 'package:PiliPlus/services/multi_thread_proxy.dart';
+import 'package:PiliPlus/plugin/pl_player/widgets/screenshot_layout.dart';
 import 'package:PiliPlus/services/service_locator.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/android/android_helper.dart';
@@ -43,6 +44,7 @@ import 'package:PiliPlus/utils/extension/box_ext.dart';
 import 'package:PiliPlus/utils/extension/native_geometry_ext.dart';
 import 'package:PiliPlus/utils/extension/num_ext.dart';
 import 'package:PiliPlus/utils/feed_back.dart';
+import 'package:PiliPlus/utils/global_data.dart';
 import 'package:PiliPlus/utils/image_utils.dart';
 import 'package:PiliPlus/utils/ios/pip_helper.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
@@ -279,6 +281,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (window == null) return;
 
     isDesktopPip = false;
+    isFullScreen.value = false;
     if (showWindowTitleBar) window.titleBarStyle = .normal;
     window
       ..minimumSize = DeviceUtils.desktopMinSize
@@ -294,6 +297,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (isFullScreen.value) return;
 
     isDesktopPip = true;
+    isFullScreen.value = true;
 
     _lastWindowBounds = window.bounds;
 
@@ -1247,9 +1251,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _seeks.stream.where((_) => _bvid == bvid && this.cid == cid);
 
   /// 跳转至指定位置。只通知最后一次成功提交的落点，不跟随拖动预览。
-  Future<void> seekTo(Duration position) async {
+  Future<void> seekTo(Duration position, {bool requireCommit = false}) async {
     final player = _videoPlayerController;
-    if (_playerCount == 0 || player == null) return;
+    if (_playerCount == 0 || player == null) {
+      if (requireCommit) throw StateError('播放器尚未就绪');
+      return;
+    }
     final request = _timeline.request();
     final origin = positionInMilliseconds;
 
@@ -1258,12 +1265,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     danmakuController?.clear();
     try {
       await player.seek(position);
-      if (player != _videoPlayerController) return;
-      final target = _timeline.commit(request, position, origin);
-      if (target == null) return;
+      final target = player == _videoPlayerController
+          ? _timeline.commit(request, position, origin)
+          : null;
+      if (target == null) {
+        if (requireCommit) throw StateError('跳转目标已变更');
+        return;
+      }
       _seeks.add(target);
       _updateIOSPip(position);
     } catch (e) {
+      if (requireCommit) rethrow;
       if (kDebugMode) debugPrint('seek failed: $e');
     }
   }
@@ -1532,7 +1544,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   double screenRatio = 0.0;
   bool isManualFS = true;
   late final FullScreenMode mode = Pref.fullScreenMode;
-  late final horizontalScreen = Pref.horizontalScreen;
+  late final horizontalScreen = GlobalData().horizontalScreen;
   late final removeSafeArea = Pref.removeSafeArea;
 
   Future<void>? changeOrientation({
@@ -1892,28 +1904,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             },
             child: GestureDetector(
               onTap: save,
-              child: Align(
-                alignment: Alignment.centerRight,
-                child: Padding(
-                  padding: const EdgeInsets.only(right: 12),
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxWidth: min(MediaQuery.widthOf(context) / 3, 350),
-                    ),
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        border: Border.all(
-                          width: 5,
-                          color: ColorScheme.of(context).surface,
-                        ),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.all(5),
-                        child: RawImage(image: image),
-                      ),
-                    ),
-                  ),
-                ),
+              child: ScreenshotLayout(
+                color: ColorScheme.of(context).onInverseSurface,
+                child: RawImage(image: image),
               ),
             ),
           );

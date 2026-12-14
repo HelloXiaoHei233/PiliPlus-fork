@@ -191,7 +191,7 @@ class SbResults extends StatelessWidget {
                     TextButton(
                       onPressed: () {
                         Get.back();
-                        controller.onSkip(item, isSkip: false, isSeek: false);
+                        controller.onSkip(item, isSkip: false);
                       },
                       child: const Text('跳过此段'),
                     ),
@@ -210,7 +210,7 @@ class SbResults extends StatelessWidget {
                       icon: Icon(
                         Icons.delete_outline,
                         size: 20,
-                        color: cs.error,
+                        color: resetting ? null : cs.error,
                       ),
                       onPressed: resetting
                           ? null

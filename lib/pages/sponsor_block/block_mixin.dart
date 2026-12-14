@@ -792,7 +792,7 @@ mixin BlockMixin on GetxController {
     }
   }
 
-  Future<void>? seekTo(Duration duration, {required bool isSeek});
+  Future<void>? onSeek(Duration duration);
 
   void _skipToast(SegmentModel item) {
     if (autoPlay && Pref.blockToast) {
@@ -807,10 +807,11 @@ mixin BlockMixin on GetxController {
   Future<void> onSkip(
     SegmentModel item, {
     bool isSkip = true,
-    bool isSeek = true,
   }) async {
     try {
-      await seekTo(Duration(milliseconds: item.segment.$2), isSeek: isSeek);
+      final seek = onSeek(Duration(milliseconds: item.segment.$2));
+      if (seek == null) throw StateError('播放器尚未就绪');
+      await seek;
       if (isSkip) {
         _skipToast(item);
       } else {
@@ -830,7 +831,9 @@ mixin BlockMixin on GetxController {
     try {
       item.hasSkipped = true;
       _preview = item;
-      await seekTo(Duration(milliseconds: item.segment.$1), isSeek: false);
+      final seek = onSeek(Duration(milliseconds: item.segment.$1));
+      if (seek == null) throw StateError('播放器尚未就绪');
+      await seek;
       _showBlockToast(
         '已跳至 ${DurationUtils.formatDuration(item.segment.$1 / 1000)}',
       );
