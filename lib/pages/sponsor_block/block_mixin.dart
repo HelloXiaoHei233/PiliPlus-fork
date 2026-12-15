@@ -564,7 +564,7 @@ mixin BlockMixin on GetxController {
       );
     }
     for (final s in sbSegmentListRx) {
-      s.hasSkipped = skipped.any((old) =>
+      s.hasSkipped = s.hasSkipped || skipped.any((old) =>
           (old.uuid.isNotEmpty && old.uuid == s.uuid) ||
           (old.source == SbSegmentSource.aiLive.code &&
               old.segmentType == s.segmentType && sbRangesOverlap(

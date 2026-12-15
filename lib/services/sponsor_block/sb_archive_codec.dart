@@ -145,7 +145,7 @@ abstract final class SbArchiveCodec {
     });
   }
 
-  static Future<int> _exportScans(Database db, File file) async {
+  static Future<int> _exportScans(DatabaseExecutor db, File file) async {
     final sink = file.openWrite();
     var count = 0;
     var last = 0;
@@ -560,73 +560,84 @@ abstract final class SbArchiveCodec {
 
     try {
       final scans = File(path.join(workDir.path, _scanFile));
-      final scanCount = includeScans ? await _exportScans(db, scans) : 0;
-      final sink = File(csvPath).openWrite();
-      // 保留原生 sponsorTimes.csv 列顺序；借用证据随手动项一同备份。
-      sink.writeln(
-        'videoID,startTime,endTime,votes,locked,incorrectVotes,UUID,userID,'
-        'timeSubmitted,views,category,actionType,service,videoDuration,hidden,'
-        'reputation,shadowHidden,hashedVideoID,userAgent,description,ytbID,'
-        'ytbSegmentUUID,portUUID,cid,source,confidence,origin_cid',
-      );
-
-      const pageSize = 10000;
-      int offset = 0;
-      int exported = 0;
-      final whereClause = includeLegacy ? null : 'source != 0';
-
-      while (true) {
-        final rows = await db.query(
-          'segments',
-          where: whereClause,
-          orderBy: 'rowid ASC',
-          limit: pageSize,
-          offset: offset,
-        );
-        if (rows.isEmpty) break;
-        offset += rows.length;
-
-        final sb = StringBuffer();
-        for (final r in rows) {
-          final bvid = r['bvid'] as String? ?? '';
-          final startSec = (((r['start_ms'] as int?) ?? 0) / 1000.0)
-              .toStringAsFixed(3);
-          final endSec = (((r['end_ms'] as int?) ?? 0) / 1000.0)
-              .toStringAsFixed(3);
-          final votes = (r['votes'] as int?) ?? 1;
-          final uuid = _escapeCsv(r['uuid'] as String? ?? '');
-          final createdAt = (r['created_at'] as int?) ?? 0;
-          final catIdx = (r['category'] as int?) ?? 0;
-          final catName = (catIdx >= 0 && catIdx < SegmentType.values.length)
-              ? SegmentType.values[catIdx].name
-              : 'sponsor';
-          final actIdx = (r['action_type'] as int?) ?? 0;
-          final actName = (actIdx >= 0 && actIdx < ActionType.values.length)
-              ? ActionType.values[actIdx].name
-              : 'skip';
-          final durSec = (((r['duration_ms'] as int?) ?? 0) / 1000.0)
-              .toStringAsFixed(3);
-          final cid = (r['cid'] as int?) ?? 0;
-          final origin = r['origin_cid'] ?? '';
-          final src = (r['source'] as int?) ?? 0;
-          final conf = (r['confidence'] as num?)?.toStringAsFixed(4) ?? '';
-          final ua = src == SbSegmentSource.aiCache.code
-              ? 'SponsorSkipperNet/local-onnx'
-              : (src == SbSegmentSource.manual.code ? 'PiliPlus/manual' : '');
-
-          sb.writeln(
-            '$bvid,$startSec,$endSec,$votes,0,0,$uuid,,$createdAt,0,'
-            '$catName,$actName,YouTube,$durSec,0,0,0,,$ua,"",,,,$cid,$src,$conf,$origin',
+      // The completion rows must describe exactly the same database snapshot
+      // as the markers. Do not retain a read lock while compressing the ZIP.
+      final (scanCount, exported) = await db.transaction((txn) async {
+        final scanCount = includeScans ? await _exportScans(txn, scans) : 0;
+        final sink = File(csvPath).openWrite();
+        try {
+          // 保留原生 sponsorTimes.csv 列顺序；借用证据随手动项一同备份。
+          sink.writeln(
+            'videoID,startTime,endTime,votes,locked,incorrectVotes,UUID,userID,'
+            'timeSubmitted,views,category,actionType,service,videoDuration,hidden,'
+            'reputation,shadowHidden,hashedVideoID,userAgent,description,ytbID,'
+            'ytbSegmentUUID,portUUID,cid,source,confidence,origin_cid',
           );
-          exported++;
-        }
-        sink.write(sb.toString());
-        await sink.flush();
-        onProgress?.call(exported, '已导出 $exported 条标记...');
-        await Future<void>.delayed(Duration.zero);
-      }
 
-      await sink.close();
+          const pageSize = 10000;
+          int offset = 0;
+          int exported = 0;
+          final whereClause = includeLegacy ? null : 'source != 0';
+
+          while (true) {
+            final rows = await txn.query(
+              'segments',
+              where: whereClause,
+              orderBy: 'rowid ASC',
+              limit: pageSize,
+              offset: offset,
+            );
+            if (rows.isEmpty) break;
+            offset += rows.length;
+
+            final sb = StringBuffer();
+            for (final r in rows) {
+              final bvid = r['bvid'] as String? ?? '';
+              final startSec = (((r['start_ms'] as int?) ?? 0) / 1000.0)
+                  .toStringAsFixed(3);
+              final endSec = (((r['end_ms'] as int?) ?? 0) / 1000.0)
+                  .toStringAsFixed(3);
+              final votes = (r['votes'] as int?) ?? 1;
+              final uuid = _escapeCsv(r['uuid'] as String? ?? '');
+              final createdAt = (r['created_at'] as int?) ?? 0;
+              final catIdx = (r['category'] as int?) ?? 0;
+              final catName =
+                  (catIdx >= 0 && catIdx < SegmentType.values.length)
+                  ? SegmentType.values[catIdx].name
+                  : catIdx.toString();
+              final actIdx = (r['action_type'] as int?) ?? 0;
+              final actName = (actIdx >= 0 && actIdx < ActionType.values.length)
+                  ? ActionType.values[actIdx].name
+                  : actIdx.toString();
+              final durSec = (((r['duration_ms'] as int?) ?? 0) / 1000.0)
+                  .toStringAsFixed(3);
+              final cid = (r['cid'] as int?) ?? 0;
+              final origin = r['origin_cid'] ?? '';
+              final src = (r['source'] as int?) ?? 0;
+              final conf = (r['confidence'] as num?)?.toStringAsFixed(4) ?? '';
+              final ua = src == SbSegmentSource.aiCache.code
+                  ? 'SponsorSkipperNet/local-onnx'
+                  : (src == SbSegmentSource.manual.code
+                        ? 'PiliPlus/manual'
+                        : '');
+
+              sb.writeln(
+                '$bvid,$startSec,$endSec,$votes,0,0,$uuid,,$createdAt,0,'
+                '$catName,$actName,YouTube,$durSec,0,0,0,,$ua,"",,,,$cid,$src,$conf,$origin',
+              );
+              exported++;
+            }
+            sink.write(sb.toString());
+            await sink.flush();
+            onProgress?.call(exported, '已导出 $exported 条标记...');
+            await Future<void>.delayed(Duration.zero);
+          }
+
+          return (scanCount, exported);
+        } finally {
+          await sink.close();
+        }
+      });
       onProgress?.call(exported, '正在生成备份压缩包...');
 
       final stats = await SbDatabase.instance.getLocalStats();

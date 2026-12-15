@@ -2,7 +2,7 @@ name: Fork Android
 
 on:
   push:
-    branches: [feat/local-ai-sponsor-block, main]
+    branches: [feat/local-ai-sponsor-block]
     paths-ignore: ['**.md']
   pull_request:
     paths-ignore: ['**.md']
@@ -57,6 +57,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libgtk-3-dev libx11-dev libxi-dev libasound2-dev
       - name: Test skip logic and storage
+        timeout-minutes: 12
         run: |
           $ErrorActionPreference = 'Stop'
           $tests = Get-ChildItem test/utils/sb_*_test.dart | ForEach-Object FullName
@@ -66,7 +67,7 @@ jobs:
       - name: Build APKs without release credentials
         run: |
           $ErrorActionPreference = 'Stop'
-          $extra = @()
+          $extra = @("--dart-define=pili.releaseRepo=$env:GITHUB_REPOSITORY")
           if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $extra = @('--android-project-arg', 'dev=1') }
           flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json @extra --no-pub
           if ($LASTEXITCODE) { throw 'APK build failed' }
@@ -81,7 +82,7 @@ jobs:
     needs: build
     if: >-
       github.event_name != 'pull_request' &&
-      (github.ref == 'refs/heads/feat/local-ai-sponsor-block' || github.ref == 'refs/heads/main')
+      github.ref == 'refs/heads/feat/local-ai-sponsor-block'
     runs-on: ubuntu-latest
     concurrency: fork-android-release
     environment: android-release
