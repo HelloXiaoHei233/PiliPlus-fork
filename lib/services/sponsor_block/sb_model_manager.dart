@@ -44,7 +44,7 @@ class SbModelPaths {
   });
 }
 
-/// 本地模型权重管理（内置轻量模型 v1.4 + 按需下载或本地导入完整模型）
+/// 本地模型权重管理（内置轻量模型 + 按需下载或本地导入完整模型）
 class SbModelManager {
   SbModelManager._();
   static final SbModelManager instance = SbModelManager._();
@@ -61,8 +61,8 @@ class SbModelManager {
   ];
 
   String get _modelsRootDir => path.join(appSupportDirPath, 'sb_models');
-  String get liteDir => path.join(_modelsRootDir, 'v1.4_builtin');
-  String get _legacyLiteDir => path.join(_modelsRootDir, 'v1.3_builtin');
+  static const _liteVersion = 'v1.5';
+  String get liteDir => path.join(_modelsRootDir, '${_liteVersion}_builtin');
   String get fullDir => path.join(_modelsRootDir, 'v1_full');
 
   CancelToken? _downloadCancelToken;
@@ -162,11 +162,16 @@ class SbModelManager {
     }
     final encLen = await File(paths.encoderPath).length();
     final headLen = await File(paths.headPath).length();
-    return '${paths.tier.name}:$encLen:$headLen';
+    final id = paths.tier == SbModelTier.lite
+        ? 'lite:$_liteVersion'
+        : paths.tier.name;
+    return '$id:$encLen:$headLen';
   }
 
   Future<void> _ensureBuiltinLiteExtracted() async {
-    await removeSbTemporary(Directory(_legacyLiteDir));
+    for (final old in const ['v1.3_builtin', 'v1.4_builtin']) {
+      await removeSbTemporary(Directory(path.join(_modelsRootDir, old)));
+    }
     await Directory(liteDir).create(recursive: true);
     const assetFiles = [
       'sensevoice_encoder.onnx',
