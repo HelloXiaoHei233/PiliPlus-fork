@@ -50,6 +50,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           ./lib/scripts/build.ps1 android
+      - name: Install Linux headers for Flutter native test hooks
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libx11-dev libxi-dev libasound2-dev
       - name: Test skip logic and storage
         run: |
           $ErrorActionPreference = 'Stop'
