@@ -119,8 +119,13 @@ jobs:
             foreach ($abi in 'arm64-v8a','armeabi-v7a','x86_64') {
               $apk = "PiliPlus_android_$abi.apk"
               & $signer sign --ks $key --ks-type PKCS12 --ks-key-alias $env:KEY_ALIAS --ks-pass env:STORE_PASSWORD --key-pass env:STORE_PASSWORD --out $apk "inputs/app-$abi-release.apk"
-              $certs = @(& $signer verify --print-certs $apk | Where-Object { $_ -match '^Signer #\d+ certificate SHA-256 digest:' })
-              if ($certs.Count -ne 1 -or ($certs[0] -split ': ')[-1] -ne $env:SIGNER_SHA256) { throw "Unexpected signer: $abi" }
+              $output = & $signer verify --print-certs-pem $apk
+              if ($LASTEXITCODE -ne 0) { throw "APK verification failed: $abi" }
+              $certs = [regex]::Matches(($output -join "`n"), '(?s)-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----')
+              if ($certs.Count -ne 1) { throw "Expected one signing certificate for $abi, found $($certs.Count)" }
+              $der = [Convert]::FromBase64String($certs[0].Groups[1].Value)
+              $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($der))
+              if ($actual -ine $env:SIGNER_SHA256) { throw "Certificate mismatch for $abi, actual SHA-256: $actual" }
               $pkg = & $aapt dump badging $apk | Where-Object { $_ -like 'package:*' }
               if ($pkg -notmatch "^package: name='com\.example\.piliplus' versionCode='(\d+)' versionName='([0-9.]+-[0-9a-f]+)'") { throw "Invalid package: $abi" }
               $code = [long]$Matches[1]
