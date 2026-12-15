@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:PiliPlus/http/init.dart';
+import 'package:PiliPlus/services/logger.dart' show logger;
 import 'package:PiliPlus/services/sponsor_block/sb_fbank.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ort_client.dart';
@@ -61,8 +62,7 @@ class SbModelManager {
   ];
 
   String get _modelsRootDir => path.join(appSupportDirPath, 'sb_models');
-  static const _liteVersion = 'v1.5';
-  String get liteDir => path.join(_modelsRootDir, '${_liteVersion}_builtin');
+  static final _builtinName = RegExp(r'^v[0-9]+(?:\.[0-9]+)+_builtin$');
   String get fullDir => path.join(_modelsRootDir, 'v1_full');
 
   CancelToken? _downloadCancelToken;
@@ -145,7 +145,7 @@ class SbModelManager {
       );
     }
 
-    await _ensureBuiltinLiteExtracted();
+    final liteDir = await _ensureBuiltinLiteExtracted();
     return SbModelPaths(
       tier: SbModelTier.lite,
       encoderPath: path.join(liteDir, 'sensevoice_encoder.onnx'),
@@ -163,38 +163,98 @@ class SbModelManager {
     final encLen = await File(paths.encoderPath).length();
     final headLen = await File(paths.headPath).length();
     final id = paths.tier == SbModelTier.lite
-        ? 'lite:$_liteVersion'
+        ? 'lite:${(await builtinInfo).version}'
         : paths.tier.name;
     return '$id:$encLen:$headLen';
   }
 
-  Future<void> _ensureBuiltinLiteExtracted() async {
-    for (final old in const ['v1.3_builtin', 'v1.4_builtin']) {
-      await removeSbTemporary(Directory(path.join(_modelsRootDir, old)));
+  // Called under the publication lock. A missing/incomplete length record
+  // means extraction never finished, including upgrades from the old cache.
+  Future<String> _ensureBuiltinLiteExtracted({bool force = false}) async {
+    final name = '${(await builtinInfo).version}_builtin';
+    if (!_builtinName.hasMatch(name)) {
+      throw const FormatException('内置模型版本无效');
     }
-    await Directory(liteDir).create(recursive: true);
-    const assetFiles = [
-      'sensevoice_encoder.onnx',
-      'sponsor_head.onnx',
-      'sensevoice_cmvn.json',
-      'sponsor_head_meta.json',
-    ];
-    for (final name in assetFiles) {
-      final dst = File(path.join(liteDir, name));
-      if (await dst.exists() && await dst.length() > 512) {
+    final dir = Directory(path.join(_modelsRootDir, name));
+    if (await FileSystemEntity.isLink(_modelsRootDir) ||
+        await FileSystemEntity.isLink(dir.path)) {
+      throw const FileSystemException('内置模型目录不能是链接');
+    }
+    await dir.create(recursive: true);
+    const files = [..._requiredFiles, 'sponsor_head_meta.json'];
+    final manifest = File(path.join(dir.path, 'sizes'));
+    final sizes = !force && await manifest.exists()
+        ? utf8
+              .decode(await manifest.readAsBytes(), allowMalformed: true)
+              .split(',')
+        : const <String>[];
+    final actual = <int>[];
+    for (final (index, file) in files.indexed) {
+      final dst = File(path.join(dir.path, file));
+      final expected = sizes.length == files.length
+          ? int.tryParse(sizes[index])
+          : null;
+      if (expected != null &&
+          expected > 0 &&
+          await dst.exists() &&
+          await dst.length() == expected) {
+        actual.add(expected);
         continue;
       }
-      final data = await rootBundle.load('assets/models/$name');
+      final data = await rootBundle.load('assets/models/$file');
       final bytes = data.buffer.asUint8List(
         data.offsetInBytes,
         data.lengthInBytes,
       );
       final tmp = File('${dst.path}.tmp');
       await tmp.writeAsBytes(bytes, flush: true);
-      if (await dst.exists()) {
-        await dst.delete();
+      if (bytes.isEmpty || await tmp.length() != bytes.length) {
+        throw FileSystemException('内置模型提取不完整', file);
       }
       await tmp.rename(dst.path);
+      actual.add(bytes.length);
+    }
+    if (force || actual.join(',') != sizes.join(',')) {
+      await manifest.writeAsString(actual.join(','), flush: true);
+    }
+    if (!_retiredOldBundles) {
+      try {
+        await for (final entry in dir.parent.list(followLinks: false)) {
+          final other = path.basename(entry.path);
+          if (entry is Directory &&
+              other != name &&
+              _builtinName.hasMatch(other)) {
+            await removeSbTemporary(entry);
+          }
+        }
+        _retiredOldBundles = true;
+      } on FileSystemException catch (error, stack) {
+        logger.w('无法枚举旧内置模型目录', error: error, stackTrace: stack);
+      }
+    }
+    return dir.path;
+  }
+
+  bool _retiredOldBundles = false;
+
+  // Only the engine calls this inside withActiveModel, after closing any
+  // partially opened sessions. Never retry an installed model or cancellation.
+  Future<void> openSessions(
+    SbModelPaths paths, {
+    required bool Function() cancelled,
+    required Future<void> Function() open,
+  }) async {
+    try {
+      await open();
+    } on PlatformException catch (error, stack) {
+      if (paths.tier != SbModelTier.lite ||
+          error.code != 'ORT_CREATE_FAILED' ||
+          cancelled())
+        rethrow;
+      logger.w('内置模型加载失败，重新提取一次', error: error, stackTrace: stack);
+      await _ensureBuiltinLiteExtracted(force: true);
+      if (cancelled()) rethrow;
+      await open();
     }
   }
 

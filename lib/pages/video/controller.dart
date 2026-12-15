@@ -613,7 +613,7 @@ class VideoDetailController extends GetxController
                     SmartDialog.showToast('跳转失败');
                   }
                   onRemoveItem(listData.indexOf(item), item);
-                } else if (item is SegmentModel) {
+                } else if (item is SegmentModel && listData.contains(item)) {
                   onSkip(item);
                   onRemoveItem(listData.indexOf(item), item);
                 }

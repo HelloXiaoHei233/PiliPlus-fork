@@ -30,6 +30,28 @@ class SbImportSummary {
   });
 }
 
+class SbPartialImport implements Exception {
+  final SbImportSummary summary;
+  final Object cause;
+  const SbPartialImport(this.summary, this.cause);
+}
+
+class _ImportProgress {
+  final counts = [0, 0, 0];
+  int skipped = 0;
+  int scans = 0;
+  int get imported => counts[0] + counts[1] + counts[2];
+
+  SbImportSummary get summary => SbImportSummary(
+    importedCount: imported,
+    skippedCount: skipped,
+    restoredScans: scans,
+    legacyCount: counts[0],
+    aiCount: counts[1],
+    manualCount: counts[2],
+  );
+}
+
 /// 原生 database.zip / CSV 及「原生 + AI 打码混合包」流式导入与导出引擎
 abstract final class SbArchiveCodec {
   static final Map<String, int> _catByName = {
@@ -103,6 +125,31 @@ abstract final class SbArchiveCodec {
     )
   """;
 
+  static Stream<List<Object>> _scanRows(File file) async* {
+    await for (final line
+        in file
+            .openRead()
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())) {
+      if (line.trim().isEmpty) continue;
+      if (jsonDecode(line)
+          case {
+            'bvid': String bv,
+            'cid': int cid,
+            'model_key': String key,
+            'completed_at': int at,
+          }
+          when bv.trim().isNotEmpty &&
+              cid >= 0 &&
+              key.trim().isNotEmpty &&
+              at > 0) {
+        yield [SbDatabase.normalizeBvid(bv), cid, key, at];
+      } else {
+        throw const FormatException('备份中的扫描记录无效');
+      }
+    }
+  }
+
   static Future<int> _importScans(File file) async {
     final db = await SbDatabase.instance.database;
     return db.transaction((txn) async {
@@ -115,30 +162,9 @@ abstract final class SbArchiveCodec {
         batch = txn.batch();
       }
 
-      await for (final line
-          in file
-              .openRead()
-              .transform(utf8.decoder)
-              .transform(const LineSplitter())) {
-        if (line.trim().isEmpty) continue;
-        final data = jsonDecode(line);
-        if (data
-            case {
-              'bvid': String bv,
-              'cid': int cid,
-              'model_key': String key,
-              'completed_at': int at,
-            }
-            when bv.trim().isNotEmpty &&
-                cid >= 0 &&
-                key.trim().isNotEmpty &&
-                at > 0) {
-          final args = [SbDatabase.normalizeBvid(bv), cid, key, at];
-          batch.rawUpdate(_mergeScan, [...args, ...args]);
-          if (batch.length >= 1000) await flush();
-        } else {
-          throw const FormatException('备份中的扫描记录无效');
-        }
+      await for (final args in _scanRows(file)) {
+        batch.rawUpdate(_mergeScan, [...args, ...args]);
+        if (batch.length >= 1000) await flush();
       }
       await flush();
       return count;
@@ -186,17 +212,35 @@ abstract final class SbArchiveCodec {
     String filePath, {
     void Function(int processed, String stage)? onProgress,
   }) async {
-    final file = File(filePath);
+    final progress = _ImportProgress();
+    try {
+      await _importFile(File(filePath), progress, onProgress);
+      return progress.summary;
+    } catch (error, stack) {
+      if (progress.imported == 0 && progress.scans == 0) rethrow;
+      Error.throwWithStackTrace(
+        SbPartialImport(progress.summary, error),
+        stack,
+      );
+    }
+  }
+
+  static Future<void> _importFile(
+    File file,
+    _ImportProgress progress,
+    void Function(int processed, String stage)? onProgress,
+  ) async {
+    final filePath = file.path;
     if (!await file.exists()) {
       throw FileSystemException('文件不存在', filePath);
     }
 
     final lower = filePath.toLowerCase();
     if (lower.endsWith('.csv')) {
-      return _importCsvFile(file, onProgress: onProgress);
+      return _importCsvFile(file, progress, onProgress: onProgress);
     }
     if (lower.endsWith('.db') || lower.endsWith('.sqlite')) {
-      return _importSqliteFile(file, onProgress: onProgress);
+      return _importSqliteFile(file, progress, onProgress: onProgress);
     }
 
     // 解压 zip 中的目标数据表到临时目录流式读取，避免 170MB CSV 一次性撑爆手机内存
@@ -247,54 +291,48 @@ abstract final class SbArchiveCodec {
       }
 
       if (extractedSqlite != null) {
-        return await _importSqliteFile(extractedSqlite, onProgress: onProgress);
+        await _importSqliteFile(
+          extractedSqlite,
+          progress,
+          onProgress: onProgress,
+        );
+        return;
       }
       if (extractedCsvs.isEmpty && scans == null) {
         throw const FormatException('压缩包中未找到有效的标记数据文件');
       }
 
-      int totalImported = 0;
-      int totalSkipped = 0;
-      int totalLegacy = 0;
-      int totalAi = 0;
-      int totalManual = 0;
-
+      // Reject malformed scan history before any CSV batch can commit.
+      if (scans != null && extractedCsvs.isNotEmpty) {
+        await _scanRows(scans).drain<void>();
+      }
       for (final (csvFile, forcedSource) in extractedCsvs) {
-        final sub = await _importCsvFile(
+        await _importCsvFile(
           csvFile,
+          progress,
           forcedSource: forcedSource,
-          baseCount: totalImported,
           onProgress: onProgress,
         );
-        totalImported += sub.importedCount;
-        totalSkipped += sub.skippedCount;
-        totalLegacy += sub.legacyCount;
-        totalAi += sub.aiCount;
-        totalManual += sub.manualCount;
       }
-
-      return SbImportSummary(
-        importedCount: totalImported,
-        restoredScans: scans == null ? 0 : await _importScans(scans),
-        skippedCount: totalSkipped,
-        legacyCount: totalLegacy,
-        aiCount: totalAi,
-        manualCount: totalManual,
-      );
+      if (scans != null) {
+        progress.scans = await _importScans(scans);
+        if (progress.scans > 0) SbDatabase.instance.notifyImport();
+      }
     } finally {
       await removeSbTemporary(tempDir);
     }
   }
 
-  static Future<SbImportSummary> _importSqliteFile(
-    File sqliteFile, {
+  static Future<void> _importSqliteFile(
+    File sqliteFile,
+    _ImportProgress progress, {
     void Function(int processed, String stage)? onProgress,
   }) async {
     onProgress?.call(0, '正在合并本地标记数据...');
     final db = await SbDatabase.instance.database;
     await db.execute('ATTACH DATABASE ? AS ext_db', [sqliteFile.path]);
     try {
-      return await db.transaction((txn) async {
+      final result = await db.transaction((txn) async {
         final total =
             Sqflite.firstIntValue(
               await txn.rawQuery('SELECT COUNT(*) FROM ext_db.segments'),
@@ -321,25 +359,22 @@ abstract final class SbArchiveCodec {
               )
           """);
         }
-        final imported = counts[0] + counts[1] + counts[2];
-        return SbImportSummary(
-          importedCount: imported,
-          skippedCount: total - imported,
-          restoredScans: scans,
-          legacyCount: counts[0],
-          aiCount: counts[1],
-          manualCount: counts[2],
-        );
+        return (counts, total, scans);
       });
+      progress.counts.setAll(0, result.$1);
+      progress.skipped = result.$2 - progress.imported;
+      progress.scans = result.$3;
+      if (progress.imported > 0 || progress.scans > 0)
+        SbDatabase.instance.notifyImport();
     } finally {
       await db.execute('DETACH DATABASE ext_db');
     }
   }
 
-  static Future<SbImportSummary> _importCsvFile(
-    File csvFile, {
+  static Future<void> _importCsvFile(
+    File csvFile,
+    _ImportProgress progress, {
     int? forcedSource,
-    int baseCount = 0,
     void Function(int processed, String stage)? onProgress,
   }) async {
     final db = await SbDatabase.instance.database;
@@ -349,11 +384,6 @@ abstract final class SbArchiveCodec {
         .transform(const LineSplitter());
 
     Map<String, int>? colIdx;
-    int imported = 0;
-    int skipped = 0;
-    int legacyCnt = 0;
-    int aiCnt = 0;
-    int manualCnt = 0;
 
     const batchSize = 4000;
     final columns = _columns.split(',');
@@ -363,7 +393,7 @@ abstract final class SbArchiveCodec {
       if (pending.isEmpty) return;
       final toCommit = pending;
       pending = <Map<String, Object?>>[];
-      await db.transaction((txn) async {
+      final writes = await db.transaction((txn) async {
         final batch = txn.batch();
         for (final row in toCommit) {
           batch.rawUpdate(_mergeRow, [
@@ -376,27 +406,20 @@ abstract final class SbArchiveCodec {
             row['source'],
           ]);
         }
-        final writes = await batch.commit();
-        for (var i = 0; i < writes.length; i++) {
-          if (writes[i] == 0) {
-            skipped++;
-            continue;
-          }
-          imported++;
-          switch (toCommit[i]['source']) {
-            case 0:
-              legacyCnt++;
-            case 1:
-              aiCnt++;
-            case 2:
-              manualCnt++;
-          }
-        }
+        return batch.commit();
       });
-      onProgress?.call(
-        baseCount + imported,
-        '已导入 ${baseCount + imported} 条标记...',
-      );
+      // Only count and publish writes after the outer transaction commits.
+      var changed = false;
+      for (var i = 0; i < writes.length; i++) {
+        if (writes[i] == 0) {
+          progress.skipped++;
+        } else {
+          progress.counts[toCommit[i]['source'] as int]++;
+          changed = true;
+        }
+      }
+      if (changed) SbDatabase.instance.notifyImport();
+      onProgress?.call(progress.imported, '已合并 ${progress.imported} 条标记...');
       // 让出事件循环保持 UI 帧率流畅
       await Future<void>.delayed(Duration.zero);
     }
@@ -421,19 +444,24 @@ abstract final class SbArchiveCodec {
       final hidden = fieldAt('hidden');
       final shadowHidden = fieldAt('shadowHidden');
       if (hidden == '1' || shadowHidden == '1') {
-        skipped++;
+        progress.skipped++;
         continue;
       }
 
-      final votes = (double.tryParse(fieldAt('votes')) ?? 0).round();
+      final value = double.tryParse(fieldAt('votes')) ?? 0;
+      if (!value.isFinite) {
+        progress.skipped++;
+        continue;
+      }
+      final votes = value.round();
       if (votes <= -2) {
-        skipped++;
+        progress.skipped++;
         continue;
       }
 
       final rawBvid = fieldAt('videoID', 'bvid').trim();
       if (rawBvid.isEmpty) {
-        skipped++;
+        progress.skipped++;
         continue;
       }
       final bvid = SbDatabase.normalizeBvid(rawBvid);
@@ -441,7 +469,7 @@ abstract final class SbArchiveCodec {
       final catStr = fieldAt('category').trim();
       final catIdx = _catByName[catStr] ?? int.tryParse(catStr);
       if (catIdx == null || catIdx < 0 || catIdx >= SegmentType.values.length) {
-        skipped++;
+        progress.skipped++;
         continue;
       }
 
@@ -471,7 +499,7 @@ abstract final class SbArchiveCodec {
           endMs < startMs ||
           cid == null ||
           cid < 0) {
-        skipped++;
+        progress.skipped++;
         continue;
       }
 
@@ -522,13 +550,6 @@ abstract final class SbArchiveCodec {
     }
 
     await flushPending();
-    return SbImportSummary(
-      importedCount: imported,
-      skippedCount: skipped,
-      legacyCount: legacyCnt,
-      aiCount: aiCnt,
-      manualCount: manualCnt,
-    );
   }
 
   /// 导出本地标记库为原生兼容格式 + AI 打码扩展字段的 ZIP 压缩包

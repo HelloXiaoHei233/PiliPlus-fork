@@ -6,6 +6,7 @@ import 'package:PiliPlus/services/sponsor_block/sb_archive_codec.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
+import 'package:archive/archive_io.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
@@ -62,6 +63,86 @@ void main() {
       await store.deleteVideoAiSegments(bv, 601);
       await SbArchiveCodec.importArchiveFile(shared.path);
       expect(await done(), isFalse);
+    },
+  );
+
+  Future<File> archiveWith(String extraName, String extra) async {
+    final file = File('${sandbox.path}/mixed.zip');
+    final zip = ZipFileEncoder()..create(file.path);
+    final csv = File('${sandbox.path}/first.csv');
+    await csv.writeAsString(
+      'videoID,startTime,endTime,UUID,category,cid\n'
+      'BVmixed,1,5,mixed,sponsor,600\n'
+      'BVmixed,5,2,invalid,sponsor,600\n',
+    );
+    final second = File('${sandbox.path}/$extraName');
+    await second.writeAsString(extra);
+    await zip.addFile(csv);
+    await zip.addFile(second);
+    await zip.close();
+    return file;
+  }
+
+  test('bad scan history rejects the ZIP before any CSV commit', () async {
+    final file = await archiveWith('scan_state.jsonl', '{"bvid":""}\n');
+    await expectLater(
+      SbArchiveCodec.importArchiveFile(file.path),
+      throwsFormatException,
+    );
+    expect(await query('BVmixed'), isEmpty);
+  });
+
+  test(
+    'later CSV failure reports the committed batch and notifies readers',
+    () async {
+      final events = <SbDataChange>[];
+      final subscription = store.changes.listen(events.add);
+      addTearDown(subscription.cancel);
+      final file = await archiveWith('second.csv', 'invalidHeader\n');
+      await expectLater(
+        SbArchiveCodec.importArchiveFile(file.path),
+        throwsA(
+          isA<SbPartialImport>()
+              .having((e) => e.summary.importedCount, 'merged', 1)
+              .having((e) => e.summary.skippedCount, 'skipped', 1)
+              .having((e) => e.cause, 'cause', isA<FormatException>()),
+        ),
+      );
+      expect(events, [SbDataChange.imported]);
+      expect((await query('BVmixed')).single.uuid, 'mixed');
+      await store.clearSegmentsBySource(SbSegmentSource.aiCache.code);
+      expect(events.skip(1), [SbDataChange.clearing, SbDataChange.clearedAi]);
+      expect(await query('BVmixed'), hasLength(1));
+    },
+  );
+
+  test(
+    'a failure after a 4000-row commit reports only committed rows',
+    () async {
+      final csv = File('${sandbox.path}/large.csv');
+      final rows = StringBuffer(
+        'videoID,startTime,endTime,UUID,category,cid\n',
+      );
+      for (var i = 0; i < 4001; i++) {
+        rows.writeln('BVbatch,1,2,row$i,sponsor,600');
+      }
+      await csv.writeAsString(rows.toString());
+      await expectLater(
+        SbArchiveCodec.importArchiveFile(
+          csv.path,
+          onProgress: (count, _) {
+            if (count == 4000) throw const FileSystemException('interrupted');
+          },
+        ),
+        throwsA(
+          isA<SbPartialImport>().having(
+            (e) => e.summary.importedCount,
+            'committed',
+            4000,
+          ),
+        ),
+      );
+      expect(await query('BVbatch'), hasLength(4000));
     },
   );
 

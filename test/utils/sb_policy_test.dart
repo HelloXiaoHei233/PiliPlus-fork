@@ -2,9 +2,47 @@ import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_archive_codec.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_decoder.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
+import 'package:PiliPlus/utils/update.dart';
+import 'package:battery_plus/battery_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('only a valid low reading while discharging pauses automatic scans', () {
+    for (final state in BatteryState.values) {
+      for (final level in [-1, 0, 15, 19, 20, 100]) {
+        expect(
+          SbAiEngine.shouldPauseForBattery(level, state),
+          state == BatteryState.discharging && [0, 15, 19].contains(level),
+        );
+      }
+    }
+  });
+
+  test('fork updates select the highest stable numeric tag', () {
+    Map release(String code) => {
+      'draft': false,
+      'prerelease': false,
+      'tag_name': 'android-$code',
+    };
+    expect(
+      Update.pickLatestForkAndroidRelease([
+        release('999'),
+        {...release('6000'), 'draft': true},
+        {...release('5999'), 'prerelease': true},
+        release('5708'),
+        release('5703'),
+        release('99999999999999999999999'),
+        release('6001-dev'),
+      ])?.$1,
+      5708,
+    );
+    expect(
+      Update.pickLatestForkAndroidRelease([null, {}, release('')]),
+      isNull,
+    );
+  });
+
   test('an edited AI prediction remains manual through CSV export/import', () {
     const uuid = 'ai-BVx_123-0-90000-120000';
     expect(SbArchiveCodec.importSource('2', 'PiliPlus/manual', uuid), 2);

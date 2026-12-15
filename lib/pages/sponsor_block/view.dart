@@ -11,6 +11,7 @@ import 'package:PiliPlus/pages/setting/slide_color_picker.dart';
 import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
 import 'package:PiliPlus/pages/setting/widgets/slider_dialog.dart';
 import 'package:PiliPlus/pages/sponsor_block/status_card.dart';
+import 'package:PiliPlus/services/logger.dart' show logger;
 import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_archive_codec.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
@@ -134,6 +135,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
 
     _busy.value = true;
     _busyStage.value = '正在准备导入数据...';
+    String message;
     try {
       final summary = await SbArchiveCodec.importArchiveFile(
         filePath,
@@ -141,16 +143,54 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           _busyStage.value = stage;
         },
       );
-      await _refreshState();
-      final skipped = summary.skippedCount == 0 ? '' : '，跳过 ${summary.skippedCount} 条';
-      final scans = summary.restoredScans == 0 ? '' : '，恢复 ${summary.restoredScans} 条扫描记录';
-      SmartDialog.showToast('已导入 ${summary.importedCount} 条标记$scans$skipped');
+      message = _importMessage(summary);
+    } on SbPartialImport catch (e) {
+      message = '部分导入：${_importMessage(e.summary)}。中断原因：${_errorText(e.cause)}';
     } catch (e) {
-      SmartDialog.showToast('导入失败：${_errorText(e)}');
+      message = '导入失败：${_errorText(e)}';
     } finally {
       _busy.value = false;
       _busyStage.value = '';
     }
+    await _showDataResult(message);
+  }
+
+  String _importMessage(SbImportSummary summary) {
+    final skipped = summary.skippedCount == 0
+        ? ''
+        : '，跳过 ${summary.skippedCount} 条';
+    final scans = summary.restoredScans == 0
+        ? ''
+        : '，恢复 ${summary.restoredScans} 条扫描记录';
+    return '已合并 ${summary.importedCount} 条标记$scans$skipped';
+  }
+
+  Future<void> _showDataResult(String message) async {
+    try {
+      final stats = await SbDatabase.instance.getLocalStats();
+      if (mounted) _stats.value = stats;
+    } catch (error, stack) {
+      logger.w('刷新标记统计失败', error: error, stackTrace: stack);
+      message += '。统计刷新失败';
+    }
+    SmartDialog.showToast(message);
+  }
+
+  Future<void> _clearData(int? source) async {
+    if (_busy.value) return;
+    _busy.value = true;
+    _busyStage.value = '正在清理标记数据...';
+    String message;
+    try {
+      await SbDatabase.instance.clearSegmentsBySource(source);
+      message = source == null ? '已清空全部标记数据' : '已清除识别缓存';
+    } catch (error) {
+      message = '清理失败：${_errorText(error)}';
+    } finally {
+      _busy.value = false;
+      _busyStage.value = '';
+    }
+    await _showDataResult(message);
   }
 
   Future<void> _onExportArchive({
@@ -496,7 +536,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
         SwitchListTile(
           dense: true,
           title: Text('低电量暂停识别', style: titleStyle),
-          subtitle: Text('电量低于 20% 且未充电时暂停后台识别', style: subTitleStyle),
+          subtitle: Text('电量低于 20% 且正在放电时暂停自动识别', style: subTitleStyle),
           value: _batteryProtect,
           onChanged: (v) {
             setState(() => _batteryProtect = v);
@@ -821,14 +861,10 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
         children: [
           ListTile(
             title: const Text('清除识别缓存'),
-            subtitle: const Text('删除自动识别保存的记录，保留导入与手动标记'),
+            subtitle: const Text('删除 AI 标记和扫描记录，保留社区与手动标记'),
             onTap: () async {
               Get.back();
-              await SbDatabase.instance.clearSegmentsBySource(
-                SbSegmentSource.aiCache.code,
-              );
-              await _refreshState();
-              SmartDialog.showToast('已清除识别缓存');
+              await _clearData(SbSegmentSource.aiCache.code);
             },
           ),
           ListTile(
@@ -855,9 +891,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                 ),
               );
               if (!confirmed) return;
-              await SbDatabase.instance.clearSegmentsBySource(null);
-              await _refreshState();
-              SmartDialog.showToast('已清空全部标记数据');
+              await _clearData(null);
             },
           ),
         ],

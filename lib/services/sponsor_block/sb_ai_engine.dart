@@ -426,16 +426,20 @@ class SbAiEngine with WidgetsBindingObserver {
     modelLoadedRx.value = true;
   }
 
+  static bool shouldPauseForBattery(int level, BatteryState state) =>
+      level >= 0 &&
+      level < _batteryThreshold &&
+      state == BatteryState.discharging;
+
   Future<bool> _shouldPauseForLowBattery() async {
     if (!Pref.sbBatteryProtect) return false;
     try {
       final level = await _battery.batteryLevel;
-      if (level >= _batteryThreshold) return false;
-      final state = await _battery.batteryState;
-      return state != BatteryState.charging && state != BatteryState.full;
+      if (level < 0 || level >= _batteryThreshold) return false;
+      return shouldPauseForBattery(level, await _battery.batteryState);
     } on Exception catch (error, stack) {
       logger.w('无法读取电量保护状态', error: error, stackTrace: stack);
-      return true;
+      return false;
     }
   }
 
@@ -566,17 +570,21 @@ class SbAiEngine with WidgetsBindingObserver {
           status.value = status.value.copyWith(
             phase: SbEnginePhase.paused,
             lowBattery: true,
-            detail: '电量保护已暂停识别（低于 $_batteryThreshold% 且未充电，或电量状态不可用）',
+            detail: '电量低于 $_batteryThreshold%，已暂停自动识别',
           );
           return null;
         }
         _boundInfo = info;
-        await _ensureModelsLoaded(
+        await SbModelManager.instance.openSessions(
           paths,
-          key,
-          info,
-          SbThrottleMode.fromCode(Pref.sbThrottleMode),
-          cancel,
+          cancelled: () => cancel.isCancelled || isPlayerDisposed(),
+          open: () => _ensureModelsLoaded(
+            paths,
+            key,
+            info,
+            SbThrottleMode.fromCode(Pref.sbThrottleMode),
+            cancel,
+          ),
         );
         return key;
       });

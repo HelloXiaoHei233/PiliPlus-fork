@@ -5,6 +5,7 @@ import 'package:PiliPlus/models/common/sponsor_block/action_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/post_segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
+import 'package:PiliPlus/services/logger.dart' show logger;
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:path/path.dart' as path;
@@ -12,10 +13,18 @@ import 'package:sqflite/sqflite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:uuid/uuid.dart';
 
+enum SbDataChange { clearing, clearedAi, clearedAll, clearFailed, imported }
+
 /// 离线空降数据库与统计存储层（纯端侧 SQLite，兼容原生 database.zip 与混合包）
 class SbDatabase {
   SbDatabase._();
   static final SbDatabase instance = SbDatabase._();
+
+  // Synchronous admission barrier: queued controller writes must lose
+  // their scan token before the clearing transaction can start.
+  final _changes = StreamController<SbDataChange>.broadcast(sync: true);
+  Stream<SbDataChange> get changes => _changes.stream;
+  void notifyImport() => _changes.add(SbDataChange.imported);
 
   static const _dbFileName = 'sponsor_block_local.db';
   static const _uuid = Uuid();
@@ -668,21 +677,40 @@ class SbDatabase {
 
   Future<void> clearSegmentsBySource(int? sourceCode) async {
     final db = await database;
-    await db.transaction((txn) async {
-      if (sourceCode == null) {
-        await txn.delete('segments');
-        await txn.delete('scan_state');
-      } else {
-        await txn.delete(
-          'segments',
-          where: 'source = ?',
-          whereArgs: [sourceCode],
-        );
-        if (sourceCode == SbSegmentSource.aiCache.code) {
+    final clearsAi =
+        sourceCode == null || sourceCode == SbSegmentSource.aiCache.code;
+    if (clearsAi) _changes.add(SbDataChange.clearing);
+    try {
+      await db.transaction((txn) async {
+        if (sourceCode == null) {
+          await txn.delete('segments');
           await txn.delete('scan_state');
+        } else {
+          await txn.delete(
+            'segments',
+            where: 'source = ?',
+            whereArgs: [sourceCode],
+          );
+          if (sourceCode == SbSegmentSource.aiCache.code) {
+            await txn.delete('scan_state');
+          }
         }
-      }
-    });
-    await db.execute('VACUUM');
+      });
+    } catch (_) {
+      if (clearsAi) _changes.add(SbDataChange.clearFailed);
+      rethrow;
+    }
+    _changes.add(
+      sourceCode == null
+          ? SbDataChange.clearedAll
+          : clearsAi
+          ? SbDataChange.clearedAi
+          : SbDataChange.imported,
+    );
+    try {
+      await db.execute('VACUUM');
+    } on DatabaseException catch (error, stack) {
+      logger.w('标记已清理，数据库空间回收失败', error: error, stackTrace: stack);
+    }
   }
 }

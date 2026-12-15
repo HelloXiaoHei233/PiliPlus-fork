@@ -24,13 +24,30 @@ abstract final class Update {
   static String get _source =>
       _fork ? 'https://github.com/$_repo' : Constants.sourceCodeUrl;
 
+  static (int, Map)? pickLatestForkAndroidRelease(List entries) {
+    final tag = RegExp(r'^android-([0-9]+)$');
+    (int, Map)? latest;
+    for (final entry in entries.whereType<Map>()) {
+      if (entry['draft'] != false || entry['prerelease'] != false) continue;
+      final match = tag.firstMatch(entry['tag_name'].toString());
+      if (match == null) continue;
+      final code = int.tryParse(match[1]!);
+      if (code != null && (latest == null || code > latest.$1)) {
+        latest = (code, entry);
+      }
+    }
+    return latest;
+  }
+
   // 检查更新
   static Future<void> checkUpdate([bool isAuto = true]) async {
     if (kDebugMode) return;
     SmartDialog.dismiss();
     try {
       final res = await Request().get(
-        _fork ? 'https://api.github.com/repos/$_repo/releases' : Api.latestApp,
+        _fork
+            ? 'https://api.github.com/repos/$_repo/releases?per_page=100'
+            : Api.latestApp,
         options: Options(
           headers: {'user-agent': BrowserUa.mob},
           extra: {'account': const NoAccount()},
@@ -45,22 +62,13 @@ abstract final class Update {
       final Map data;
       final bool upToDate;
       if (_fork) {
-        final releases = (res.data as List).whereType<Map>().where(
-          (entry) =>
-              entry['draft'] == false &&
-              entry['prerelease'] == false &&
-              RegExp(r'^android-[0-9]+$')
-                  .hasMatch(entry['tag_name'].toString()),
-        );
-        if (releases.isEmpty) {
+        final latest = pickLatestForkAndroidRelease(res.data as List);
+        if (latest == null) {
           if (!isAuto) SmartDialog.showToast('暂无可用的 Android 发布版');
           return;
         }
-        data = releases.first;
-        final code = int.parse(
-          (data['tag_name'] as String).substring('android-'.length),
-        );
-        upToDate = BuildConfig.versionCode >= code;
+        data = latest.$2;
+        upToDate = BuildConfig.versionCode >= latest.$1;
       } else {
         data = res.data[0];
         final latest =

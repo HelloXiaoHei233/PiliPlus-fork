@@ -63,7 +63,10 @@ mixin BlockMixin on GetxController {
   final _writes = Lock();
   final _editing = <String, Object>{};
   final _resetting = false.obs;
-  bool get sbResetting => _resetting.value;
+  final _clearing = false.obs;
+  bool get sbResetting => _resetting.value || _clearing.value;
+  StreamSubscription<SbDataChange>? _dataSubscription;
+  int _dataRevision = 0;
   Object get sbListIdentity => _scan;
   SegmentModel? _preview;
   Object _sbOwner = Object();
@@ -245,6 +248,7 @@ mixin BlockMixin on GetxController {
     _sbBvid = bvid;
     _sbCid = cid;
 
+    _dataSubscription = SbDatabase.instance.changes.listen(_onDataChange);
     blockConfig.reloadBlockRules();
     final singlePart = confirmedSinglePart(bvid, cid);
     _awaitingPartInfo = !singlePart;
@@ -258,12 +262,13 @@ mixin BlockMixin on GetxController {
     required bool singlePart,
     bool retry = false,
   }) async {
+    final revision = _dataRevision;
     final result = await SponsorBlock.getSkipSegments(
       bvid: bvid,
       cid: cid,
       singlePart: singlePart,
     );
-    if (!_isCurrent(owner)) return;
+    if (!_isCurrent(owner) || revision != _dataRevision) return;
     if (retry &&
         (sbResetting ||
             sbStatus.forceRescan ||
@@ -458,7 +463,7 @@ mixin BlockMixin on GetxController {
     _mergeScanResults(live);
   }
 
-  void _mergeScanResults(List<SegmentItemModel> items) {
+  void _mergeScanResults(List<SegmentItemModel> items, {bool refreshingRules = false}) {
     final saved = _rawItems
         .where((e) => _editing.containsKey(e.uuid) || !_isLive(e))
         .toList();
@@ -480,7 +485,7 @@ mixin BlockMixin on GetxController {
                       )),
             ))
           item,
-    ]);
+    ], refreshingRules: refreshingRules);
   }
 
   /// Close admission immediately. Settle accepted edits before clearing AI
@@ -495,13 +500,14 @@ mixin BlockMixin on GetxController {
       return;
     }
     final owner = _sbOwner;
+    final priorScan = _scan;
     _resetting.value = true;
     _binding++;
     _awaitingPartInfo = false;
     SbAiEngine.instance.cancelForVideo(owner);
     try {
       await _writes.synchronized(() async {
-        if (!_isCurrent(owner)) return;
+        if (!_isCurrent(owner) || !_currentScan(priorScan) || _clearing.value) return;
         final reset = _scan = Object();
         bool valid() => _isCurrent(owner) && _currentScan(reset);
         _completedKey = null;
@@ -534,12 +540,126 @@ mixin BlockMixin on GetxController {
     }
   }
 
+  void _onDataChange(SbDataChange change) {
+    final owner = _sbOwner;
+    final bvid = _sbBvid;
+    final cid = _sbCid;
+    if (!_isCurrent(owner) || bvid == null || cid == null) return;
+    final revision = ++_dataRevision;
+    if (change == SbDataChange.clearing) {
+      _clearing.value = true;
+      _binding++;
+      _scan = Object();
+      _completedKey = null;
+      SbAiEngine.instance.cancelForVideo(owner);
+      return;
+    }
+    final cleared =
+        change == SbDataChange.clearedAll || change == SbDataChange.clearedAi;
+    if (change != SbDataChange.imported) {
+      _clearing.value = false;
+      _binding++;
+      _localStatus.value = const SbEngineStatus();
+    }
+    if (cleared) {
+      _dismissed.clear();
+      final kept = change == SbDataChange.clearedAll
+          ? <SegmentItemModel>[]
+          : _rawItems.whereNot(_isAi).toList();
+      sbHitLocalDb.value = kept.isNotEmpty;
+      _replaceActiveSegments(kept, refreshingRules: true);
+      _removeStalePrompts(_segmentList);
+    }
+    bool current() =>
+        _isCurrent(owner) &&
+        _sbBvid == bvid &&
+        _sbCid == cid &&
+        revision == _dataRevision;
+    _sbQueryFuture = _writes.synchronized(() async {
+      if (!current()) return;
+      final result = await SponsorBlock.getSkipSegments(
+        bvid: bvid,
+        cid: cid,
+        singlePart: confirmedSinglePart(bvid, cid),
+      );
+      if (!current()) return;
+      if (result case Error(:final code) when code != 404) {
+        _localStatus.value = SbEngineStatus(
+          bvid: bvid,
+          cid: cid,
+          phase: SbEnginePhase.error,
+          detail: '本地标记读取失败，请重试',
+        );
+        result.toast();
+        return;
+      }
+      final rows = result is Success<List<SegmentItemModel>>
+          ? result.response
+          : <SegmentItemModel>[];
+      final newHit = rows.isNotEmpty && !sbHitLocalDb.value;
+      final stopAuto =
+          newHit &&
+          !sbStatus.forceRescan &&
+          (sbStatus.running ||
+              SbAiEngine.instance.owns(owner) &&
+                  SbAiEngine.instance.hasActiveScan);
+      if (stopAuto) {
+        _scan = Object();
+        _completedKey = null;
+        SbAiEngine.instance.cancelForVideo(owner);
+      }
+      final live = stopAuto
+          ? <SegmentItemModel>[]
+          : _rawItems.where(_isLive).toList();
+      sbHitLocalDb.value = rows.isNotEmpty;
+      if (rows.isNotEmpty) {
+        _localStatus.value = SbEngineStatus(
+          phase: SbEnginePhase.hitLocal,
+          bvid: bvid,
+          cid: cid,
+          detail: '已匹配本地标记，共 ${rows.length} 段',
+        );
+      } else if (_localStatus.value.phase == SbEnginePhase.hitLocal) {
+        _localStatus.value = const SbEngineStatus();
+      }
+      _rawItems
+        ..clear()
+        ..addAll(rows);
+      _lastBlockPos = null;
+      _mergeScanResults(live, refreshingRules: true);
+      _removeStalePrompts(_segmentList);
+    });
+  }
+
+  void _removeStalePrompts(List<SegmentModel> current) {
+    for (var i = listData.length - 1; i >= 0; i--) {
+      final old = listData[i];
+      if (old is! SegmentModel ||
+          current.any(
+            (s) =>
+                s.uuid == old.uuid &&
+                s.segment == old.segment &&
+                s.segmentType == old.segmentType &&
+                s.skipType == old.skipType,
+          ))
+        continue;
+      listData.removeAt(i);
+      listKey.currentState?.removeItem(
+        i,
+        (_, _) => const SizedBox.shrink(),
+        duration: Duration.zero,
+      );
+    }
+    if (listData.isEmpty) _stopSkipTimer();
+  }
+
   void refreshSbRules() {
     if (isClosed || sbPageClosed) return;
     blockConfig.reloadBlockRules();
     if (_rawItems.isEmpty) return;
     _lastBlockPos = null;
     _replaceActiveSegments(_rawItems.toList(), refreshingRules: true);
+    _removeStalePrompts(_segmentList);
   }
 
   void _replaceActiveSegments(List<SegmentItemModel> list, {bool refreshingRules = false}) {
@@ -769,16 +889,16 @@ mixin BlockMixin on GetxController {
       'onRemoveItem',
       const Duration(milliseconds: 500),
       () {
-        try {
-          listData.removeAt(index);
-          if (listData.isEmpty) {
-            _stopSkipTimer();
-          }
-          listKey.currentState?.removeItem(
-            index,
-            (context, animation) => buildItem(item, animation),
-          );
-        } catch (_) {}
+        if (index < 0 ||
+            index >= listData.length ||
+            !identical(listData[index], item))
+          return;
+        listData.removeAt(index);
+        if (listData.isEmpty) _stopSkipTimer();
+        listKey.currentState?.removeItem(
+          index,
+          (context, animation) => buildItem(item, animation),
+        );
       },
     );
   }
@@ -1014,6 +1134,10 @@ mixin BlockMixin on GetxController {
   }
 
   void resetBlock() {
+    _dataSubscription?.cancel();
+    _dataSubscription = null;
+    _clearing.value = false;
+    _removeStalePrompts(const []);
     cancelBlockListener();
     if (_sbBvid != null) SbAiEngine.instance.cancelForVideo(_sbOwner);
     _sbOwner = Object();
@@ -1068,7 +1192,7 @@ mixin BlockMixin on GetxController {
   @override
   void onClose() {
     _stopSkipTimer();
-    if (blockConfig.enableBlock) {
+    if (blockConfig.enableBlock || _dataSubscription != null) {
       resetBlock();
     }
     super.onClose();
