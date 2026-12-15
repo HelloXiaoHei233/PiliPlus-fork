@@ -90,6 +90,14 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   }
 
   Future<void> _refreshState() async {
+    try {
+      await _loadState();
+    } on Exception catch (error) {
+      if (mounted) SmartDialog.showToast('状态刷新失败：${_errorText(error)}');
+    }
+  }
+
+  Future<void> _loadState() async {
     final manager = SbModelManager.instance;
     final builtin = await manager.builtinInfo;
     final installed = await manager.installedInfo();
@@ -135,7 +143,8 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
       );
       await _refreshState();
       final skipped = summary.skippedCount == 0 ? '' : '，跳过 ${summary.skippedCount} 条';
-      SmartDialog.showToast('已导入 ${summary.importedCount} 条标记$skipped');
+      final scans = summary.restoredScans == 0 ? '' : '，恢复 ${summary.restoredScans} 条扫描记录';
+      SmartDialog.showToast('已导入 ${summary.importedCount} 条标记$scans$skipped');
     } catch (e) {
       SmartDialog.showToast('导入失败：${_errorText(e)}');
     } finally {
@@ -155,6 +164,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     try {
       zipFile = await SbArchiveCodec.exportHybridZip(
         includeLegacy: includeLegacy,
+        includeScans: !useShare,
         onProgress: (exported, stage) {
           _busyStage.value = stage;
         },
@@ -772,7 +782,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           ListTile(
             leading: const Icon(Icons.bookmark_added_outlined),
             title: const Text('仅导出本地新增标记'),
-            subtitle: const Text('包含自动识别与手动添加的标记'),
+            subtitle: const Text('包含本地标记和扫描记录，包括未检出片段的视频'),
             onTap: () {
               Get.back();
               _onExportArchive(includeLegacy: false, useShare: false);
@@ -781,7 +791,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           ListTile(
             leading: const Icon(Icons.all_inbox_outlined),
             title: const Text('导出全部标记'),
-            subtitle: const Text('包含导入的数据与本地新增标记'),
+            subtitle: const Text('包含导入标记、本地标记和扫描记录'),
             onTap: () {
               Get.back();
               _onExportArchive(includeLegacy: true, useShare: false);
@@ -791,6 +801,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
             ListTile(
               leading: const Icon(Icons.share_outlined),
               title: const Text('分享本地新增标记'),
+              subtitle: const Text('不分享扫描记录'),
               onTap: () {
                 Get.back();
                 _onExportArchive(includeLegacy: false, useShare: true);

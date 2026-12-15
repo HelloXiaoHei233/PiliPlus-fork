@@ -75,7 +75,8 @@ class ByteRange {
 class _Piece extends ByteRange {
   final int index;
 
-  const _Piece(this.index, super.start, super.end);
+  final bool allowEof;
+  const _Piece(this.index, super.start, super.end, {this.allowEof = false});
 }
 
 class PieceResult {
@@ -208,32 +209,30 @@ class RangeDownloader {
       } finally {
         cancel.remove(abort);
       }
-      final contentRange = _parseContentRange(
-        response.headers.value(HttpHeaders.contentRangeHeader),
+      final contentRange = checkedRange(
+        response, piece.start, piece.end, allowEof: piece.allowEof,
       );
-      if (response.statusCode != HttpStatus.partialContent ||
-          contentRange == null ||
-          contentRange.$1 != piece.start ||
-          contentRange.$2 != piece.end) {
+      if (contentRange == null) {
+        await response.listen(null).cancel();
         throw CdnHttpException(
           response.statusCode,
           'Range 校验失败：HTTP ${response.statusCode}',
           uri: request.uri,
         );
       }
-      final bytes = await _readBody(
+      final bytes = await readBody(
         response,
-        piece.length,
+        contentRange.$1,
         cancel,
         stopwatch,
         (n) => received += n,
       );
       final seconds = max(0.001, stopwatch.elapsedMicroseconds / 1e6);
       resolver.success(url, bytes.length / seconds);
-      return PieceResult(bytes, contentRange.$3, url);
+      return PieceResult(bytes, contentRange.$2, url);
     } catch (e) {
       cancel.throwIfCancelled();
-      if (e is! CancelledException) resolver.failure(url, e, received);
+      if (e is IOException || e is TimeoutException) resolver.failure(url, e, received);
       rethrow;
     } finally {
       semaphore.release();
@@ -251,7 +250,24 @@ class RangeDownloader {
     return (start, end, total);
   }
 
-  Future<Uint8List> _readBody(
+  // Only an explicit header probe may end early, and only at a proven EOF.
+  static (int, int?)? checkedRange(HttpClientResponse response, int start, int end,
+      {bool allowEof = false}) {
+    if (response.statusCode != HttpStatus.partialContent) return null;
+    final r = _parseContentRange(response.headers.value(HttpHeaders.contentRangeHeader));
+    if (r == null || r.$1 != start || r.$2 > end) return null;
+    if (r.$2 != end && !(allowEof && r.$3 == r.$2 + 1)) return null;
+    return (r.$2 - start + 1, r.$3);
+  }
+
+  static int? checkTotal(int? known, int? incoming) {
+    if (known != null && incoming != null && known != incoming) {
+      throw const HttpException(_totalMismatch);
+    }
+    return known ?? incoming;
+  }
+
+  static Future<Uint8List> readBody(
     HttpClientResponse response,
     int expected,
     CancelToken cancel,
@@ -342,6 +358,7 @@ class RangeDownloader {
   }) async {
     final stopwatch = Stopwatch()..start();
     Object? lastError;
+    StackTrace? lastStack;
     for (var round = 0; round < _pieceRounds; round++) {
       if (round > 0) {
         if (stopwatch.elapsed > _pieceRetryWindow) break;
@@ -382,14 +399,15 @@ class RangeDownloader {
               priority + (i > 0 ? 20 : 0),
             ),
           );
-        } on CancelledException {
-          rethrow;
-        } catch (e) {
+        } on Exception catch (e, stack) {
+          if (e is! IOException && e is! TimeoutException) rethrow;
+          lastStack = stack;
           lastError = e;
         }
       }
     }
-    throw lastError ?? const HttpException('没有可用 CDN');
+    if (lastError != null) Error.throwWithStackTrace(lastError, lastStack!);
+    throw const HttpException('没有可用 CDN');
   }
 
   /// 对冲：第一路立即发出，后续各路等待 [delay] 或第一路失败后发出，
@@ -441,9 +459,10 @@ class RangeDownloader {
 
   /// 音轨共享模式：整段只发一个请求，失败后才切换节点。
   Future<PieceResult> downloadSerial(
-    ByteRange range, CdnResolver resolver, CancelToken cancel,
-  ) => _downloadPiece(
-    _Piece(0, range.start, range.end), resolver, cancel,
+    ByteRange range, CdnResolver resolver, CancelToken cancel, {
+    bool allowEof = false,
+  }) => _downloadPiece(
+    _Piece(0, range.start, range.end, allowEof: allowEof), resolver, cancel,
     resolver.rescueCandidates(), serial: true,
   );
 
@@ -452,11 +471,13 @@ class RangeDownloader {
     ByteRange range,
     CdnResolver resolver,
     List<String> playUrls,
-    CancelToken cancel,
-  ) async {
-    final piece = _Piece(0, range.start, range.end);
+    CancelToken cancel, {
+    bool allowEof = false,
+  }) async {
+    final piece = _Piece(0, range.start, range.end, allowEof: allowEof);
     final stopwatch = Stopwatch()..start();
     Object? lastError;
+    StackTrace? lastStack;
     for (var round = 0; round < _pieceRounds; round++) {
       if (round > 0) {
         if (stopwatch.elapsed > _pieceRetryWindow) break;
@@ -504,13 +525,14 @@ class RangeDownloader {
           }
         });
         return RangeResult(winner.bytes, winner.total);
-      } on CancelledException {
-        rethrow;
-      } catch (e) {
-        lastError = e;
+      } on Exception catch (e, stack) {
+          if (e is! IOException && e is! TimeoutException) rethrow;
+          lastStack = stack;
+          lastError = e;
       }
     }
-    throw lastError ?? const HttpException('没有可用 CDN');
+    if (lastError != null) Error.throwWithStackTrace(lastError, lastStack!);
+    throw const HttpException('没有可用 CDN');
   }
 
   List<_Piece> _split(int start, int end, int count, int minChunk) {
@@ -536,6 +558,7 @@ class RangeDownloader {
     CancelToken cancel,
     bool isAudio,
     int concurrency,
+    int? expectedTotal,
     Future<void> Function(Uint8List bytes) onOrderedChunk,
   ) async {
     semaphore.limit = concurrency;
@@ -550,6 +573,7 @@ class RangeDownloader {
       probe: true,
       priority: 220,
     );
+    var total = checkTotal(expectedTotal, headResult.total);
     await onOrderedChunk(headResult.bytes);
     if (head.end >= range.end) return RangeResult(null, headResult.total);
     final rescueReserve = max(1, min(16, (concurrency / 8).ceil()));
@@ -569,6 +593,7 @@ class RangeDownloader {
         final item = ordered[next]!;
         ordered[next] = null;
         next++;
+        total = checkTotal(total, item.total);
         await onOrderedChunk(item.bytes);
       }
     });
@@ -587,14 +612,9 @@ class RangeDownloader {
           return result;
         }),
     ];
-    final results = await Future.wait(pending, eagerError: true);
+    await Future.wait(pending, eagerError: true);
     await flushing;
-    final totals = [headResult, ...results]
-        .map((e) => e.total)
-        .nonNulls
-        .toSet();
-    if (totals.length > 1) throw const HttpException(_totalMismatch);
-    return RangeResult(null, totals.firstOrNull);
+    return RangeResult(null, total);
   }
 
   /// 下载一个分段：切成（并发数 - 救援预留）个子块并发下载，按序交付
@@ -607,6 +627,7 @@ class RangeDownloader {
     bool startup = false,
     int priority = 50,
     bool updateSemaphoreLimit = true,
+    int? expectedTotal,
     Future<void> Function(Uint8List bytes)? onOrderedChunk,
   }) async {
     if (startup && onOrderedChunk != null) {
@@ -616,6 +637,7 @@ class RangeDownloader {
         cancel,
         isAudio,
         concurrency,
+        expectedTotal,
         onOrderedChunk,
       );
     }
@@ -634,6 +656,7 @@ class RangeDownloader {
       minChunkBytes,
     );
     final progressive = onOrderedChunk != null;
+    var total = expectedTotal;
     final ordered = List<PieceResult?>.filled(pieces.length, null);
     var next = 0;
     var flushing = Future<void>.value();
@@ -642,6 +665,7 @@ class RangeDownloader {
         final item = ordered[next]!;
         ordered[next] = null;
         next++;
+        total = checkTotal(total, item.total);
         await onOrderedChunk!(item.bytes);
       }
     });
@@ -663,12 +687,12 @@ class RangeDownloader {
         }),
     ], eagerError: true);
     if (progressive) await flushing;
-    final totals = results.map((e) => e.total).nonNulls.toSet();
-    if (totals.length > 1) throw const HttpException(_totalMismatch);
+
     Uint8List? bytes;
     if (!progressive) {
       final builder = BytesBuilder(copy: false);
       for (final result in results) {
+        total = checkTotal(total, result.total);
         builder.add(result.bytes);
       }
       bytes = builder.takeBytes();
@@ -678,7 +702,7 @@ class RangeDownloader {
         );
       }
     }
-    return RangeResult(bytes, totals.firstOrNull);
+    return RangeResult(bytes, total);
   }
 }
 

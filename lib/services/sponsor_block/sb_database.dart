@@ -33,9 +33,9 @@ class SbDatabase {
             _opening = null;
             return db;
           },
-          onError: (Object e) {
+          onError: (Object e, StackTrace stack) {
             _opening = null;
-            throw e;
+            Error.throwWithStackTrace(e, stack);
           },
         ));
 
@@ -47,7 +47,7 @@ class SbDatabase {
     await Directory(appSupportDirPath).create(recursive: true);
     return openDatabase(
       dbPath,
-      version: 3,
+      version: 2,
       onCreate: (db, version) async {
         await _createSchema(db);
       },
@@ -55,7 +55,15 @@ class SbDatabase {
         if (oldVersion < 2) {
           await _createScanStateTable(db);
         }
-        if (oldVersion < 3) {
+      },
+      // Build 5671 briefly used user_version 3 for this nullable column.
+      // Keep its data; a v2 database without the column needs it just once.
+      onDowngrade: (db, oldVersion, newVersion) async {
+        if (oldVersion != 3) throw StateError('不支持的标记库版本：$oldVersion');
+      },
+      onOpen: (db) async {
+        final columns = await db.rawQuery('PRAGMA table_info(segments)');
+        if (!columns.any((c) => c['name'] == 'origin_cid')) {
           await db.execute('ALTER TABLE segments ADD COLUMN origin_cid INTEGER');
         }
       },
@@ -168,9 +176,8 @@ class SbDatabase {
       final catIdx = (row['category'] as int?) ?? 0;
       if (catIdx < 0 || catIdx >= SegmentType.values.length) continue;
       final actIdx = (row['action_type'] as int?) ?? 0;
-      final act = (actIdx >= 0 && actIdx < ActionType.values.length)
-          ? ActionType.values[actIdx]
-          : ActionType.skip;
+      if (actIdx < 0 || actIdx >= ActionType.values.length) continue;
+      final act = ActionType.values[actIdx];
       final startMs = (row['start_ms'] as int?) ?? 0;
       final endMs = (row['end_ms'] as int?) ?? 0;
       final durMs = (row['duration_ms'] as int?) ?? 0;
@@ -644,13 +651,8 @@ class SbDatabase {
     );
     final uniqueVideos = (uvRows.firstOrNull?['cnt'] as int?) ?? 0;
 
-    int fileSize = 0;
-    try {
-      final f = File(dbPath);
-      if (await f.exists()) {
-        fileSize = await f.length();
-      }
-    } catch (_) {}
+    final file = File(dbPath);
+    final fileSize = await file.exists() ? await file.length() : 0;
 
     return SbLocalStats(
       skipCount: skipCount,

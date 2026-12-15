@@ -5,6 +5,7 @@ import 'dart:math' show Random, max, min;
 import 'dart:typed_data';
 
 import 'package:PiliPlus/models/video/play/url.dart';
+import 'package:PiliPlus/services/logger.dart' show logger;
 import 'package:PiliPlus/services/multi_thread/cdn_resolver.dart';
 import 'package:PiliPlus/services/multi_thread/range_downloader.dart';
 import 'package:PiliPlus/services/multi_thread/sidx.dart';
@@ -49,9 +50,9 @@ abstract final class MultiThreadProxy {
       if (kDebugMode) {
         debugPrint('MultiThreadProxy listening on ${server.port}');
       }
-    } catch (e) {
+    } on SocketException catch (e, stack) {
       _starting = null;
-      if (kDebugMode) debugPrint('MultiThreadProxy start error: $e');
+      logger.w('本地音轨代理不可用，改用直连', error: e, stackTrace: stack);
     }
   }
 
@@ -369,7 +370,8 @@ class _Track {
     if (serial) {
       // 相邻的初始化段和索引合并读取，不参与多 CDN 起播探测。
       final end = index == null ? minChunkBytes - 1 : max(index.end, init?.end ?? 0);
-      final head = await _downloader.downloadSerial(ByteRange(0, end), resolver, _session);
+      final head = await _downloader.downloadSerial(ByteRange(0, end), resolver, _session,
+          allowEof: index == null);
       _session.throwIfCancelled();
       final total = head.total;
       if (total == null) throw const HttpException('CDN 未返回文件长度');
@@ -391,7 +393,7 @@ class _Track {
         _downloader.downloadStartupRange(index, resolver, _playUrls, _session),
       ], eagerError: true);
       final segments = parseSidx(results[1].bytes!, index.start);
-      final total = results[0].total ?? results[1].total;
+      final total = RangeDownloader.checkTotal(results[0].total, results[1].total);
       if (segments != null && total != null) {
         initBytes = results[0].bytes!;
         sidxSegments = segments;
@@ -410,6 +412,7 @@ class _Track {
       resolver,
       _playUrls,
       _session,
+      allowEof: true,
     );
     final total = head.total;
     if (total == null) throw const HttpException('CDN 未返回文件长度');
@@ -598,6 +601,7 @@ class _Track {
       final last = min(next == null ? end : min(end, next - 1), pos + 512 * 1024 - 1);
       final piece = await _downloader.downloadSerial(ByteRange(pos, last), resolver, token);
       token.throwIfCancelled();
+      RangeDownloader.checkTotal(_total, piece.total);
       buffer.add(pos, piece.bytes);
       _trim();
       _notify();
@@ -654,6 +658,7 @@ class _Track {
           startup: false,
           priority: 18, // 低于正常播放缓冲优先级(30~120)，绝不抢占起播带宽
           updateSemaphoreLimit: false,
+          expectedTotal: _total,
           onOrderedChunk: (bytes) async {
             if (token.isCancelled) return;
             out.setRange(
@@ -700,6 +705,12 @@ class _Track {
           if (_nextIndex >= _ranges.length) break;
           final ahead = _aheadSeconds;
           final current = _secondsAt(_cursor);
+          if (_bandwidth <= 0 && _ranges.last.endTime == 0) {
+            final limit = isAudio
+                ? MultiThreadProxy._maxAudioBufferBytes
+                : MultiThreadProxy._maxVideoBufferBytes;
+            if (_ranges[_nextIndex].start - _cursor >= limit ~/ 2) break;
+          }
           if (_secondsAt(buffer.bufferedEnd(_cursor) + 1) - current >= ahead) {
             break;
           }
@@ -775,6 +786,7 @@ class _Track {
         resolver,
         token,
         concurrency: concurrency,
+        expectedTotal: _total,
         isAudio: isAudio,
         startup: startup,
         priority: priority,

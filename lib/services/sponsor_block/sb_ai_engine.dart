@@ -6,6 +6,8 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:PiliPlus/models/video/play/url.dart';
+import 'package:PiliPlus/services/logger.dart' show logger;
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
 import 'package:PiliPlus/services/multi_thread/range_downloader.dart'
     show CancelToken, CancelledException;
@@ -256,6 +258,9 @@ class SbAiEngine with WidgetsBindingObserver {
   static const Duration _idleUnloadTtl = Duration(minutes: 3);
   static const double _maxWindowSec = 1200.0;
   static const double _minUnfinishedIslandSec = 120.0;
+  static const minDurationMs = 8000;
+  static const _batteryThreshold = 20;
+  static const _maxAudioAttempts = 3;
 
   final Rx<SbEngineStatus> status = const SbEngineStatus().obs;
   final RxBool modelLoadedRx = false.obs;
@@ -345,12 +350,13 @@ class SbAiEngine with WidgetsBindingObserver {
     _loadedThreads = null;
     _loadedModelKey = null;
     modelLoadedRx.value = false;
-    try {
-      await enc?.close();
-    } catch (_) {}
-    try {
-      await head?.close();
-    } catch (_) {}
+    for (final session in [enc, head]) {
+      try {
+        await session?.close();
+      } on PlatformException catch (error, stack) {
+        logger.w('释放识别会话失败', error: error, stackTrace: stack);
+      }
+    }
   }
 
   // Called under SbModelManager.withActiveModel, including both ORT opens.
@@ -424,11 +430,12 @@ class SbAiEngine with WidgetsBindingObserver {
     if (!Pref.sbBatteryProtect) return false;
     try {
       final level = await _battery.batteryLevel;
-      if (level >= 20) return false;
+      if (level >= _batteryThreshold) return false;
       final state = await _battery.batteryState;
       return state != BatteryState.charging && state != BatteryState.full;
-    } catch (_) {
-      return false;
+    } on Exception catch (error, stack) {
+      logger.w('无法读取电量保护状态', error: error, stackTrace: stack);
+      return true;
     }
   }
 
@@ -486,7 +493,7 @@ class SbAiEngine with WidgetsBindingObserver {
     }
 
     final totalDurationSec = durationMs / 1000.0;
-    if (totalDurationSec <= 8.0) return;
+    if (durationMs <= minDurationMs) return;
 
     final gen = ++_jobGeneration;
     final cancel = _activeJobCancel = CancelToken();
@@ -559,7 +566,7 @@ class SbAiEngine with WidgetsBindingObserver {
           status.value = status.value.copyWith(
             phase: SbEnginePhase.paused,
             lowBattery: true,
-            detail: '电量低于 20% 且未充电，已暂停识别',
+            detail: '电量保护已暂停识别（低于 $_batteryThreshold% 且未充电，或电量状态不可用）',
           );
           return null;
         }
@@ -850,7 +857,7 @@ class SbAiEngine with WidgetsBindingObserver {
               },
             );
             work.throwIfCancelled();
-            if (written == null) throw StateError('未能解码音频片段');
+            if (written == null) throw const HttpException('音频分片为空');
           } on CancelledException {
             // A seek preempts just this step. A lost serial tap with a live
             // token instead seals the remaining islands for a partial drain.
@@ -862,8 +869,12 @@ class SbAiEngine with WidgetsBindingObserver {
             audioInterrupted = true;
             missedAudio = true;
             break;
-          } catch (error) {
+          } on Exception catch (error, stack) {
             work.throwIfCancelled();
+            if (error is! IOException && error is! TimeoutException &&
+                !(error is PlatformException && error.code == 'DECODE_FAILED')) {
+              rethrow;
+            }
             final fails = (failCounts[nextIdx] ?? 0) + 1;
             failCounts[nextIdx] = fails;
             if (kDebugMode) {
@@ -871,7 +882,8 @@ class SbAiEngine with WidgetsBindingObserver {
                 'SbAiEngine slice $nextIdx retry $fails error: $error',
               );
             }
-            if (fails >= 3) {
+            if (fails >= _maxAudioAttempts) {
+              logger.w('音频分片 $nextIdx 读取失败：${error.runtimeType}', stackTrace: stack);
               remaining.remove(nextIdx);
               missedAudio = true;
             } else {
@@ -1154,14 +1166,15 @@ class SbAiEngine with WidgetsBindingObserver {
       [1],
     );
     final outputs = await _ort.run(_encoderSession!, [speech, lengths]);
-    final encVal =
-        outputs['encoder_out'] ?? outputs[_encoderSession!.outputNames.first];
-    if (encVal == null) {
-      throw StateError('Audio encoder returned empty output');
+    final encVal = outputs['encoder_out'];
+    if (encVal == null || encVal.shape.length != 3 ||
+        encVal.shape[0] != 1 || encVal.shape[1] <= 0 ||
+        encVal.shape[2] != senseVoiceHiddenDim ||
+        encVal.data.length != encVal.shape[1] * senseVoiceHiddenDim) {
+      throw const FormatException('编码器输出维度不匹配');
     }
-    final shape = encVal.shape;
-    final outFrames = shape.length >= 2 ? shape[1] : clampedFrames;
-    final hiddenDim = shape.length >= 3 ? shape[2] : senseVoiceHiddenDim;
+    final outFrames = encVal.shape[1];
+    final hiddenDim = encVal.shape[2];
     return (
       encoderOut: encVal.data,
       outFrames: outFrames,
@@ -1445,8 +1458,14 @@ class SbAiEngine with WidgetsBindingObserver {
 
     final outputs = await _ort.run(_headSession!, feeds);
     final frameVal = outputs['frame_probs'];
-    if (frameVal == null) {
-      throw StateError('Head returned no frame_probs');
+    final classes = modelCategories.length;
+    final expected = numSteps * classes;
+    if (frameVal == null || frameVal.data.length != expected ||
+        frameVal.data.any((v) => !v.isFinite) ||
+        (outputs['boundary_probs']?.data.length ?? expected * 2) != expected * 2 ||
+        (outputs['offset_preds']?.data.length ?? expected * 2) != expected * 2 ||
+        (outputs['video_probs']?.data.length ?? classes) != classes) {
+      throw const FormatException('识别模型输出无效');
     }
     return (
       frameProbs: frameVal.data,
@@ -1540,7 +1559,7 @@ class SbAiEngine with WidgetsBindingObserver {
     await Future.any<void>([
       Future<void>.delayed(duration),
       cancel.whenCancelled,
-    ]).catchError((_) {});
+    ]);
   }
 
   static String _fmtTime(double sec) {

@@ -10,10 +10,11 @@ import 'package:PiliPlus/http/browser_ua.dart';
 import 'package:PiliPlus/http/constants.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/services/multi_thread/range_downloader.dart'
-    show ByteRange, CancelToken, CancelledException;
+    show ByteRange, CancelToken, CancelledException, RangeDownloader, minChunkBytes;
 import 'package:PiliPlus/services/multi_thread/sidx.dart';
 import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_scan_scheduler.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_cleanup.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:flutter/foundation.dart' show kDebugMode, debugPrint;
 import 'package:flutter/services.dart' show MethodChannel;
@@ -202,7 +203,7 @@ class SbAudioStreamFetcher {
       }
     }
 
-    final probe = await _fetchDirectRange(directUrl, 0, 65535, cancelToken);
+    final probe = await _fetchDirectRange(directUrl, 0, minChunkBytes - 1, cancelToken, allowEof: true);
     final cleanInit = _extractCleanFtypMoov(probe);
     final sidxOffset = _findBoxOffset(probe, 'sidx');
     if (cleanInit != null && sidxOffset != null) {
@@ -378,12 +379,8 @@ class SbAudioStreamFetcher {
       if (!await wavFile.exists()) return null;
       return await wavFile.readAsBytes();
     } finally {
-      try {
-        if (await m4sFile.exists()) await m4sFile.delete();
-      } catch (_) {}
-      try {
-        if (await wavFile.exists()) await wavFile.delete();
-      } catch (_) {}
+      await removeSbTemporary(m4sFile);
+      await removeSbTemporary(wavFile);
     }
   }
 
@@ -391,8 +388,9 @@ class SbAudioStreamFetcher {
     String url,
     int start,
     int end,
-    CancelToken cancelToken,
-  ) async {
+    CancelToken cancelToken, {
+    bool allowEof = false,
+  }) async {
     final client = _directClient ??= (HttpClient()
       ..connectionTimeout = const Duration(seconds: 8)
       ..idleTimeout = const Duration(seconds: 20)
@@ -404,6 +402,7 @@ class SbAudioStreamFetcher {
     ];
 
     Object? lastErr;
+    StackTrace? lastStack;
     for (final candidate in candidates) {
       if (candidate.isEmpty) continue;
       cancelToken.throwIfCancelled();
@@ -418,26 +417,26 @@ class SbAudioStreamFetcher {
           ..set(HttpHeaders.userAgentHeader, BrowserUa.pc)
           ..set(HttpHeaders.refererHeader, HttpString.baseUrl);
         final resp = await req.close().timeout(const Duration(seconds: 12));
-        if (resp.statusCode != HttpStatus.partialContent &&
-            resp.statusCode != HttpStatus.ok) {
-          await resp.drain<void>();
-          throw HttpException('HTTP ${resp.statusCode}');
+        final range = RangeDownloader.checkedRange(resp, start, end, allowEof: allowEof);
+        if (range == null) {
+          await resp.listen(null).cancel();
+          throw HttpException('音频分片范围不匹配：HTTP ${resp.statusCode}');
         }
-        final builder = BytesBuilder(copy: false);
-        await for (final chunk in resp) {
-          cancelToken.throwIfCancelled();
-          builder.add(chunk);
-        }
-        return builder.takeBytes();
-      } catch (e) {
+        return await RangeDownloader.readBody(
+          resp, range.$1, cancelToken, Stopwatch()..start(), (_) {},
+        );
+      } on Exception catch (e, stack) {
+        cancelToken.throwIfCancelled();
+        if (e is! IOException && e is! TimeoutException) rethrow;
         lastErr = e;
-        if (cancelToken.isCancelled) rethrow;
+        lastStack = stack;
         if (kDebugMode) debugPrint('SbAudioStreamFetcher direct fetch err: $e');
       } finally {
         cancelToken.remove(dispose);
       }
     }
-    throw lastErr ?? const HttpException('无法拉取音轨分片');
+    if (lastErr != null) Error.throwWithStackTrace(lastErr, lastStack!);
+    throw const HttpException('无法拉取音轨分片');
   }
 
   void dispose() {
@@ -507,7 +506,7 @@ class SbAudioStreamFetcher {
     return out;
   }
 
-  static int _readMoovTimescale(Uint8List initBytes) {
+  static int? _readMoovTimescale(Uint8List initBytes) {
     final view = ByteData.sublistView(initBytes);
     int offset = 0;
     while (offset + 8 <= initBytes.length) {
@@ -525,7 +524,7 @@ class SbAudioStreamFetcher {
       }
       offset += size;
     }
-    return 48000;
+    return null; // No mdhd clock: use the SIDX times already in the plan.
   }
 
   static int? _searchMdhdTimescale(
@@ -559,9 +558,9 @@ class SbAudioStreamFetcher {
   static double? _readMoofTfdtSecAt(
     Uint8List mediaBytes,
     int startOffset,
-    int timescale,
+    int? timescale,
   ) {
-    if (timescale <= 0 ||
+    if (timescale == null || timescale <= 0 ||
         startOffset < 0 ||
         startOffset + 8 > mediaBytes.length) {
       return null;

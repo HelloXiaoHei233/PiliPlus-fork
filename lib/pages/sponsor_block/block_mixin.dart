@@ -309,9 +309,11 @@ mixin BlockMixin on GetxController {
         );
         await handleSBData(response);
       case Error(:final code) when code != 404:
-        if (kDebugMode) {
-          result.toast();
-        }
+        _localStatus.value = SbEngineStatus(
+          bvid: bvid, cid: cid, phase: SbEnginePhase.error,
+          detail: '本地标记读取失败，请重试',
+        );
+        result.toast();
       default:
         if (!retry) sbHitLocalDb.value = false;
     }
@@ -353,7 +355,8 @@ mixin BlockMixin on GetxController {
       if (stale() || sbResetting) return;
       final st = sbStatus;
       final wasScanningThis = st.bvid == bvid && st.cid == cid && st.running;
-      if (sbHitLocalDb.value && !wasScanningThis) return;
+      if (!wasScanningThis &&
+          (sbHitLocalDb.value || _localStatus.value.phase == SbEnginePhase.error)) return;
       _triggerAiAnalysis(forceRescan: wasScanningThis && st.forceRescan);
     });
   }
@@ -486,6 +489,11 @@ mixin BlockMixin on GetxController {
     final bvid = _sbBvid;
     final cid = _sbCid;
     if (!canRescanSbWithAi || bvid == null || cid == null) return;
+    if ((timeLength ?? 0) <= SbAiEngine.minDurationMs ||
+        _sbAudioItem == null || (_sbResolvedAudioUrl?.isEmpty ?? true)) {
+      SmartDialog.showToast('音轨不可用或视频过短，未清除原有记录');
+      return;
+    }
     final owner = _sbOwner;
     _resetting.value = true;
     _binding++;
@@ -535,10 +543,7 @@ mixin BlockMixin on GetxController {
   }
 
   void _replaceActiveSegments(List<SegmentItemModel> list, {bool refreshingRules = false}) {
-    final skippedIds = sbSegmentListRx
-        .where((s) => s.hasSkipped)
-        .map((s) => '${s.segmentType.index}_${s.segment.$1 ~/ 2000}')
-        .toSet();
+    final skipped = sbSegmentListRx.where((s) => s.hasSkipped).toList();
     videoLabel?.value = '';
     _segmentList.clear();
     _rawItems.clear();
@@ -559,10 +564,12 @@ mixin BlockMixin on GetxController {
       );
     }
     for (final s in sbSegmentListRx) {
-      final fuzzyKey = '${s.segmentType.index}_${s.segment.$1 ~/ 2000}';
-      if (skippedIds.contains(fuzzyKey)) {
-        s.hasSkipped = true;
-      }
+      s.hasSkipped = skipped.any((old) =>
+          (old.uuid.isNotEmpty && old.uuid == s.uuid) ||
+          (old.source == SbSegmentSource.aiLive.code &&
+              old.segmentType == s.segmentType && sbRangesOverlap(
+                old.segment.$1, old.segment.$2, s.segment.$1, s.segment.$2,
+              )));
     }
   }
 
@@ -646,33 +653,27 @@ mixin BlockMixin on GetxController {
             .toList();
         sbSegmentListRx.assignAll([...sbSegmentListRx, ...all]..sort());
         // 连续跳过跨度 >= 75% 总时长时，降级为手动跳过提示，防止直接跳至片尾
-        if (isBlock && durationMs >= 30000 && models.isNotEmpty) {
-          final sorted = [...models]..sort();
+        if (isBlock && durationMs >= SegmentModel.minGuardDurationMs && models.isNotEmpty) {
+          final sorted = models.where((s) => !s.segment.isEq &&
+              (s.skipType == SkipType.alwaysSkip || s.skipType == SkipType.skipOnce)).toList()
+            ..sort();
           int i = 0;
           while (i < sorted.length) {
             final first = sorted[i];
-            if (first.segment.isEq ||
-                (first.skipType != SkipType.alwaysSkip &&
-                    first.skipType != SkipType.skipOnce)) {
-              i++;
-              continue;
-            }
+
             final chainStart = first.segment.$1;
             int chainEnd = first.segment.$2;
             int j = i + 1;
             while (j < sorted.length) {
               final nxt = sorted[j];
-              if (!nxt.segment.isEq &&
-                  (nxt.skipType == SkipType.alwaysSkip ||
-                      nxt.skipType == SkipType.skipOnce) &&
-                  nxt.segment.$1 <= chainEnd + 2000) {
+              if (nxt.segment.$1 <= chainEnd + const Duration(seconds: 2).inMilliseconds) {
                 chainEnd = math.max(chainEnd, nxt.segment.$2);
                 j++;
               } else {
                 break;
               }
             }
-            if (chainEnd - chainStart >= (durationMs * 0.75).round()) {
+            if (SegmentModel.needsSkipGuard(chainEnd - chainStart, durationMs)) {
               for (int k = i; k < j; k++) {
                 sorted[k].skipType = SkipType.skipManually;
               }
@@ -818,6 +819,7 @@ mixin BlockMixin on GetxController {
         _showBlockToast('已跳至${item.segmentType.shortTitle}');
       }
     } catch (e) {
+      item.hasSkipped = false;
       if (kDebugMode) debugPrint('failed to skip: $e');
       if (isSkip) {
         _showBlockToast('${item.segmentType.shortTitle}片段跳过失败');
@@ -838,6 +840,7 @@ mixin BlockMixin on GetxController {
         '已跳至 ${DurationUtils.formatDuration(item.segment.$1 / 1000)}',
       );
     } catch (_) {
+      item.hasSkipped = false;
       _preview = null;
       _showBlockToast('跳转失败');
     }

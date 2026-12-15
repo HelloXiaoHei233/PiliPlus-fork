@@ -31,6 +31,54 @@ void main() {
   Future<List<SegmentItemModel>> query(String bv, {bool single = true}) =>
       store.querySegments(bvid: bv, cid: 600, singlePart: single);
 
+  test(
+    'empty scans round trip in both backups, not in shared markers',
+    () async {
+      const bv = 'BVempty';
+      const key = 'lite:10:20';
+      Future<bool> done({int cid = 601, String model = key}) =>
+          store.isAiScanComplete(bvid: bv, cid: cid, modelKey: model);
+      expect(await db.getVersion(), 2);
+      for (final full in [false, true]) {
+        await store.markAiScanComplete(bvid: bv, cid: 601, modelKey: key);
+        final file = await SbArchiveCodec.exportHybridZip(includeLegacy: full);
+        await store.deleteVideoAiSegments(bv, 601);
+        expect(await done(), isFalse);
+        final restored = await SbArchiveCodec.importArchiveFile(file.path);
+        expect(restored.restoredScans, 1);
+        expect(await done(), isTrue);
+        expect(await done(cid: 602), isFalse);
+        expect(await done(model: 'full'), isFalse);
+        expect(await store.querySegments(bvid: bv, cid: 601), isEmpty);
+        expect(
+          (await SbArchiveCodec.importArchiveFile(file.path)).restoredScans,
+          0,
+        );
+      }
+      final shared = await SbArchiveCodec.exportHybridZip(
+        includeLegacy: false,
+        includeScans: false,
+      );
+      await store.deleteVideoAiSegments(bv, 601);
+      await SbArchiveCodec.importArchiveFile(shared.path);
+      expect(await done(), isFalse);
+    },
+  );
+
+  test('invalid explicit values never become generic skip markers', () async {
+    final csv = File('${sandbox.path}/invalid.csv');
+    await csv.writeAsString(
+      'videoID,startTime,endTime,UUID,category,cid,actionType\n'
+      'BVbad,invalid,10,i1,sponsor,11,skip\n'
+      'BVbad,0,10,i2,sponsor,broken,skip\n'
+      'BVbad,10,20,i3,sponsor,11,unknown\n'
+      'BVbad,10,20,i4,sponsor,,\n',
+    );
+    final summary = await SbArchiveCodec.importArchiveFile(csv.path);
+    expect(summary.skippedCount, 3);
+    expect((await query('BVbad')).single.uuid, 'i4');
+  });
+
   test('only an edited borrowed row links the current and old CIDs', () async {
     final csv = File('${sandbox.path}/sponsorTimes.csv');
     await csv.writeAsString(

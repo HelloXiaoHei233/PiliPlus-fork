@@ -8,6 +8,7 @@ import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ort_client.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/accounts/account.dart' show NoAccount;
+import 'package:PiliPlus/services/sponsor_block/sb_cleanup.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
@@ -165,13 +166,7 @@ class SbModelManager {
   }
 
   Future<void> _ensureBuiltinLiteExtracted() async {
-    final oldDir = Directory(_legacyLiteDir);
-    if (await oldDir.exists()) {
-      try {
-        await oldDir.delete(recursive: true);
-      } catch (_) {}
-    }
-
+    await removeSbTemporary(Directory(_legacyLiteDir));
     await Directory(liteDir).create(recursive: true);
     const assetFiles = [
       'sensevoice_encoder.onnx',
@@ -298,9 +293,7 @@ class SbModelManager {
     } finally {
       _downloadCancelToken = null;
       download.value = null;
-      try {
-        if (await tmpZip.exists()) await tmpZip.delete();
-      } catch (_) {}
+      await removeSbTemporary(tmpZip);
     }
   }
 
@@ -375,8 +368,9 @@ class SbModelManager {
             );
             await session.close();
           }
-        } on PlatformException {
-          throw const FormatException('此模型无法用于音频识别');
+        } on PlatformException catch (error, stack) {
+          if (error.code != 'ORT_INCOMPATIBLE') rethrow;
+          Error.throwWithStackTrace(const FormatException('此模型无法用于音频识别'), stack);
         }
       }
 
@@ -397,24 +391,14 @@ class SbModelManager {
           if (replace) await previous.rename(fullDir);
           rethrow;
         }
-        if (replace) {
-          try {
-            await previous.delete(recursive: true);
-          } on FileSystemException {
-            // 安装已完成，下一次替换前再清理旧目录。
-          }
-        }
+        if (replace) await removeSbTemporary(previous);
         await GStorage.setting.put(
           SettingBoxKey.sbModelTier,
           SbModelTier.full.code,
         );
       });
     } catch (_) {
-      try {
-        if (await stagingDir.exists()) {
-          await stagingDir.delete(recursive: true);
-        }
-      } catch (_) {}
+      await removeSbTemporary(stagingDir);
       rethrow;
     }
   }

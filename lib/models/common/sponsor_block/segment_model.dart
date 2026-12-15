@@ -21,6 +21,11 @@ class SegmentModel implements Comparable<SegmentModel> {
   final double? confidence;
   bool hasSkipped = false;
 
+  static const minGuardDurationMs = 30000;
+  static bool needsSkipGuard(int lengthMs, int durationMs) =>
+      durationMs >= minGuardDurationMs &&
+      lengthMs >= (durationMs * 0.75).round();
+
   factory SegmentModel.fromItemModel(
     SegmentItemModel model,
     BlockConfigMixin? config, {
@@ -37,8 +42,7 @@ class SegmentModel implements Comparable<SegmentModel> {
         } else if ((skipType == SkipType.alwaysSkip ||
                 skipType == SkipType.skipOnce) &&
             videoDurationMs != null &&
-            videoDurationMs >= 30000 &&
-            segment.length >= (videoDurationMs * 0.75).round()) {
+            needsSkipGuard(segment.length, videoDurationMs)) {
           // 单段覆盖全片 75% 以上时降级为手动跳过提示，防止开播直接跳至片尾
           skipType = SkipType.skipManually;
         }

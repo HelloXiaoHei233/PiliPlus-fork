@@ -6,6 +6,7 @@ import 'package:PiliPlus/models/common/sponsor_block/action_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_cleanup.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:archive/archive_io.dart';
 import 'package:path/path.dart' as path;
@@ -14,6 +15,7 @@ import 'package:sqflite/sqflite.dart';
 class SbImportSummary {
   final int importedCount;
   final int skippedCount;
+  final int restoredScans;
   final int legacyCount;
   final int aiCount;
   final int manualCount;
@@ -21,6 +23,7 @@ class SbImportSummary {
   const SbImportSummary({
     required this.importedCount,
     required this.skippedCount,
+    this.restoredScans = 0,
     required this.legacyCount,
     required this.aiCount,
     required this.manualCount,
@@ -90,6 +93,94 @@ abstract final class SbArchiveCodec {
   ''';
   }
 
+  // Separate from sponsorTimes: an empty scan is not a zero-length skip.
+  static const _scanFile = 'scan_state.jsonl';
+  static const _scanColumns = ['bvid', 'cid', 'model_key', 'completed_at'];
+  static const _mergeScan = """
+    INSERT OR REPLACE INTO scan_state (bvid,cid,model_key,completed_at)
+    SELECT ?,?,?,? WHERE NOT EXISTS (
+      SELECT 1 FROM scan_state WHERE bvid=? AND cid=? AND model_key=? AND completed_at>=?
+    )
+  """;
+
+  static Future<int> _importScans(File file) async {
+    final db = await SbDatabase.instance.database;
+    return db.transaction((txn) async {
+      var count = 0;
+      var batch = txn.batch();
+      Future<void> flush() async {
+        if (batch.length == 0) return;
+        final writes = await batch.commit();
+        count += writes.where((n) => n == 1).length;
+        batch = txn.batch();
+      }
+
+      await for (final line
+          in file
+              .openRead()
+              .transform(utf8.decoder)
+              .transform(const LineSplitter())) {
+        if (line.trim().isEmpty) continue;
+        final data = jsonDecode(line);
+        if (data
+            case {
+              'bvid': String bv,
+              'cid': int cid,
+              'model_key': String key,
+              'completed_at': int at,
+            }
+            when bv.trim().isNotEmpty &&
+                cid >= 0 &&
+                key.trim().isNotEmpty &&
+                at > 0) {
+          final args = [SbDatabase.normalizeBvid(bv), cid, key, at];
+          batch.rawUpdate(_mergeScan, [...args, ...args]);
+          if (batch.length >= 1000) await flush();
+        } else {
+          throw const FormatException('备份中的扫描记录无效');
+        }
+      }
+      await flush();
+      return count;
+    });
+  }
+
+  static Future<int> _exportScans(Database db, File file) async {
+    final sink = file.openWrite();
+    var count = 0;
+    var last = 0;
+    try {
+      while (true) {
+        final rows = await db.query(
+          'scan_state',
+          columns: ['rowid', ..._scanColumns],
+          where: 'rowid > ?',
+          whereArgs: [last],
+          orderBy: 'rowid',
+          limit: 1000,
+        );
+        if (rows.isEmpty) return count;
+        for (final row in rows) {
+          sink.writeln(jsonEncode({for (final k in _scanColumns) k: row[k]}));
+        }
+        await sink.flush();
+        last = rows.last['rowid'] as int;
+        count += rows.length;
+      }
+    } finally {
+      await sink.close();
+    }
+  }
+
+  static void _extract(ArchiveFile entry, String destination) {
+    final stream = OutputFileStream(destination);
+    try {
+      entry.writeContent(stream);
+    } finally {
+      stream.closeSync();
+    }
+  }
+
   /// 自动识别并导入压缩包（支持原生 database.zip、单文件 sponsorTimes.csv、混合版 zip、或 .db 快照）
   static Future<SbImportSummary> importArchiveFile(
     String filePath, {
@@ -119,51 +210,46 @@ abstract final class SbArchiveCodec {
     try {
       onProgress?.call(0, '正在解析压缩包...');
       final inputStream = InputFileStream(filePath);
-      final archive = ZipDecoder().decodeStream(inputStream);
       File? extractedSqlite;
+      File? scans;
       final extractedCsvs = <(File, int?)>[];
-
-      for (final entry in archive) {
-        if (!entry.isFile) continue;
-        final baseName = path.basename(entry.name).toLowerCase();
-        if (baseName.endsWith('.db') || baseName.endsWith('.sqlite')) {
-          final outPath = path.join(tempDir.path, baseName);
-          final outStream = OutputFileStream(outPath);
-          entry.writeContent(outStream);
-          await outStream.close();
-          extractedSqlite = File(outPath);
-          break;
-        }
-        if (baseName == 'sponsortimes.csv' ||
-            baseName == 'ai_segments.csv' ||
-            baseName == 'manual_segments.csv' ||
-            baseName == 'hybrid_segments.csv' ||
-            (baseName.endsWith('.csv') &&
-                !baseName.contains('vote') &&
-                !baseName.contains('lock') &&
-                !baseName.contains('warn') &&
-                !baseName.contains('vip'))) {
-          final outPath = path.join(
-            tempDir.path,
-            '${extractedCsvs.length}_$baseName',
+      try {
+        final archive = ZipDecoder().decodeStream(inputStream);
+        for (final entry in archive) {
+          if (!entry.isFile) continue;
+          final baseName = path.basename(entry.name).toLowerCase();
+          if (baseName.endsWith('.db') || baseName.endsWith('.sqlite')) {
+            extractedSqlite = File(path.join(tempDir.path, 'snapshot.db'));
+            _extract(entry, extractedSqlite.path);
+            break;
+          }
+          if (baseName == _scanFile) {
+            scans = File(path.join(tempDir.path, _scanFile));
+            _extract(entry, scans.path);
+            continue;
+          }
+          if (!baseName.endsWith('.csv') ||
+              ['vote', 'lock', 'warn', 'vip'].any(baseName.contains))
+            continue;
+          final file = File(
+            path.join(tempDir.path, 'part-${extractedCsvs.length}.csv'),
           );
-          final outStream = OutputFileStream(outPath);
-          entry.writeContent(outStream);
-          await outStream.close();
+          _extract(entry, file.path);
           final forcedSource = switch (baseName) {
             'ai_segments.csv' => SbSegmentSource.aiCache.code,
             'manual_segments.csv' => SbSegmentSource.manual.code,
             _ => null,
           };
-          extractedCsvs.add((File(outPath), forcedSource));
+          extractedCsvs.add((file, forcedSource));
         }
+      } finally {
+        await inputStream.close();
       }
-      await inputStream.close();
 
       if (extractedSqlite != null) {
         return await _importSqliteFile(extractedSqlite, onProgress: onProgress);
       }
-      if (extractedCsvs.isEmpty) {
+      if (extractedCsvs.isEmpty && scans == null) {
         throw const FormatException('压缩包中未找到有效的标记数据文件');
       }
 
@@ -189,17 +275,14 @@ abstract final class SbArchiveCodec {
 
       return SbImportSummary(
         importedCount: totalImported,
+        restoredScans: scans == null ? 0 : await _importScans(scans),
         skippedCount: totalSkipped,
         legacyCount: totalLegacy,
         aiCount: totalAi,
         manualCount: totalManual,
       );
     } finally {
-      try {
-        if (await tempDir.exists()) {
-          await tempDir.delete(recursive: true);
-        }
-      } catch (_) {}
+      await removeSbTemporary(tempDir);
     }
   }
 
@@ -223,10 +306,26 @@ abstract final class SbArchiveCodec {
         for (final source in [0, 1, 2]) {
           counts.add(await txn.rawUpdate(merge, [source]));
         }
+        final scanSchema = await txn.rawQuery(
+          'PRAGMA ext_db.table_info(scan_state)',
+        );
+        var scans = 0;
+        if (scanSchema.isNotEmpty) {
+          scans = await txn.rawUpdate("""
+            INSERT OR REPLACE INTO scan_state (bvid,cid,model_key,completed_at)
+            SELECT x.bvid,x.cid,x.model_key,x.completed_at FROM ext_db.scan_state x
+            WHERE length(trim(x.bvid))>0 AND x.cid>=0 AND length(trim(x.model_key))>0
+              AND x.completed_at>0 AND NOT EXISTS (
+                SELECT 1 FROM scan_state s WHERE s.bvid=x.bvid AND s.cid=x.cid
+                  AND s.model_key=x.model_key AND s.completed_at>=x.completed_at
+              )
+          """);
+        }
         final imported = counts[0] + counts[1] + counts[2];
         return SbImportSummary(
           importedCount: imported,
           skippedCount: total - imported,
+          restoredScans: scans,
           legacyCount: counts[0],
           aiCount: counts[1],
           manualCount: counts[2],
@@ -347,29 +446,42 @@ abstract final class SbArchiveCodec {
       }
 
       final actStr = fieldAt('actionType', 'action_type').trim();
-      final actIdx =
-          _actByName[actStr] ?? int.tryParse(actStr) ?? ActionType.skip.index;
+      final actIdx = actStr.isEmpty
+          ? ActionType.skip.index
+          : _actByName[actStr] ?? int.tryParse(actStr);
+      int? timeMs(String key) {
+        if (colIdx!.containsKey('${key}_ms'))
+          return int.tryParse(fieldAt('${key}_ms'));
+        final seconds = double.tryParse(fieldAt('${key}Time', key));
+        return seconds != null && seconds.isFinite
+            ? (seconds * 1000).round()
+            : null;
+      }
 
-      final startSec = double.tryParse(fieldAt('startTime', 'start')) ?? 0;
-      final endSec = double.tryParse(fieldAt('endTime', 'end')) ?? 0;
-      final startMs = colIdx.containsKey('start_ms')
-          ? (int.tryParse(fieldAt('start_ms')) ?? 0)
-          : (startSec * 1000).round();
-      final endMs = colIdx.containsKey('end_ms')
-          ? (int.tryParse(fieldAt('end_ms')) ?? 0)
-          : (endSec * 1000).round();
-      if (endMs < startMs) {
+      final startMs = timeMs('start');
+      final endMs = timeMs('end');
+      final cidField = fieldAt('cid').trim();
+      final cid = cidField.isEmpty ? 0 : int.tryParse(cidField);
+      if (actIdx == null ||
+          actIdx < 0 ||
+          actIdx >= ActionType.values.length ||
+          startMs == null ||
+          endMs == null ||
+          startMs < 0 ||
+          endMs < startMs ||
+          cid == null ||
+          cid < 0) {
         skipped++;
         continue;
       }
 
-      final durVal =
-          double.tryParse(fieldAt('videoDuration', 'duration')) ?? 0.0;
+      final durVal = double.tryParse(fieldAt('videoDuration', 'duration')) ?? 0;
       final durMs = colIdx.containsKey('duration_ms')
           ? (int.tryParse(fieldAt('duration_ms')) ?? 0)
-          : (durVal * 1000).round();
+          : durVal.isFinite
+          ? (durVal * 1000).round()
+          : 0;
 
-      final cid = int.tryParse(fieldAt('cid').trim()) ?? 0;
       final rawUuid = fieldAt('UUID', 'uuid').trim();
       final uuid = rawUuid.isNotEmpty
           ? rawUuid
@@ -423,6 +535,7 @@ abstract final class SbArchiveCodec {
   /// [includeLegacy]: true 导出全量混合版压缩包，false 仅导出端侧 AI 命中与手动打点增量包
   static Future<File> exportHybridZip({
     required bool includeLegacy,
+    bool includeScans = true,
     void Function(int exported, String stage)? onProgress,
   }) async {
     final db = await SbDatabase.instance.database;
@@ -446,6 +559,8 @@ abstract final class SbArchiveCodec {
     );
 
     try {
+      final scans = File(path.join(workDir.path, _scanFile));
+      final scanCount = includeScans ? await _exportScans(db, scans) : 0;
       final sink = File(csvPath).openWrite();
       // 保留原生 sponsorTimes.csv 列顺序；借用证据随手动项一同备份。
       sink.writeln(
@@ -522,6 +637,7 @@ abstract final class SbArchiveCodec {
           'exportedAt': DateTime.now().toIso8601String(),
           'includeLegacy': includeLegacy,
           'exportedSegments': exported,
+          'exportedScans': scanCount,
           'stats': {
             'skipCount': stats.skipCount,
             'savedSeconds': stats.savedSeconds,
@@ -531,17 +647,17 @@ abstract final class SbArchiveCodec {
       );
 
       final encoder = ZipFileEncoder()..create(zipPath);
-      await encoder.addFile(File(csvPath), 'sponsorTimes.csv');
-      await encoder.addFile(File(metaPath), 'metadata.json');
-      await encoder.close();
+      try {
+        await encoder.addFile(File(csvPath), 'sponsorTimes.csv');
+        if (scanCount > 0) await encoder.addFile(scans, _scanFile);
+        await encoder.addFile(File(metaPath), 'metadata.json');
+      } finally {
+        await encoder.close();
+      }
 
       return File(zipPath);
     } finally {
-      try {
-        if (await workDir.exists()) {
-          await workDir.delete(recursive: true);
-        }
-      } catch (_) {}
+      await removeSbTemporary(workDir);
     }
   }
 

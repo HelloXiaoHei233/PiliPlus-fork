@@ -260,8 +260,9 @@ List<SbPredictedSegment> decodeSegmentsFromProbs({
 }) {
   final tLen = numSteps;
   final numClasses = modelCategories.length;
-  if (tLen <= 0 || frameProbs.length < tLen * numClasses) {
-    return const [];
+  if (tLen <= 0) return const [];
+  if (frameProbs.length != tLen * numClasses) {
+    throw const FormatException('识别模型的帧概率数量不匹配');
   }
 
   final isHighRes = stepSec <= 0.5 + 1e-6;

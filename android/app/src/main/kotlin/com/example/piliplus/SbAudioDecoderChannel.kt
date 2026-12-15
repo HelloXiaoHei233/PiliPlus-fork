@@ -134,16 +134,8 @@ object SbAudioDecoderChannel {
 
             extractor.selectTrack(audioTrackIndex)
             val mime = trackFormat.getString(MediaFormat.KEY_MIME)!!
-            var srcSampleRate = if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            } else {
-                48000
-            }
-            var srcChannels = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            } else {
-                2
-            }
+            var srcSampleRate = trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            var srcChannels = trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
 
             checkActive(generation)
@@ -201,10 +193,10 @@ object SbAudioDecoderChannel {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val outFmt = codec.outputFormat
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            srcSampleRate = max(8000, outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE))
+                            srcSampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
                         }
                         if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                            srcChannels = max(1, outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT))
+                            srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
                         }
                         if (outFmt.containsKey(MediaFormat.KEY_PCM_ENCODING)) {
                             pcmEncoding = outFmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
@@ -220,6 +212,7 @@ object SbAudioDecoderChannel {
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
                             outBuf.order(ByteOrder.LITTLE_ENDIAN)
 
+                            require(srcSampleRate > 0) { "Invalid PCM sample rate: $srcSampleRate" }
                             val monoFrames = extractMonoFloats(
                                 outBuf,
                                 bufferInfo.size,
@@ -280,7 +273,8 @@ object SbAudioDecoderChannel {
         channels: Int,
         encoding: Int,
     ): FloatArray {
-        val ch = max(1, channels)
+        require(channels > 0) { "Invalid PCM channel count: $channels" }
+        val ch = channels
         val invCh = 1.0f / ch
         return when (encoding) {
             AudioFormat.ENCODING_PCM_FLOAT -> {
@@ -335,7 +329,7 @@ object SbAudioDecoderChannel {
                     (sum * invCh).coerceIn(-1f, 1f)
                 }
             }
-            else -> {
+            AudioFormat.ENCODING_PCM_16BIT -> {
                 val totalShorts = byteLen / 2
                 val frames = totalShorts / ch
                 val out = FloatArray(frames)
@@ -350,6 +344,7 @@ object SbAudioDecoderChannel {
                 }
                 out
             }
+            else -> throw IllegalArgumentException("Unsupported PCM encoding: $encoding")
         }
     }
 

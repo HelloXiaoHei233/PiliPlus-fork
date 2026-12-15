@@ -60,7 +60,8 @@ object SbOrtChannel {
                                 mainHandler.post { result.success(resp) }
                             } catch (t: Throwable) {
                                 mainHandler.post {
-                                    result.error("ORT_CREATE_FAILED", t.message ?: t.toString(), null)
+                                    val code = if (verify && t is IllegalArgumentException) "ORT_INCOMPATIBLE" else "ORT_CREATE_FAILED"
+                                    result.error(code, t.message ?: t.toString(), null)
                                 }
                             }
                         }
@@ -104,21 +105,26 @@ object SbOrtChannel {
                         }
                     }
 
-                    "closeSession" -> {
-                        val sessionId = call.argument<String>("sessionId")
+                    "closeSession", "closeAll" -> {
+                        val all = call.method == "closeAll"
+                        val id = if (all) null else call.argument<String>("sessionId")
                         executor.execute {
-                            if (!sessionId.isNullOrEmpty()) {
-                                sessions.remove(sessionId)?.let { runCatching { it.close() } }
+                            val ids = if (all) sessions.keys.toList() else listOfNotNull(id)
+                            var failure: Exception? = null
+                            for (key in ids) {
+                                val session = sessions[key] ?: continue
+                                try {
+                                    session.close()
+                                    sessions.remove(key)
+                                } catch (e: Exception) {
+                                    if (failure == null) failure = e else failure.addSuppressed(e)
+                                }
                             }
-                            mainHandler.post { result.success(null) }
-                        }
-                    }
-
-                    "closeAll" -> {
-                        executor.execute {
-                            sessions.values.forEach { runCatching { it.close() } }
-                            sessions.clear()
-                            mainHandler.post { result.success(null) }
+                            val error = failure
+                            mainHandler.post {
+                                if (error == null) result.success(null)
+                                else result.error("ORT_CLOSE_FAILED", error.message, null)
+                            }
                         }
                     }
 
