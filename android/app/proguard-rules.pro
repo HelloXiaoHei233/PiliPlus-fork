@@ -1,2 +1,4 @@
 -keep class com.example.piliplus.AndroidHelper { public *; }
 -keep class com.example.piliplus.AndroidHelper$ToDart { public *; }
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**

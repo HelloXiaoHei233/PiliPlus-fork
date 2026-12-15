@@ -1,0 +1,96 @@
+{
+  "model_version": "v1.5",
+  "arch": "v2",
+  "trained_at": "2026-12-14T02:10:14Z",
+  "epoch": "v1.5_raw1hz_soup56",
+  "categories": [
+    "sponsor",
+    "selfpromo",
+    "interaction",
+    "intro",
+    "outro"
+  ],
+  "in_dim": 512,
+  "acoustic_dim": 8,
+  "pos_dim": 3,
+  "step_sec": 0.25,
+  "hz": 4.0,
+  "recommended_threshold": 0.85,
+  "frame_temp": 2.0,
+  "weight_format": "matmul_nbits_q4_b32_heads_q8_b64_sym",
+  "encoder_quantization": "matmul_nbits_q4_b32_tp_q8_b128_enc0_q8_sym",
+  "val_metrics": {
+    "val_videos": 1249,
+    "sponsor_pr_auc": 0.9448,
+    "best_f1_iou05": {
+      "threshold": 0.8,
+      "f1": 0.9183
+    },
+    "at_default_085_iou05": {
+      "threshold": 0.85,
+      "precision": 0.9784,
+      "recall": 0.8649,
+      "f1": 0.9182,
+      "mean_iou": 0.9399,
+      "start_mae": 2.99,
+      "start_med_abs": 1.27,
+      "end_mae": 0.78,
+      "ad_free_fpr": 0.0136,
+      "hard_neg_fpr": 0.0208
+    },
+    "at_080_iou05": {
+      "threshold": 0.8,
+      "precision": 0.9769,
+      "recall": 0.8663,
+      "f1": 0.9183,
+      "ad_free_fpr": 0.0153
+    },
+    "loud_bgm_300_at_085_iou05": {
+      "threshold": 0.85,
+      "sponsor_pr_auc": 0.9615,
+      "precision": 0.9806,
+      "recall": 0.8994,
+      "f1": 0.9383,
+      "mean_iou": 0.9329,
+      "end_mae": 0.69,
+      "hard_neg_fpr": 0.0
+    }
+  },
+  "best_report": {
+    "val_videos": 1249,
+    "sponsor_pr_auc": 0.9448,
+    "best_f1_iou05": {
+      "threshold": 0.8,
+      "f1": 0.9183
+    },
+    "at_default_085_iou05": {
+      "threshold": 0.85,
+      "precision": 0.9784,
+      "recall": 0.8649,
+      "f1": 0.9182,
+      "mean_iou": 0.9399,
+      "start_mae": 2.99,
+      "start_med_abs": 1.27,
+      "end_mae": 0.78,
+      "ad_free_fpr": 0.0136,
+      "hard_neg_fpr": 0.0208
+    },
+    "at_080_iou05": {
+      "threshold": 0.8,
+      "precision": 0.9769,
+      "recall": 0.8663,
+      "f1": 0.9183,
+      "ad_free_fpr": 0.0153
+    },
+    "loud_bgm_300_at_085_iou05": {
+      "threshold": 0.85,
+      "sponsor_pr_auc": 0.9615,
+      "precision": 0.9806,
+      "recall": 0.8994,
+      "f1": 0.9383,
+      "mean_iou": 0.9329,
+      "end_mae": 0.69,
+      "hard_neg_fpr": 0.0
+    }
+  }
+}

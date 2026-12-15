@@ -10,17 +10,27 @@ class SegmentModel implements Comparable<SegmentModel> {
     required this.segmentType,
     required this.segment,
     required this.skipType,
+    this.source = 0,
+    this.confidence,
   });
   final String uuid;
   final SegmentType segmentType;
   final (int, int) segment;
-  final SkipType skipType;
+  SkipType skipType;
+  final int source;
+  final double? confidence;
   bool hasSkipped = false;
+
+  static const minGuardDurationMs = 30000;
+  static bool needsSkipGuard(int lengthMs, int durationMs) =>
+      durationMs >= minGuardDurationMs &&
+      lengthMs >= (durationMs * 0.75).round();
 
   factory SegmentModel.fromItemModel(
     SegmentItemModel model,
-    BlockConfigMixin? config,
-  ) {
+    BlockConfigMixin? config, {
+    int? videoDurationMs,
+  }) {
     final segmentType = SegmentType.values.byName(model.category);
     final segment = (model.segment[0], model.segment[1]);
     SkipType skipType;
@@ -29,6 +39,12 @@ class SegmentModel implements Comparable<SegmentModel> {
       if (skipType != SkipType.showOnly) {
         if (segment.isEq || segment.length < config.blockLimit) {
           skipType = SkipType.showOnly;
+        } else if ((skipType == SkipType.alwaysSkip ||
+                skipType == SkipType.skipOnce) &&
+            videoDurationMs != null &&
+            needsSkipGuard(segment.length, videoDurationMs)) {
+          // 单段覆盖全片 75% 以上时降级为手动跳过提示，防止开播直接跳至片尾
+          skipType = SkipType.skipManually;
         }
       }
     } else {
@@ -40,6 +56,8 @@ class SegmentModel implements Comparable<SegmentModel> {
       segmentType: segmentType,
       segment: segment,
       skipType: skipType,
+      source: model.source ?? 0,
+      confidence: model.confidence,
     );
   }
 

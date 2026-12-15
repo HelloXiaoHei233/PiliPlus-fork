@@ -38,6 +38,7 @@ import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/services/shutdown_timer_service.dart'
     show shutdownTimerService, ShutdownPanel;
+import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/android/android_helper.dart';
 import 'package:PiliPlus/utils/connectivity_utils.dart';
@@ -56,7 +57,6 @@ import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:collection/collection.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:get/get.dart';
@@ -1634,41 +1634,50 @@ class HeaderControlState extends State<HeaderControl>
                 ),
               ),
             ),
-          if (kDebugMode || plPlayerController.enableSponsorBlock)
-            SizedBox(
+        ],
+        if (plPlayerController.enableBlock)
+          Obx(() {
+            if (!plPlayerController.enableSponsorBlock &&
+                !videoDetailCtr.showSbHeaderButton) {
+              return const SizedBox.shrink();
+            }
+            final st = videoDetailCtr.sbStatus;
+            return SizedBox(
               width: btnWidth,
               height: btnHeight,
               child: IconButton(
-                tooltip: '提交片段',
+                tooltip: '空降助手',
                 style: btnStyle,
                 onPressed: () => videoDetailCtr.onBlock(context),
-                icon: const Icon(
-                  CustomIcons.shield_play_arrow,
-                  size: 20,
-                  color: Colors.white,
+                icon: Stack(
+                  clipBehavior: Clip.none,
+                  alignment: Alignment.center,
+                  children: [
+                    const Icon(
+                      CustomIcons.shield_play_arrow,
+                      size: 20,
+                      color: Colors.white,
+                    ),
+                    if (st.phase.isActive)
+                      Positioned(
+                        right: -2,
+                        bottom: -2,
+                        child: SizedBox.square(
+                          dimension: 7,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.4,
+                            value: st.phase == SbEnginePhase.scanning && st.progress > 0
+                                ? st.progress
+                                : null,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ),
-            ),
-        ],
-        if (plPlayerController.enableBlock)
-          Obx(
-            () => videoDetailCtr.segmentProgressList.isNotEmpty
-                ? SizedBox(
-                    width: btnWidth,
-                    height: btnHeight,
-                    child: IconButton(
-                      tooltip: '片段信息',
-                      style: btnStyle,
-                      onPressed: videoDetailCtr.showSBDetail,
-                      icon: const Icon(
-                        MdiIcons.advertisements,
-                        size: 19,
-                        color: Colors.white,
-                      ),
-                    ),
-                  )
-                : const SizedBox.shrink(),
-          ),
+            );
+          }),
         if (!isPortrait || isFullScreen || PlatformUtils.isDesktop) ...[
           SizedBox(
             width: btnWidth,

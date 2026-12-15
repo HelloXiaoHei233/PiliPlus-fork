@@ -1,0 +1,741 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:PiliPlus/models/common/sponsor_block/action_type.dart';
+import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_cleanup.dart';
+import 'package:PiliPlus/utils/path_utils.dart';
+import 'package:archive/archive_io.dart';
+import 'package:path/path.dart' as path;
+import 'package:sqflite/sqflite.dart';
+
+class SbImportSummary {
+  final int importedCount;
+  final int skippedCount;
+  final int restoredScans;
+  final int legacyCount;
+  final int aiCount;
+  final int manualCount;
+
+  const SbImportSummary({
+    required this.importedCount,
+    required this.skippedCount,
+    this.restoredScans = 0,
+    required this.legacyCount,
+    required this.aiCount,
+    required this.manualCount,
+  });
+}
+
+class SbPartialImport implements Exception {
+  final SbImportSummary summary;
+  final Object cause;
+  const SbPartialImport(this.summary, this.cause);
+}
+
+class _ImportProgress {
+  final counts = [0, 0, 0];
+  int skipped = 0;
+  int scans = 0;
+  int get imported => counts[0] + counts[1] + counts[2];
+
+  SbImportSummary get summary => SbImportSummary(
+    importedCount: imported,
+    skippedCount: skipped,
+    restoredScans: scans,
+    legacyCount: counts[0],
+    aiCount: counts[1],
+    manualCount: counts[2],
+  );
+}
+
+/// 原生 database.zip / CSV 及「原生 + AI 打码混合包」流式导入与导出引擎
+abstract final class SbArchiveCodec {
+  static final Map<String, int> _catByName = {
+    for (final t in SegmentType.values) t.name: t.index,
+  };
+  static final Map<String, int> _actByName = {
+    for (final a in ActionType.values) a.name: a.index,
+  };
+
+  // Preserve explicit provenance: a manually edited prediction keeps its ai- UUID.
+  static int importSource(String value, String agent, String uuid) {
+    final explicit = switch (value.trim().toLowerCase()) {
+      '0' || 'legacy' => SbSegmentSource.legacy,
+      '1' || 'ai' || 'aicache' || 'local-onnx' => SbSegmentSource.aiCache,
+      '2' || 'manual' => SbSegmentSource.manual,
+      _ => null,
+    };
+    if (explicit != null) return explicit.code;
+    final ua = agent.toLowerCase();
+    if (ua == 'piliplus/manual' || uuid.startsWith('manual-')) {
+      return SbSegmentSource.manual.code;
+    }
+    if (ua.contains('sponsorskippernet') || uuid.startsWith('ai-')) {
+      return SbSegmentSource.aiCache.code;
+    }
+    return SbSegmentSource.legacy.code;
+  }
+
+  static const _baseColumns =
+      'uuid,bvid,cid,start_ms,end_ms,category,action_type,duration_ms,'
+      'votes,source,confidence,created_at';
+  static const _columns = '$_baseColumns,origin_cid';
+  // 0..2 are the only persisted sources. Equal priority restores a backup;
+  // an old in-memory marker (3) must not outrank a manual edit.
+  static const _mergeRow =
+      '''
+    INSERT OR REPLACE INTO segments ($_columns)
+    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(?, (
+      SELECT origin_cid FROM segments WHERE uuid = ? AND bvid = ? AND cid = ?
+      AND source = 2 AND ? = 2
+    )) WHERE NOT EXISTS (
+      SELECT 1 FROM segments WHERE uuid = ? AND source BETWEEN 0 AND 2 AND source > ?
+    )
+  ''';
+  static String _mergeTable(bool hasOrigin) {
+    final origin = hasOrigin
+        ? 'CASE WHEN incoming.source = 2 AND incoming.cid > 0 AND incoming.origin_cid > 0 '
+              'AND incoming.origin_cid != incoming.cid THEN incoming.origin_cid END'
+        : 'NULL';
+    return '''
+    INSERT OR REPLACE INTO segments ($_columns)
+    SELECT $_baseColumns, COALESCE($origin, (
+      SELECT origin_cid FROM segments AS prior WHERE prior.uuid = incoming.uuid
+      AND prior.bvid = incoming.bvid AND prior.cid = incoming.cid
+      AND prior.source = 2 AND incoming.source = 2
+    )) FROM ext_db.segments AS incoming
+    WHERE incoming.source = ? AND NOT EXISTS (
+      SELECT 1 FROM segments AS local WHERE local.uuid = incoming.uuid
+        AND local.source BETWEEN 0 AND 2 AND local.source > incoming.source
+    )
+  ''';
+  }
+
+  // Separate from sponsorTimes: an empty scan is not a zero-length skip.
+  static const _scanFile = 'scan_state.jsonl';
+  static const _scanColumns = ['bvid', 'cid', 'model_key', 'completed_at'];
+  static const _mergeScan = """
+    INSERT OR REPLACE INTO scan_state (bvid,cid,model_key,completed_at)
+    SELECT ?,?,?,? WHERE NOT EXISTS (
+      SELECT 1 FROM scan_state WHERE bvid=? AND cid=? AND model_key=? AND completed_at>=?
+    )
+  """;
+
+  static Stream<List<Object>> _scanRows(File file) async* {
+    await for (final line
+        in file
+            .openRead()
+            .transform(utf8.decoder)
+            .transform(const LineSplitter())) {
+      if (line.trim().isEmpty) continue;
+      if (jsonDecode(line)
+          case {
+            'bvid': String bv,
+            'cid': int cid,
+            'model_key': String key,
+            'completed_at': int at,
+          }
+          when bv.trim().isNotEmpty &&
+              cid >= 0 &&
+              key.trim().isNotEmpty &&
+              at > 0) {
+        yield [SbDatabase.normalizeBvid(bv), cid, key, at];
+      } else {
+        throw const FormatException('备份中的扫描记录无效');
+      }
+    }
+  }
+
+  static Future<int> _importScans(File file) async {
+    final db = await SbDatabase.instance.database;
+    return db.transaction((txn) async {
+      var count = 0;
+      var batch = txn.batch();
+      Future<void> flush() async {
+        if (batch.length == 0) return;
+        final writes = await batch.commit();
+        count += writes.where((n) => n == 1).length;
+        batch = txn.batch();
+      }
+
+      await for (final args in _scanRows(file)) {
+        batch.rawUpdate(_mergeScan, [...args, ...args]);
+        if (batch.length >= 1000) await flush();
+      }
+      await flush();
+      return count;
+    });
+  }
+
+  static Future<int> _exportScans(DatabaseExecutor db, File file) async {
+    final sink = file.openWrite();
+    var count = 0;
+    var last = 0;
+    try {
+      while (true) {
+        final rows = await db.query(
+          'scan_state',
+          columns: ['rowid', ..._scanColumns],
+          where: 'rowid > ?',
+          whereArgs: [last],
+          orderBy: 'rowid',
+          limit: 1000,
+        );
+        if (rows.isEmpty) return count;
+        for (final row in rows) {
+          sink.writeln(jsonEncode({for (final k in _scanColumns) k: row[k]}));
+        }
+        await sink.flush();
+        last = rows.last['rowid'] as int;
+        count += rows.length;
+      }
+    } finally {
+      await sink.close();
+    }
+  }
+
+  static void _extract(ArchiveFile entry, String destination) {
+    final stream = OutputFileStream(destination);
+    try {
+      entry.writeContent(stream);
+    } finally {
+      stream.closeSync();
+    }
+  }
+
+  /// 自动识别并导入压缩包（支持原生 database.zip、单文件 sponsorTimes.csv、混合版 zip、或 .db 快照）
+  static Future<SbImportSummary> importArchiveFile(
+    String filePath, {
+    void Function(int processed, String stage)? onProgress,
+  }) async {
+    final progress = _ImportProgress();
+    try {
+      await _importFile(File(filePath), progress, onProgress);
+      return progress.summary;
+    } catch (error, stack) {
+      if (progress.imported == 0 && progress.scans == 0) rethrow;
+      Error.throwWithStackTrace(
+        SbPartialImport(progress.summary, error),
+        stack,
+      );
+    }
+  }
+
+  static Future<void> _importFile(
+    File file,
+    _ImportProgress progress,
+    void Function(int processed, String stage)? onProgress,
+  ) async {
+    final filePath = file.path;
+    if (!await file.exists()) {
+      throw FileSystemException('文件不存在', filePath);
+    }
+
+    final lower = filePath.toLowerCase();
+    if (lower.endsWith('.csv')) {
+      return _importCsvFile(file, progress, onProgress: onProgress);
+    }
+    if (lower.endsWith('.db') || lower.endsWith('.sqlite')) {
+      return _importSqliteFile(file, progress, onProgress: onProgress);
+    }
+
+    // 解压 zip 中的目标数据表到临时目录流式读取，避免 170MB CSV 一次性撑爆手机内存
+    final tempDir = Directory(
+      path.join(
+        tmpDirPath,
+        'sb_import_${DateTime.now().millisecondsSinceEpoch}',
+      ),
+    );
+    await tempDir.create(recursive: true);
+    try {
+      onProgress?.call(0, '正在解析压缩包...');
+      final inputStream = InputFileStream(filePath);
+      File? extractedSqlite;
+      File? scans;
+      final extractedCsvs = <(File, int?)>[];
+      try {
+        final archive = ZipDecoder().decodeStream(inputStream);
+        for (final entry in archive) {
+          if (!entry.isFile) continue;
+          final baseName = path.basename(entry.name).toLowerCase();
+          if (baseName.endsWith('.db') || baseName.endsWith('.sqlite')) {
+            extractedSqlite = File(path.join(tempDir.path, 'snapshot.db'));
+            _extract(entry, extractedSqlite.path);
+            break;
+          }
+          if (baseName == _scanFile) {
+            scans = File(path.join(tempDir.path, _scanFile));
+            _extract(entry, scans.path);
+            continue;
+          }
+          if (!baseName.endsWith('.csv') ||
+              ['vote', 'lock', 'warn', 'vip'].any(baseName.contains))
+            continue;
+          final file = File(
+            path.join(tempDir.path, 'part-${extractedCsvs.length}.csv'),
+          );
+          _extract(entry, file.path);
+          final forcedSource = switch (baseName) {
+            'ai_segments.csv' => SbSegmentSource.aiCache.code,
+            'manual_segments.csv' => SbSegmentSource.manual.code,
+            _ => null,
+          };
+          extractedCsvs.add((file, forcedSource));
+        }
+      } finally {
+        await inputStream.close();
+      }
+
+      if (extractedSqlite != null) {
+        await _importSqliteFile(
+          extractedSqlite,
+          progress,
+          onProgress: onProgress,
+        );
+        return;
+      }
+      if (extractedCsvs.isEmpty && scans == null) {
+        throw const FormatException('压缩包中未找到有效的标记数据文件');
+      }
+
+      // Reject malformed scan history before any CSV batch can commit.
+      if (scans != null && extractedCsvs.isNotEmpty) {
+        await _scanRows(scans).drain<void>();
+      }
+      for (final (csvFile, forcedSource) in extractedCsvs) {
+        await _importCsvFile(
+          csvFile,
+          progress,
+          forcedSource: forcedSource,
+          onProgress: onProgress,
+        );
+      }
+      if (scans != null) {
+        progress.scans = await _importScans(scans);
+        if (progress.scans > 0) SbDatabase.instance.notifyImport();
+      }
+    } finally {
+      await removeSbTemporary(tempDir);
+    }
+  }
+
+  static Future<void> _importSqliteFile(
+    File sqliteFile,
+    _ImportProgress progress, {
+    void Function(int processed, String stage)? onProgress,
+  }) async {
+    onProgress?.call(0, '正在合并本地标记数据...');
+    final db = await SbDatabase.instance.database;
+    await db.execute('ATTACH DATABASE ? AS ext_db', [sqliteFile.path]);
+    try {
+      final result = await db.transaction((txn) async {
+        final total =
+            Sqflite.firstIntValue(
+              await txn.rawQuery('SELECT COUNT(*) FROM ext_db.segments'),
+            ) ??
+            0;
+        final schema = await txn.rawQuery('PRAGMA ext_db.table_info(segments)');
+        final merge = _mergeTable(schema.any((r) => r['name'] == 'origin_cid'));
+        final counts = <int>[];
+        for (final source in [0, 1, 2]) {
+          counts.add(await txn.rawUpdate(merge, [source]));
+        }
+        final scanSchema = await txn.rawQuery(
+          'PRAGMA ext_db.table_info(scan_state)',
+        );
+        var scans = 0;
+        if (scanSchema.isNotEmpty) {
+          scans = await txn.rawUpdate("""
+            INSERT OR REPLACE INTO scan_state (bvid,cid,model_key,completed_at)
+            SELECT x.bvid,x.cid,x.model_key,x.completed_at FROM ext_db.scan_state x
+            WHERE length(trim(x.bvid))>0 AND x.cid>=0 AND length(trim(x.model_key))>0
+              AND x.completed_at>0 AND NOT EXISTS (
+                SELECT 1 FROM scan_state s WHERE s.bvid=x.bvid AND s.cid=x.cid
+                  AND s.model_key=x.model_key AND s.completed_at>=x.completed_at
+              )
+          """);
+        }
+        return (counts, total, scans);
+      });
+      progress.counts.setAll(0, result.$1);
+      progress.skipped = result.$2 - progress.imported;
+      progress.scans = result.$3;
+      if (progress.imported > 0 || progress.scans > 0)
+        SbDatabase.instance.notifyImport();
+    } finally {
+      await db.execute('DETACH DATABASE ext_db');
+    }
+  }
+
+  static Future<void> _importCsvFile(
+    File csvFile,
+    _ImportProgress progress, {
+    int? forcedSource,
+    void Function(int processed, String stage)? onProgress,
+  }) async {
+    final db = await SbDatabase.instance.database;
+    final lines = csvFile
+        .openRead()
+        .transform(utf8.decoder)
+        .transform(const LineSplitter());
+
+    Map<String, int>? colIdx;
+
+    const batchSize = 4000;
+    final columns = _columns.split(',');
+    var pending = <Map<String, Object?>>[];
+
+    Future<void> flushPending() async {
+      if (pending.isEmpty) return;
+      final toCommit = pending;
+      pending = <Map<String, Object?>>[];
+      final writes = await db.transaction((txn) async {
+        final batch = txn.batch();
+        for (final row in toCommit) {
+          batch.rawUpdate(_mergeRow, [
+            for (final name in columns) row[name],
+            row['uuid'],
+            row['bvid'],
+            row['cid'],
+            row['source'],
+            row['uuid'],
+            row['source'],
+          ]);
+        }
+        return batch.commit();
+      });
+      // Only count and publish writes after the outer transaction commits.
+      var changed = false;
+      for (var i = 0; i < writes.length; i++) {
+        if (writes[i] == 0) {
+          progress.skipped++;
+        } else {
+          progress.counts[toCommit[i]['source'] as int]++;
+          changed = true;
+        }
+      }
+      if (changed) SbDatabase.instance.notifyImport();
+      onProgress?.call(progress.imported, '已合并 ${progress.imported} 条标记...');
+      // 让出事件循环保持 UI 帧率流畅
+      await Future<void>.delayed(Duration.zero);
+    }
+
+    await for (final rawLine in lines) {
+      if (rawLine.trim().isEmpty) continue;
+      final fields = _parseCsvLine(rawLine);
+      if (colIdx == null) {
+        colIdx = {for (int i = 0; i < fields.length; i++) fields[i].trim(): i};
+        if (!colIdx.containsKey('videoID') && !colIdx.containsKey('bvid')) {
+          throw const FormatException('CSV 表头缺少 videoID / bvid 字段');
+        }
+        continue;
+      }
+
+      String fieldAt(String name, [String? alt]) {
+        final idx = colIdx![name] ?? (alt != null ? colIdx[alt] : null);
+        if (idx == null || idx < 0 || idx >= fields.length) return '';
+        return fields[idx];
+      }
+
+      final hidden = fieldAt('hidden');
+      final shadowHidden = fieldAt('shadowHidden');
+      if (hidden == '1' || shadowHidden == '1') {
+        progress.skipped++;
+        continue;
+      }
+
+      final value = double.tryParse(fieldAt('votes')) ?? 0;
+      if (!value.isFinite) {
+        progress.skipped++;
+        continue;
+      }
+      final votes = value.round();
+      if (votes <= -2) {
+        progress.skipped++;
+        continue;
+      }
+
+      final rawBvid = fieldAt('videoID', 'bvid').trim();
+      if (rawBvid.isEmpty) {
+        progress.skipped++;
+        continue;
+      }
+      final bvid = SbDatabase.normalizeBvid(rawBvid);
+
+      final catStr = fieldAt('category').trim();
+      final catIdx = _catByName[catStr] ?? int.tryParse(catStr);
+      if (catIdx == null || catIdx < 0 || catIdx >= SegmentType.values.length) {
+        progress.skipped++;
+        continue;
+      }
+
+      final actStr = fieldAt('actionType', 'action_type').trim();
+      final actIdx = actStr.isEmpty
+          ? ActionType.skip.index
+          : _actByName[actStr] ?? int.tryParse(actStr);
+      int? timeMs(String key) {
+        if (colIdx!.containsKey('${key}_ms'))
+          return int.tryParse(fieldAt('${key}_ms'));
+        final seconds = double.tryParse(fieldAt('${key}Time', key));
+        return seconds != null && seconds.isFinite
+            ? (seconds * 1000).round()
+            : null;
+      }
+
+      final startMs = timeMs('start');
+      final endMs = timeMs('end');
+      final cidField = fieldAt('cid').trim();
+      final cid = cidField.isEmpty ? 0 : int.tryParse(cidField);
+      if (actIdx == null ||
+          actIdx < 0 ||
+          actIdx >= ActionType.values.length ||
+          startMs == null ||
+          endMs == null ||
+          startMs < 0 ||
+          endMs < startMs ||
+          cid == null ||
+          cid < 0) {
+        progress.skipped++;
+        continue;
+      }
+
+      final durVal = double.tryParse(fieldAt('videoDuration', 'duration')) ?? 0;
+      final durMs = colIdx.containsKey('duration_ms')
+          ? (int.tryParse(fieldAt('duration_ms')) ?? 0)
+          : durVal.isFinite
+          ? (durVal * 1000).round()
+          : 0;
+
+      final rawUuid = fieldAt('UUID', 'uuid').trim();
+      final uuid = rawUuid.isNotEmpty
+          ? rawUuid
+          : 'csv-$bvid-$cid-$catIdx-$startMs-$endMs';
+
+      final src =
+          forcedSource ??
+          importSource(fieldAt('source'), fieldAt('userAgent'), uuid);
+
+      final origin = int.tryParse(fieldAt('origin_cid').trim());
+      final conf = double.tryParse(fieldAt('confidence'));
+      final createdAt =
+          int.tryParse(fieldAt('timeSubmitted', 'created_at')) ?? 0;
+
+      pending.add({
+        'uuid': uuid,
+        'bvid': bvid,
+        'cid': cid,
+        if (src == SbSegmentSource.manual.code &&
+            cid > 0 &&
+            origin != null &&
+            origin > 0 &&
+            origin != cid)
+          'origin_cid': origin,
+        'start_ms': startMs,
+        'end_ms': endMs,
+        'category': catIdx,
+        'action_type': actIdx,
+        'duration_ms': durMs,
+        'votes': votes,
+        'source': src,
+        'confidence': conf,
+        'created_at': createdAt,
+      });
+      if (pending.length >= batchSize) {
+        await flushPending();
+      }
+    }
+
+    await flushPending();
+  }
+
+  /// 导出本地标记库为原生兼容格式 + AI 打码扩展字段的 ZIP 压缩包
+  /// [includeLegacy]: true 导出全量混合版压缩包，false 仅导出端侧 AI 命中与手动打点增量包
+  static Future<File> exportHybridZip({
+    required bool includeLegacy,
+    bool includeScans = true,
+    void Function(int exported, String stage)? onProgress,
+  }) async {
+    final db = await SbDatabase.instance.database;
+    final stamp = DateTime.now()
+        .toIso8601String()
+        .replaceAll(':', '-')
+        .split('.')
+        .first;
+    final modeTag = includeLegacy ? 'hybrid_full' : 'ai_and_manual';
+    final workDir = Directory(
+      path.join(
+        tmpDirPath,
+        'sb_export_${DateTime.now().millisecondsSinceEpoch}',
+      ),
+    );
+    await workDir.create(recursive: true);
+    final csvPath = path.join(workDir.path, 'sponsorTimes.csv');
+    final zipPath = path.join(
+      tmpDirPath,
+      'piliplus_sponsorblock_${modeTag}_$stamp.zip',
+    );
+
+    try {
+      final scans = File(path.join(workDir.path, _scanFile));
+      // The completion rows must describe exactly the same database snapshot
+      // as the markers. Do not retain a read lock while compressing the ZIP.
+      final (scanCount, exported) = await db.transaction((txn) async {
+        final scanCount = includeScans ? await _exportScans(txn, scans) : 0;
+        final sink = File(csvPath).openWrite();
+        try {
+          // 保留原生 sponsorTimes.csv 列顺序；借用证据随手动项一同备份。
+          sink.writeln(
+            'videoID,startTime,endTime,votes,locked,incorrectVotes,UUID,userID,'
+            'timeSubmitted,views,category,actionType,service,videoDuration,hidden,'
+            'reputation,shadowHidden,hashedVideoID,userAgent,description,ytbID,'
+            'ytbSegmentUUID,portUUID,cid,source,confidence,origin_cid',
+          );
+
+          const pageSize = 10000;
+          int offset = 0;
+          int exported = 0;
+          final whereClause = includeLegacy ? null : 'source != 0';
+
+          while (true) {
+            final rows = await txn.query(
+              'segments',
+              where: whereClause,
+              orderBy: 'rowid ASC',
+              limit: pageSize,
+              offset: offset,
+            );
+            if (rows.isEmpty) break;
+            offset += rows.length;
+
+            final sb = StringBuffer();
+            for (final r in rows) {
+              final bvid = r['bvid'] as String? ?? '';
+              final startSec = (((r['start_ms'] as int?) ?? 0) / 1000.0)
+                  .toStringAsFixed(3);
+              final endSec = (((r['end_ms'] as int?) ?? 0) / 1000.0)
+                  .toStringAsFixed(3);
+              final votes = (r['votes'] as int?) ?? 1;
+              final uuid = _escapeCsv(r['uuid'] as String? ?? '');
+              final createdAt = (r['created_at'] as int?) ?? 0;
+              final catIdx = (r['category'] as int?) ?? 0;
+              final catName =
+                  (catIdx >= 0 && catIdx < SegmentType.values.length)
+                  ? SegmentType.values[catIdx].name
+                  : catIdx.toString();
+              final actIdx = (r['action_type'] as int?) ?? 0;
+              final actName = (actIdx >= 0 && actIdx < ActionType.values.length)
+                  ? ActionType.values[actIdx].name
+                  : actIdx.toString();
+              final durSec = (((r['duration_ms'] as int?) ?? 0) / 1000.0)
+                  .toStringAsFixed(3);
+              final cid = (r['cid'] as int?) ?? 0;
+              final origin = r['origin_cid'] ?? '';
+              final src = (r['source'] as int?) ?? 0;
+              final conf = (r['confidence'] as num?)?.toStringAsFixed(4) ?? '';
+              final ua = src == SbSegmentSource.aiCache.code
+                  ? 'SponsorSkipperNet/local-onnx'
+                  : (src == SbSegmentSource.manual.code
+                        ? 'PiliPlus/manual'
+                        : '');
+
+              sb.writeln(
+                '$bvid,$startSec,$endSec,$votes,0,0,$uuid,,$createdAt,0,'
+                '$catName,$actName,YouTube,$durSec,0,0,0,,$ua,"",,,,$cid,$src,$conf,$origin',
+              );
+              exported++;
+            }
+            sink.write(sb.toString());
+            await sink.flush();
+            onProgress?.call(exported, '已导出 $exported 条标记...');
+            await Future<void>.delayed(Duration.zero);
+          }
+
+          return (scanCount, exported);
+        } finally {
+          await sink.close();
+        }
+      });
+      onProgress?.call(exported, '正在生成备份压缩包...');
+
+      final stats = await SbDatabase.instance.getLocalStats();
+      final metaPath = path.join(workDir.path, 'metadata.json');
+      await File(metaPath).writeAsString(
+        const JsonEncoder.withIndent('  ').convert({
+          'format': 'piliplus-sponsorblock-hybrid-v1',
+          'exportedAt': DateTime.now().toIso8601String(),
+          'includeLegacy': includeLegacy,
+          'exportedSegments': exported,
+          'exportedScans': scanCount,
+          'stats': {
+            'skipCount': stats.skipCount,
+            'savedSeconds': stats.savedSeconds,
+            'aiScannedVideos': stats.aiScannedVideos,
+          },
+        }),
+      );
+
+      final encoder = ZipFileEncoder()..create(zipPath);
+      try {
+        await encoder.addFile(File(csvPath), 'sponsorTimes.csv');
+        if (scanCount > 0) await encoder.addFile(scans, _scanFile);
+        await encoder.addFile(File(metaPath), 'metadata.json');
+      } finally {
+        await encoder.close();
+      }
+
+      return File(zipPath);
+    } finally {
+      await removeSbTemporary(workDir);
+    }
+  }
+
+  static String _escapeCsv(String val) {
+    if (val.contains(',') || val.contains('"') || val.contains('\n')) {
+      return '"${val.replaceAll('"', '""')}"';
+    }
+    return val;
+  }
+
+  /// RFC-4180 标准单行 CSV 解析器（无引号快路径优化，47 万行仅需数百毫秒）
+  static List<String> _parseCsvLine(String line) {
+    if (!line.contains('"')) {
+      return line.split(',');
+    }
+    final out = <String>[];
+    final sb = StringBuffer();
+    bool inQuotes = false;
+    final len = line.length;
+    for (int i = 0; i < len; i++) {
+      final ch = line.codeUnitAt(i);
+      if (inQuotes) {
+        if (ch == 0x22) {
+          // '"'
+          if (i + 1 < len && line.codeUnitAt(i + 1) == 0x22) {
+            sb.writeCharCode(0x22);
+            i++;
+          } else {
+            inQuotes = false;
+          }
+        } else {
+          sb.writeCharCode(ch);
+        }
+      } else {
+        if (ch == 0x22) {
+          inQuotes = true;
+        } else if (ch == 0x2C) {
+          // ','
+          out.add(sb.toString());
+          sb.clear();
+        } else if (ch != 0x0D) {
+          sb.writeCharCode(ch);
+        }
+      }
+    }
+    out.add(sb.toString());
+    return out;
+  }
+}
