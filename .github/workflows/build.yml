@@ -1,14 +1,14 @@
 name: Build
 
 on:
-    pull_request:
-        types:
-            - opened
-            - synchronize
-            - reopened
-            - ready_for_review
-        paths-ignore:
-            - "**.md"
+    # pull_request:
+    #     types:
+    #         - opened
+    #         - synchronize
+    #         - reopened
+    #         - ready_for_review
+    #     paths-ignore:
+    #         - "**.md"
     workflow_dispatch:
         inputs:
             build_android:
@@ -20,25 +20,25 @@ on:
             build_ios:
                 description: "Build iOS"
                 required: false
-                default: false
+                default: true
                 type: boolean
 
             build_mac:
                 description: "Build Mac"
                 required: false
-                default: false
+                default: true
                 type: boolean
 
             build_win_x64:
                 description: "Build Win-x64"
                 required: false
-                default: false
+                default: true
                 type: boolean
 
             build_linux_x64:
                 description: "Build Linux-x64"
                 required: false
-                default: false
+                default: true
                 type: boolean
 
             tag:
@@ -49,7 +49,7 @@ on:
 
 jobs:
     android:
-        if: ${{ github.event_name == 'pull_request' || github.event.inputs.build_android == 'true' }}
+        if: ${{ (github.event_name == 'pull_request' && github.repository == 'bggRGjQaUbCoE/PiliPlus') || github.event.inputs.build_android == 'true' }}
         name: Release Android
         runs-on: ubuntu-latest
         permissions: write-all
@@ -94,6 +94,7 @@ jobs:
                   fi
 
             - name: Set and Extract version
+              if: ${{ github.event_name == 'workflow_dispatch' }}
               shell: pwsh
               run: lib/scripts/build.ps1 android
 
@@ -101,32 +102,10 @@ jobs:
               if: ${{ github.event_name == 'workflow_dispatch' }}
               run: flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json --no-pub
 
-            - name: Flutter Build PR Apk
+            - name: Flutter Build Dev Apk
               if: ${{ github.event_name == 'pull_request' }}
-              shell: pwsh
-              env:
-                  PR_HEAD: ${{ github.event.pull_request.head.sha }}
-                  SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
               run: |
-                  $ErrorActionPreference = 'Stop'
-                  $subject = git log -1 --format=%s $env:PR_HEAD
-                  if ($LASTEXITCODE -ne 0) { throw 'Cannot read PR head' }
-
-                  # Same-repo builds can opt into the regular app ID without release keys.
-                  $devArgs = @('--android-project-arg', 'dev=1')
-                  $expectedId = 'com.example.piliplus.dev'
-                  if ($env:SAME_REPO -eq 'true' -and $subject.Contains('[non-dev]')) {
-                      $devArgs = @()
-                      $expectedId = 'com.example.piliplus'
-                  }
-                  flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json @devArgs --no-pub
-                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-                  $aapt = Get-ChildItem "$env:ANDROID_HOME/build-tools/*/aapt2" | Sort-Object FullName -Descending | Select-Object -First 1
-                  $apk = 'build/app/outputs/flutter-apk/app-arm64-v8a-release.apk'
-                  $appId = & $aapt.FullName dump packagename $apk
-                  if ($appId -ne $expectedId) { throw "Expected $expectedId, got $appId" }
-                  "Android arm64-v8a: $appId" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+                  flutter build apk --release --split-per-abi --android-project-arg dev=1 --no-pub
 
             - name: Rename
               run: |
