@@ -10,9 +10,15 @@ import 'package:PiliPlus/http/browser_ua.dart';
 import 'package:PiliPlus/http/constants.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/services/multi_thread/range_downloader.dart'
-    show ByteRange, CancelToken, CancelledException, RangeDownloader, minChunkBytes;
+    show
+        ByteRange,
+        CancelToken,
+        CancelledException,
+        RangeDownloader,
+        minChunkBytes;
 import 'package:PiliPlus/services/multi_thread/sidx.dart';
 import 'package:PiliPlus/services/multi_thread_proxy.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_audio_timeline.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_scan_scheduler.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_cleanup.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
@@ -32,6 +38,8 @@ class SbAudioSlicePlan extends SbScanWindow {
   final int coreByteOffsetInSlice;
   final int? nextCoreByteOffsetInSlice;
   final double decodeStartSec;
+  // A later core may decode fragment zero again as left context.
+  final bool startsAtTrackHead;
   final bool isFirst;
   final bool isLast;
 
@@ -44,6 +52,7 @@ class SbAudioSlicePlan extends SbScanWindow {
     required this.decodeStartSec,
     required super.keepStartSec,
     required super.keepEndSec,
+    required this.startsAtTrackHead,
     required this.isFirst,
     required this.isLast,
   });
@@ -92,6 +101,7 @@ class SbAudioStreamFetcher {
       _androidChannel.invokeMethod<void>('cancelDecode');
 
   Future<List<SbAudioSlicePlan>> preparePlans({
+    double? videoDurationSec,
     double batchDurationSec = 30.0,
     int overlapFragments = 1,
   }) async {
@@ -124,6 +134,20 @@ class SbAudioStreamFetcher {
 
     _initSegmentBytes = _extractCleanFtypMoov(initBytes) ?? initBytes;
 
+    return buildPlans(
+      segments,
+      videoDurationSec: videoDurationSec,
+      batchDurationSec: batchDurationSec,
+      overlapFragments: overlapFragments,
+    );
+  }
+
+  static List<SbAudioSlicePlan> buildPlans(
+    List<SidxSegment> segments, {
+    double? videoDurationSec,
+    double batchDurationSec = 30.0,
+    int overlapFragments = 1,
+  }) {
     final plans = <SbAudioSlicePlan>[];
     int cursor = 0;
     int planIdx = 0;
@@ -136,6 +160,12 @@ class SbAudioStreamFetcher {
         coreEndIdx++;
       }
 
+      // A tiny standalone tail can consist entirely of decoder padding.
+      final end = segments[coreEndIdx].endTime;
+      if (segments.last.endTime - end < 5 ||
+          (videoDurationSec != null && end >= videoDurationSec)) {
+        coreEndIdx = segments.length - 1;
+      }
       final padStartIdx = math.max(0, coreStartIdx - overlapFragments);
       final padEndIdx = math.min(
         segments.length - 1,
@@ -158,10 +188,9 @@ class SbAudioStreamFetcher {
           coreByteOffsetInSlice: coreOffset,
           nextCoreByteOffsetInSlice: nextCoreOffset,
           decodeStartSec: segments[padStartIdx].startTime,
-          keepStartSec: isFirst ? 0.0 : coreStartSec,
-          keepEndSec: isLast
-              ? segments[coreEndIdx].endTime + 5.0
-              : segments[coreEndIdx].endTime,
+          keepStartSec: coreStartSec,
+          keepEndSec: segments[coreEndIdx].endTime,
+          startsAtTrackHead: padStartIdx == 0,
           isFirst: isFirst,
           isLast: isLast,
         ),
@@ -203,7 +232,13 @@ class SbAudioStreamFetcher {
       }
     }
 
-    final probe = await _fetchDirectRange(directUrl, 0, minChunkBytes - 1, cancelToken, allowEof: true);
+    final probe = await _fetchDirectRange(
+      directUrl,
+      0,
+      minChunkBytes - 1,
+      cancelToken,
+      allowEof: true,
+    );
     final cleanInit = _extractCleanFtypMoov(probe);
     final sidxOffset = _findBoxOffset(probe, 'sidx');
     if (cleanInit != null && sidxOffset != null) {
@@ -262,37 +297,69 @@ class SbAudioStreamFetcher {
     cancelToken.throwIfCancelled();
     if (mediaBytes.isEmpty) return null;
 
-    // 读取各分段边界处 moof/tfdt 的精确媒体时间戳，消除 sidx 整数舍入漂移
     final timescale = _readMoovTimescale(initBytes);
-    final actualDecodeStart =
-        _readMoofTfdtSecAt(mediaBytes, 0, timescale) ?? plan.decodeStartSec;
+    final editOffset = SbAudioTimeline.editOffset(initBytes, timescale);
+    double presentation(int offset, double expected, {bool first = false}) =>
+        SbAudioTimeline.align(
+          _readMoofTfdtSecAt(mediaBytes!, offset, timescale),
+          expected,
+          editOffset,
+          first: first,
+        );
+    final actualDecodeStart = presentation(
+      0,
+      plan.decodeStartSec,
+      first: plan.startsAtTrackHead,
+    );
     final actualKeepStart = plan.isFirst
-        ? 0.0
-        : (_readMoofTfdtSecAt(
-                mediaBytes,
-                plan.coreByteOffsetInSlice,
-                timescale,
-              ) ??
-              plan.keepStartSec);
-    final actualKeepEnd = (!plan.isLast && plan.nextCoreByteOffsetInSlice != null)
-        ? (_readMoofTfdtSecAt(
-                mediaBytes,
-                plan.nextCoreByteOffsetInSlice!,
-                timescale,
-              ) ??
-              plan.keepEndSec)
-        : plan.keepEndSec;
+        ? plan.keepStartSec
+        : presentation(plan.coreByteOffsetInSlice, plan.keepStartSec);
+    final actualKeepEnd = plan.nextCoreByteOffsetInSlice == null
+        ? plan.keepEndSec
+        : presentation(plan.nextCoreByteOffsetInSlice!, plan.keepEndSec);
 
     onDecoding();
     Uint8List? pcmBytes;
     if (Platform.isAndroid) {
-      pcmBytes = await _androidChannel.invokeMethod<Uint8List>(
+      final response = await _androidChannel.invokeMapMethod<String, dynamic>(
         'decodeBytesTo16kMonoPcm',
         {
           'initBytes': initBytes,
           'mediaBytes': mediaBytes,
+          'includeTiming': true,
         },
       );
+      cancelToken.throwIfCancelled();
+      if (response case {
+        'pcm': Uint8List data,
+        'runs': Int64List runs,
+        'firstInputUs': int input,
+      }) {
+        final run = SbAudioTimeline.selectRun(
+          samples: data.length ~/ 2,
+          runs: runs,
+          startsAtTrackHead: plan.startsAtTrackHead,
+          firstInputUs: input,
+          decodeStart: actualDecodeStart,
+          editOffset: editOffset,
+          coreStart: actualKeepStart,
+          coreEnd: actualKeepEnd,
+          first: plan.isFirst,
+          last: plan.isLast,
+        );
+        return SbDecodedAudioSlice(
+          pcmBytes: Uint8List.sublistView(
+            data,
+            run.firstSample * 2,
+            run.endSample * 2,
+          ),
+          numSamples: run.endSample - run.firstSample,
+          decodeStartSec: run.decodeStart,
+          keepStartSec: run.keepStart,
+          keepEndSec: run.keepEnd,
+        );
+      }
+      throw const HttpException('无法确认解码音频连续性');
     } else {
       pcmBytes = await _decodeViaLibmpvFallback(
         initBytes,
@@ -358,9 +425,10 @@ class SbAudioStreamFetcher {
         },
       );
 
-      final pointers = ['loadfile', m4sFile.path]
-          .map((e) => e.toNativeUtf8())
-          .toList();
+      final pointers = [
+        'loadfile',
+        m4sFile.path,
+      ].map((e) => e.toNativeUtf8()).toList();
       final arr = calloc<Pointer<Uint8>>(pointers.length + 1);
       for (int i = 0; i < pointers.length; i++) {
         arr[i] = pointers[i];
@@ -417,13 +485,22 @@ class SbAudioStreamFetcher {
           ..set(HttpHeaders.userAgentHeader, BrowserUa.pc)
           ..set(HttpHeaders.refererHeader, HttpString.baseUrl);
         final resp = await req.close().timeout(const Duration(seconds: 12));
-        final range = RangeDownloader.checkedRange(resp, start, end, allowEof: allowEof);
+        final range = RangeDownloader.checkedRange(
+          resp,
+          start,
+          end,
+          allowEof: allowEof,
+        );
         if (range == null) {
           await resp.listen(null).cancel();
           throw HttpException('音频分片范围不匹配：HTTP ${resp.statusCode}');
         }
         return await RangeDownloader.readBody(
-          resp, range.$1, cancelToken, Stopwatch()..start(), (_) {},
+          resp,
+          range.$1,
+          cancelToken,
+          Stopwatch()..start(),
+          (_) {},
         );
       } on Exception catch (e, stack) {
         cancelToken.throwIfCancelled();
@@ -560,7 +637,8 @@ class SbAudioStreamFetcher {
     int startOffset,
     int? timescale,
   ) {
-    if (timescale == null || timescale <= 0 ||
+    if (timescale == null ||
+        timescale <= 0 ||
         startOffset < 0 ||
         startOffset + 8 > mediaBytes.length) {
       return null;

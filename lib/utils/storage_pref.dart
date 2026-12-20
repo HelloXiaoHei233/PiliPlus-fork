@@ -32,6 +32,7 @@ import 'package:PiliPlus/plugin/pl_player/models/bottom_progress_behavior.dart';
 import 'package:PiliPlus/plugin/pl_player/models/fullscreen_mode.dart';
 import 'package:PiliPlus/plugin/pl_player/models/hwdec_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_types.dart' show SbModelTier;
 import 'package:PiliPlus/utils/device_utils.dart';
 import 'package:PiliPlus/utils/extension/iterable_ext.dart';
 import 'package:PiliPlus/utils/global_data.dart';
@@ -342,8 +343,10 @@ abstract final class Pref {
   static int get sbModelTier =>
       _setting.get(SettingBoxKey.sbModelTier, defaultValue: 0);
 
+  static bool get sbDatabaseOnly => sbModelTier == SbModelTier.database.code;
+
   static int get sbThrottleMode =>
-      _setting.get(SettingBoxKey.sbThrottleMode, defaultValue: 1);
+      _setting.get(SettingBoxKey.sbThrottleMode, defaultValue: 3);
 
   static double get sbSponsorThreshold =>
       _setting.get(SettingBoxKey.sbSponsorThreshold, defaultValue: 0.85);
@@ -356,9 +359,6 @@ abstract final class Pref {
 
   static bool get sbBatteryProtect =>
       _setting.get(SettingBoxKey.sbBatteryProtect, defaultValue: true);
-
-  static String get sbMirrorPrefix =>
-      _setting.get(SettingBoxKey.sbMirrorPrefix, defaultValue: '');
 
   static bool get checkDynamic =>
       _setting.get(SettingBoxKey.checkDynamic, defaultValue: true);

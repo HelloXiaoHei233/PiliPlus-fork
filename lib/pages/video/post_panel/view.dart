@@ -238,14 +238,29 @@ class _PostPanelState extends State<PostPanel>
         children: [
           const SizedBox(width: 16),
           Expanded(child: Text('空降助手', style: theme.textTheme.titleMedium)),
+          Obx(() {
+            final paused = controller.sbScanManuallyPaused;
+            if (controller.sbDatabaseOnly || !controller.canPauseSbScan) {
+              return const SizedBox.shrink();
+            }
+            return IconButton(
+              tooltip: paused ? '恢复扫描' : '暂停至离开视频页',
+              icon: Icon(paused ? Icons.play_arrow : Icons.pause),
+              onPressed: controller.toggleManualSbScanPause,
+            );
+          }),
           Obx(
-            () => IconButton(
-              tooltip: '重新识别',
-              icon: const Icon(Icons.refresh),
-              onPressed: controller.canRescanSbWithAi
-                  ? controller.rescanWithAi
-                  : null,
-            ),
+            () => controller.sbDatabaseOnly
+                ? const SizedBox.shrink()
+                : IconButton(
+                    tooltip: '重新识别',
+                    icon: const Icon(Icons.refresh),
+                    onPressed:
+                        !controller.sbScanManuallyPaused &&
+                            controller.canRescanSbWithAi
+                        ? controller.rescanWithAi
+                        : null,
+                  ),
           ),
           IconButton(
             tooltip: '设置',

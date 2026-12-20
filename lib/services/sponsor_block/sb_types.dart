@@ -16,7 +16,8 @@ enum SbSegmentSource {
   legacy(0, '导入', '导入的标记数据'),
   aiCache(1, '自动识别', '自动识别并保存的标记'),
   manual(2, '手动', '本地手动添加或修改的标记'),
-  aiLive(3, '本次识别', '本次播放识别出的标记');
+  aiLive(3, '本次识别', '本次播放识别出的标记'),
+  aiPartial(4, '部分识别', '未完成扫描中已稳定保存的标记');
 
   final int code;
   final String badge;
@@ -27,29 +28,38 @@ enum SbSegmentSource {
     0 => SbSegmentSource.legacy,
     1 => SbSegmentSource.aiCache,
     2 => SbSegmentSource.manual,
+    4 => SbSegmentSource.aiPartial,
     _ => SbSegmentSource.aiLive,
   };
 }
 
 /// 模型档位
 enum SbModelTier {
-  lite(0, '轻量模型', '内置，体积小、速度快，适合日常使用'),
-  full(1, '完整模型', '体积约 175 MB，识别精度略高，耗电与内存占用更大');
+  lite(0, '内置模型', '速度快，适合日用'),
+  // Compatibility only: never offered as a new selection.
+  legacyFull(1, '旧完整模型', '待处理'),
+  database(2, '关闭 AI 识别', '仅使用本地数据库'),
+  custom(3, '自定义模型', '使用自己提供的模型');
 
   final int code;
   final String title;
   final String subtitle;
   const SbModelTier(this.code, this.title, this.subtitle);
 
-  static SbModelTier fromCode(int code) =>
-      code == 1 ? SbModelTier.full : SbModelTier.lite;
+  static SbModelTier fromCode(int code) => switch (code) {
+    1 => legacyFull,
+    2 => database,
+    3 => custom,
+    _ => lite,
+  };
 }
 
 /// 本地推理速度档位
 enum SbThrottleMode {
   full(0, '全速', '不额外限速，尽快完成识别', 2, 1.0, 0.0),
   balanced(1, '均衡', '平衡识别速度与设备发热', 2, 0.25, 5.0),
-  eco(2, '省电', '单线程低功耗运行，减少资源占用', 1, 0.15, 3.0);
+  eco(2, '省电', '单线程低功耗运行，减少资源占用', 1, 0.15, 3.0),
+  smart(3, '智能', '根据扫描进度自动调节速度', 2, 0.25, 5.0);
 
   final int code;
   final String title;
@@ -57,6 +67,11 @@ enum SbThrottleMode {
   final int intraThreads;
   final double maxDutyCycle;
   final double targetSpeed;
+
+  static const _fullToBalancedLeadSec = 75.0;
+  static const _balancedToFullLeadSec = 45.0;
+  static const _balancedToEcoLeadSec = 210.0;
+  static const _ecoToBalancedLeadSec = 150.0;
 
   const SbThrottleMode(
     this.code,
@@ -70,9 +85,58 @@ enum SbThrottleMode {
   static SbThrottleMode fromCode(int code) => switch (code) {
     0 => SbThrottleMode.full,
     2 => SbThrottleMode.eco,
+    3 => SbThrottleMode.smart,
     _ => SbThrottleMode.balanced,
   };
+
+  static SbThrottleMode smartForLookahead(
+    double seconds,
+    SbThrottleMode current,
+  ) {
+    if (seconds <= _balancedToFullLeadSec) return full;
+    if (seconds >= _balancedToEcoLeadSec) return eco;
+    if (current == full && seconds < _fullToBalancedLeadSec) return full;
+    if (current == eco && seconds > _ecoToBalancedLeadSec) return eco;
+    return balanced;
+  }
 }
+
+class SbPolicy {
+  final double sponsor;
+  final double other;
+  const SbPolicy(this.sponsor, this.other);
+
+  String get key =>
+      's${sponsor.toStringAsFixed(2)}|o${other.toStringAsFixed(2)}';
+  String profile(String model) => '$model|sb-decoder-v2|$key';
+}
+
+/// Only the real right frontier can defer a slowdown. A seek or a closed
+/// segment ends the lock; falling behind always permits an immediate speedup.
+class SbSmartThrottle {
+  SbThrottleMode _speed = SbThrottleMode.full;
+  double? _frontier;
+  void reset() {
+    _frontier = null;
+    _speed = SbThrottleMode.full;
+  }
+
+  void observe(double end, bool open) => _frontier = open ? end : null;
+
+  SbThrottleMode select(double lead, double start, double end) {
+    final edge = _frontier;
+    if (edge != null && (start > edge + 2 || end < edge - 2)) _frontier = null;
+    final next = SbThrottleMode.smartForLookahead(lead, _speed);
+    if (_frontier == null || next.code < _speed.code) _speed = next;
+    if (_frontier != null) _frontier = end;
+    return _speed;
+  }
+}
+
+typedef SbCore = ({int startMs, int endMs});
+
+bool sbInsideCore(int start, int end, SbCore core) =>
+    start >= core.startMs && end <= core.endMs;
 
 /// 本地识别运行状态
 enum SbEnginePhase {
@@ -81,6 +145,8 @@ enum SbEnginePhase {
   loadingModel('正在加载模型'),
   scanning('正在识别片段'),
   paused('已暂停识别'),
+  manualPaused('本次播放已暂停扫描'),
+  databaseOnly('仅本地数据库'),
   completed('识别完成'),
   disabled('未开启自动识别'),
   error('识别出错');

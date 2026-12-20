@@ -76,6 +76,7 @@ class SbResults extends StatelessWidget {
                   ),
                 ),
                 if (controller.hasUnsavedLiveSbSegments &&
+                    !(scanning && st.forceRescan) &&
                     (!Pref.sbAutoSaveHit || !scanning))
                   TextButton.icon(
                     onPressed: resetting
@@ -94,7 +95,15 @@ class SbResults extends StatelessWidget {
               ],
             ),
             for (final item in items)
-              _segment(context, item, identity, resetting),
+              _segment(
+                context,
+                item,
+                identity,
+                resetting ||
+                    (scanning &&
+                        st.forceRescan &&
+                        item.source == SbSegmentSource.aiLive.code),
+              ),
           ],
         ],
       );
@@ -115,7 +124,8 @@ class SbResults extends StatelessWidget {
         ? '番剧'
         : confidence != null &&
               (source == SbSegmentSource.aiLive ||
-                  source == SbSegmentSource.aiCache)
+                  source == SbSegmentSource.aiCache ||
+                  source == SbSegmentSource.aiPartial)
         ? '${source.badge} ${(confidence * 100).round()}%'
         : source.badge;
     final (start, end) = item.segment;

@@ -43,6 +43,65 @@ void main() {
     );
   });
 
+  test(
+    'smart throttle switches with hysteresis instead of boundary flapping',
+    () {
+      expect(
+        SbThrottleMode.smartForLookahead(74, SbThrottleMode.full),
+        SbThrottleMode.full,
+      );
+      expect(
+        SbThrottleMode.smartForLookahead(75, SbThrottleMode.full),
+        SbThrottleMode.balanced,
+      );
+      expect(
+        SbThrottleMode.smartForLookahead(44, SbThrottleMode.balanced),
+        SbThrottleMode.full,
+      );
+      expect(
+        SbThrottleMode.smartForLookahead(60, SbThrottleMode.balanced),
+        SbThrottleMode.balanced,
+      );
+      expect(
+        SbThrottleMode.smartForLookahead(210, SbThrottleMode.balanced),
+        SbThrottleMode.eco,
+      );
+      expect(
+        SbThrottleMode.smartForLookahead(150, SbThrottleMode.eco),
+        SbThrottleMode.balanced,
+      );
+    },
+  );
+
+  test('smart lock follows the actual edge and never delays catch-up', () {
+    const full = SbThrottleMode.full,
+        balanced = SbThrottleMode.balanced,
+        eco = SbThrottleMode.eco;
+    for (final (start, boundary, expected) in [
+      (full, 75, [full, balanced, balanced]),
+      (balanced, 45, [full, full, balanced]),
+      (balanced, 210, [balanced, eco, eco]),
+      (eco, 150, [balanced, balanced, eco]),
+    ]) {
+      expect([
+        for (final d in [-1, 0, 1])
+          SbThrottleMode.smartForLookahead((boundary + d).toDouble(), start),
+      ], expected);
+    }
+    final smart = SbSmartThrottle();
+    smart.observe(45, true);
+    expect(smart.select(80, 45, 75), full);
+    smart.observe(110, false);
+    expect(smart.select(110, 110, 140), balanced);
+    expect(smart.select(240, 140, 170), eco);
+    smart.observe(170, true);
+    expect(smart.select(20, 170, 200), full);
+    smart.observe(2500, true);
+    expect(smart.select(90, 60, 90), balanced);
+    smart.reset();
+    expect(smart.select(250, 90, 120), eco);
+  });
+
   test('an edited AI prediction remains manual through CSV export/import', () {
     const uuid = 'ai-BVx_123-0-90000-120000';
     expect(SbArchiveCodec.importSource('2', 'PiliPlus/manual', uuid), 2);

@@ -26,6 +26,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:synchronized/synchronized.dart';
 
+part 'scan_updates.dart';
+
 mixin BlockConfigMixin {
   int? nativePositionFor(String bvid, int cid) => null;
   SbSeekTarget? initialSeekFor(String bvid, int cid) => null;
@@ -34,8 +36,8 @@ mixin BlockConfigMixin {
 
   late final pgcSkipType = Pref.pgcSkipType;
   late final enablePgcSkip = pgcSkipType != SkipType.disable;
-  late final enableSponsorBlock = Pref.enableSponsorBlock;
-  late final enableBlock = enableSponsorBlock || enablePgcSkip;
+  bool get enableSponsorBlock => Pref.enableSponsorBlock;
+  bool get enableBlock => enableSponsorBlock || enablePgcSkip;
   late var blockColor = Pref.blockColor;
   late var blockLimit = Pref.blockLimit * 1000;
   late var blockSettings = Pref.blockSettings;
@@ -63,6 +65,15 @@ mixin BlockMixin on GetxController {
   final _writes = Lock();
   final _editing = <String, Object>{};
   final _resetting = false.obs;
+  final RxBool _manualScanPaused = false.obs;
+  final _databaseOnly = Pref.sbDatabaseOnly.obs;
+  bool get sbDatabaseOnly => _databaseOnly.value;
+  bool _pausedRescan = false;
+  bool get sbScanManuallyPaused => _manualScanPaused.value;
+  bool get canPauseSbScan =>
+      sbScanManuallyPaused ||
+      sbStatus.phase.isActive ||
+      (sbStatus.phase == SbEnginePhase.paused && !sbStatus.lowBattery);
   final _clearing = false.obs;
   bool get sbResetting => _resetting.value || _clearing.value;
   StreamSubscription<SbDataChange>? _dataSubscription;
@@ -89,6 +100,11 @@ mixin BlockMixin on GetxController {
         !_rawItems.any(_isLive);
     if (key == null || !valid()) return;
     try {
+      final durable = await SbDatabase.instance.querySegments(
+        bvid: _sbBvid!,
+        cid: _sbCid!,
+      );
+      if (!valid() || durable.any(_isAi)) return;
       await SbDatabase.instance.markAiScanComplete(
         bvid: _sbBvid!,
         cid: _sbCid!,
@@ -114,6 +130,22 @@ mixin BlockMixin on GetxController {
   }
 
   SbEngineStatus get sbStatus {
+    if (sbDatabaseOnly && _localStatus.value.phase != SbEnginePhase.error) {
+      return SbEngineStatus(
+        phase: SbEnginePhase.databaseOnly,
+        bvid: _sbBvid,
+        cid: _sbCid,
+      );
+    }
+    if (sbScanManuallyPaused)
+      return SbEngineStatus(
+        phase: SbEnginePhase.manualPaused,
+        bvid: _sbBvid,
+        cid: _sbCid,
+        scannedSec: _localStatus.value.scannedSec,
+        totalSec: _localStatus.value.totalSec,
+        detail: '退出视频页后自动恢复扫描',
+      );
     final st = SbAiEngine.instance.status.value;
     if (SbAiEngine.instance.owns(_sbOwner) &&
         _sbBvid != null &&
@@ -124,6 +156,7 @@ mixin BlockMixin on GetxController {
   }
 
   bool get canRescanSbWithAi =>
+      !sbDatabaseOnly &&
       !sbResetting &&
       sbHasAudioStream.value &&
       Platform.isAndroid &&
@@ -139,7 +172,16 @@ mixin BlockMixin on GetxController {
   static bool _isLive(SegmentItemModel item) =>
       item.source == SbSegmentSource.aiLive.code;
   static bool _isAi(SegmentItemModel item) =>
-      _isLive(item) || item.source == SbSegmentSource.aiCache.code;
+      _isLive(item) ||
+      item.source == SbSegmentSource.aiCache.code ||
+      item.source == SbSegmentSource.aiPartial.code;
+
+  bool get _hasBlockingLocalItems => _rawItems.any(
+    (item) =>
+        item.source == SbSegmentSource.legacy.code ||
+        item.source == SbSegmentSource.manual.code ||
+        item.source == SbSegmentSource.aiCache.code,
+  );
 
   bool _allowedRange(int start, int end, [String? id]) {
     bool matches(int a, int b) => sbRangesOverlap(start, end, a, b);
@@ -193,7 +235,8 @@ mixin BlockMixin on GetxController {
     final hasSegments = sbSegmentListRx.isNotEmpty;
     final hasAudio = sbHasAudioStream.value;
     final st = SbAiEngine.instance.status.value;
-    if (hasSegments) return true;
+    if (isUgc && !blockConfig.enableSponsorBlock) return false;
+    if (hasSegments || sbScanManuallyPaused) return true;
     if (st.bvid == _sbBvid &&
         st.cid == _sbCid &&
         (st.phase.isActive ||
@@ -288,7 +331,7 @@ mixin BlockMixin on GetxController {
               )
               .toList();
           if (additions.isEmpty) return;
-          if (_rawItems.isNotEmpty || _dismissed.isNotEmpty) {
+          if (_hasBlockingLocalItems || _dismissed.isNotEmpty) {
             sbHitLocalDb.value = true;
             _replaceActiveSegments([..._rawItems, ...additions]);
             if (_localStatus.value.phase == SbEnginePhase.hitLocal) {
@@ -301,21 +344,37 @@ mixin BlockMixin on GetxController {
           _scan = Object();
           _completedKey = null;
           SbAiEngine.instance.cancelForVideo(owner);
+          _rawItems.clear();
+          _segmentList.clear();
+          sbSegmentListRx.clear();
+          segmentProgressList.clear();
         }
-        sbHitLocalDb.value = true;
-        final firstSrc = SbSegmentSource.fromCode(
-          response.first.source ?? SbSegmentSource.legacy.code,
+        final hasBlockingRows = response.any(
+          (row) => row.source != SbSegmentSource.aiPartial.code,
         );
-        _localStatus.value = SbEngineStatus(
-          phase: SbEnginePhase.hitLocal,
-          bvid: bvid,
-          cid: cid,
-          detail: '已匹配${firstSrc.badge}标记，共 ${response.length} 段',
-        );
+        sbHitLocalDb.value = hasBlockingRows;
+        if (hasBlockingRows) {
+          final firstSrc = SbSegmentSource.fromCode(
+            response
+                    .firstWhere(
+                      (row) => row.source != SbSegmentSource.aiPartial.code,
+                    )
+                    .source ??
+                SbSegmentSource.legacy.code,
+          );
+          _localStatus.value = SbEngineStatus(
+            phase: SbEnginePhase.hitLocal,
+            bvid: bvid,
+            cid: cid,
+            detail: '已匹配${firstSrc.badge}标记，共 ${response.length} 段',
+          );
+        }
         await handleSBData(response);
       case Error(:final code) when code != 404:
         _localStatus.value = SbEngineStatus(
-          bvid: bvid, cid: cid, phase: SbEnginePhase.error,
+          bvid: bvid,
+          cid: cid,
+          phase: SbEnginePhase.error,
           detail: '本地标记读取失败，请重试',
         );
         result.toast();
@@ -349,7 +408,9 @@ mixin BlockMixin on GetxController {
         !isUgc ||
         isFileSource ||
         !blockConfig.enableSponsorBlock ||
-        !validAudio) {
+        !validAudio ||
+        Pref.sbDatabaseOnly ||
+        sbScanManuallyPaused) {
       return;
     }
 
@@ -361,7 +422,9 @@ mixin BlockMixin on GetxController {
       final st = sbStatus;
       final wasScanningThis = st.bvid == bvid && st.cid == cid && st.running;
       if (!wasScanningThis &&
-          (sbHitLocalDb.value || _localStatus.value.phase == SbEnginePhase.error)) return;
+          (_hasBlockingLocalItems ||
+              _localStatus.value.phase == SbEnginePhase.error))
+        return;
       _triggerAiAnalysis(forceRescan: wasScanningThis && st.forceRescan);
     });
   }
@@ -372,7 +435,11 @@ mixin BlockMixin on GetxController {
     final audioItem = _sbAudioItem;
     final audioUrl = _sbResolvedAudioUrl;
     final owner = _sbOwner;
-    if (!_isCurrent(owner)) return;
+    if (!_isCurrent(owner) ||
+        Pref.sbDatabaseOnly ||
+        sbScanManuallyPaused ||
+        !blockConfig.enableSponsorBlock)
+      return;
     final durMs = timeLength ?? 0;
     if (bvid == null ||
         cid == null ||
@@ -390,112 +457,79 @@ mixin BlockMixin on GetxController {
     _completedKey = null;
     _localStatus.value = const SbEngineStatus();
     unawaited(
-      SbAiEngine.instance.startStreamingAnalysis(
-        owner: owner,
-        keepPrediction: _keepPrediction,
-        bvid: bvid,
-        cid: cid,
-        durationMs: durMs,
-        audioItem: audioItem,
-        resolvedAudioUrl: audioUrl,
-        // A requested start (defaultST) is not native confirmation of a seek.
-        getPlayheadMs: () =>
-            blockConfig.nativePositionFor(bvid, cid) ?? pendingStartMs,
-        initialSeek: blockConfig.initialSeekFor(bvid, cid),
-        seekEvents: blockConfig.seeksFor(bvid, cid),
-        isPlayerDisposed: () =>
-            !_isCurrent(owner) || !_currentScan(scan) || sbResetting,
-        onCompleted: (state) {
-          if (_currentScan(scan) && !sbResetting) _localStatus.value = state;
-        },
-        onAutoSave: (predictions, active) =>
-            _saveFinal(scan, bvid, cid, durMs, predictions, active),
-        onScanComplete: (key) => _writes.synchronized(() async {
-          if (!_currentScan(scan) || sbResetting) return;
-          _completedKey = key;
-          await _recordIfSettled(scan);
-        }),
-        forceRescan: forceRescan,
-        onSegmentsUpdated: (items, isFinal) {
-          if (_currentScan(scan) && !sbResetting) _mergeScanResults(items);
-        },
-      ),
+      SbAiEngine.instance
+          .startStreamingAnalysis(
+            owner: owner,
+            keepPrediction: _keepPrediction,
+            bvid: bvid,
+            cid: cid,
+            durationMs: durMs,
+            audioItem: audioItem,
+            resolvedAudioUrl: audioUrl,
+            // A requested start (defaultST) is not native confirmation of a seek.
+            getPlayheadMs: () =>
+                blockConfig.nativePositionFor(bvid, cid) ?? pendingStartMs,
+            initialSeek: blockConfig.initialSeekFor(bvid, cid),
+            seekEvents: blockConfig.seeksFor(bvid, cid),
+            isPlayerDisposed: () =>
+                !_isCurrent(owner) ||
+                !_currentScan(scan) ||
+                sbResetting ||
+                Pref.sbDatabaseOnly ||
+                !blockConfig.enableSponsorBlock,
+            onCompleted: (state) {
+              if (_currentScan(scan) && !sbResetting)
+                _localStatus.value = state;
+            },
+            forceRescan: forceRescan,
+            onModelFallback: () {
+              if (!_currentScan(scan)) return;
+              unawaited(
+                _writes.synchronized(() async {
+                  await _restoreStored(scan, bvid, cid);
+                  if (_currentScan(scan) && !sbResetting)
+                    _triggerAiAnalysis(forceRescan: forceRescan);
+                }),
+              );
+            },
+            onSegmentsUpdated:
+                (predictions, profile, core, finalPass, current) =>
+                    _receiveScan(
+                      scan: scan,
+                      bvid: bvid,
+                      cid: cid,
+                      durMs: durMs,
+                      forceRescan: forceRescan,
+                      predictions: predictions,
+                      profile: profile,
+                      core: core,
+                      finalPass: finalPass,
+                      current: current,
+                    ),
+          )
+          .whenComplete(() async {
+            if (forceRescan &&
+                _currentScan(scan) &&
+                !sbResetting &&
+                sbStatus.phase != SbEnginePhase.completed) {
+              await _writes.synchronized(() => _restoreStored(scan, bvid, cid));
+            }
+          }),
     );
   }
 
-  Future<void> _saveFinal(
-    Object scan,
-    String bvid,
-    int cid,
-    int durationMs,
-    List<SbPredictedSegment> predictions,
-    bool Function() active,
-  ) => _writes.synchronized(() async {
-    bool valid() => _currentScan(scan) && active() && !sbResetting;
-    if (!valid()) return;
-    final written = await SbDatabase.instance.saveAiSegments(
-      bvid: bvid,
-      cid: cid,
-      durationMs: durationMs,
-      segments: predictions,
-      valid: valid,
-      keep: _keepItem,
-    );
-    if (!valid()) return;
-    _applySaved(written, replace: true);
-  });
-
-  // Keep the latest live predictions, not the snapshot taken before the await.
-  void _applySaved(List<SegmentItemModel> written, {bool replace = false}) {
-    final accepted = written.where(_keepItem).toList();
-    if (accepted.isEmpty) return;
-    final live = _rawItems.where(_isLive).toList();
-    final ids = accepted.map((e) => e.uuid).toSet();
-    _rawItems.removeWhere(
-      (e) =>
-          ids.contains(e.uuid) ||
-          (replace &&
-              e.source == SbSegmentSource.aiCache.code &&
-              !_editing.containsKey(e.uuid)),
-    );
-    _rawItems.addAll(accepted);
-    sbHitLocalDb.value = true;
-    _mergeScanResults(live);
-  }
-
-  void _mergeScanResults(List<SegmentItemModel> items, {bool refreshingRules = false}) {
-    final saved = _rawItems
-        .where((e) => _editing.containsKey(e.uuid) || !_isLive(e))
-        .toList();
-    _replaceActiveSegments([
-      ...saved,
-      for (final item in items)
-        if (_keepItem(item) &&
-            !saved.any(
-              (s) =>
-                  s.uuid == item.uuid ||
-                  (s.source == SbSegmentSource.aiCache.code &&
-                      s.category == item.category &&
-                      s.actionType == item.actionType &&
-                      sbRangesOverlap(
-                        item.segment[0],
-                        item.segment[1],
-                        s.segment[0],
-                        s.segment[1],
-                      )),
-            ))
-          item,
-    ], refreshingRules: refreshingRules);
-  }
-
-  /// Close admission immediately. Settle accepted edits before clearing AI
-  /// records, so an old callback never has to delete a newer job's writes.
+  /// Settle already accepted edits before admitting a new preview.
   Future<void> rescanWithAi() async {
     final bvid = _sbBvid;
     final cid = _sbCid;
-    if (!canRescanSbWithAi || bvid == null || cid == null) return;
+    if (!canRescanSbWithAi ||
+        sbScanManuallyPaused ||
+        bvid == null ||
+        cid == null)
+      return;
     if ((timeLength ?? 0) <= SbAiEngine.minDurationMs ||
-        _sbAudioItem == null || (_sbResolvedAudioUrl?.isEmpty ?? true)) {
+        _sbAudioItem == null ||
+        (_sbResolvedAudioUrl?.isEmpty ?? true)) {
       SmartDialog.showToast('音轨不可用或视频过短，未清除原有记录');
       return;
     }
@@ -507,29 +541,16 @@ mixin BlockMixin on GetxController {
     SbAiEngine.instance.cancelForVideo(owner);
     try {
       await _writes.synchronized(() async {
-        if (!_isCurrent(owner) || !_currentScan(priorScan) || _clearing.value) return;
-        final reset = _scan = Object();
-        bool valid() => _isCurrent(owner) && _currentScan(reset);
+        if (!_isCurrent(owner) || !_currentScan(priorScan) || _clearing.value)
+          return;
+        _scan = Object();
+        _dismissed.clear();
         _completedKey = null;
         _localStatus.value = const SbEngineStatus();
-        await SbDatabase.instance.deleteVideoAiSegments(
-          bvid,
-          cid,
-          valid: valid,
-        );
-        if (!valid()) return;
-        final remaining = await SbDatabase.instance.querySegments(
-          singlePart: confirmedSinglePart(bvid, cid),
-          bvid: bvid,
-          cid: cid,
-        );
-        if (!valid()) return;
-        _dismissed.clear();
-        sbHitLocalDb.value = remaining.isNotEmpty;
-        _replaceActiveSegments(remaining);
+        // Re-open scan admission only after queued edits have settled.
         _resetting.value = false;
-        _triggerAiAnalysis(forceRescan: true);
         SmartDialog.showToast('开始重新识别...');
+        _triggerAiAnalysis(forceRescan: true);
       });
     } on SbWriteSuperseded {
       return;
@@ -540,12 +561,73 @@ mixin BlockMixin on GetxController {
     }
   }
 
+  Future<void> toggleManualSbScanPause() async {
+    if (!_manualScanPaused.value) {
+      if (!canPauseSbScan || _sbBvid == null || _sbCid == null) return;
+      final owner = _sbOwner;
+      final current = sbStatus;
+      _pausedRescan = current.forceRescan;
+      _manualScanPaused.value = true;
+      _binding++;
+      _scan = Object();
+      _completedKey = null;
+      SbAiEngine.instance.pauseForVideo(owner);
+      _localStatus.value = current.copyWith(phase: SbEnginePhase.manualPaused);
+      if (_pausedRescan) {
+        final scan = _scan, bvid = _sbBvid!, cid = _sbCid!;
+        await _writes.synchronized(() => _restoreStored(scan, bvid, cid));
+      }
+      return;
+    }
+
+    final owner = _sbOwner, binding = _binding;
+    final force = _pausedRescan;
+    _pausedRescan = false;
+    _manualScanPaused.value = false;
+    if (_localStatus.value.phase == SbEnginePhase.manualPaused) {
+      _localStatus.value = const SbEngineStatus();
+    }
+    await _sbQueryFuture;
+    await _writes.synchronized(() {
+      if (!_isCurrent(owner) ||
+          binding != _binding ||
+          sbScanManuallyPaused ||
+          !canRescanSbWithAi ||
+          _sbAudioItem == null ||
+          (_sbResolvedAudioUrl?.isEmpty ?? true))
+        return;
+      if (!force &&
+          (_hasBlockingLocalItems ||
+              _localStatus.value.phase == SbEnginePhase.error))
+        return;
+      _triggerAiAnalysis(forceRescan: force);
+    });
+  }
+
   void _onDataChange(SbDataChange change) {
     final owner = _sbOwner;
     final bvid = _sbBvid;
     final cid = _sbCid;
     if (!_isCurrent(owner) || bvid == null || cid == null) return;
     final revision = ++_dataRevision;
+    final modeChanged = change == SbDataChange.recognitionModeChanged;
+    if (modeChanged) {
+      _databaseOnly.value = Pref.sbDatabaseOnly;
+      _pausedRescan = false;
+      _scan = Object();
+      _completedKey = null;
+      _replaceActiveSegments(
+        _rawItems
+            .where(
+              (item) =>
+                  !_isLive(item) &&
+                  item.source != SbSegmentSource.aiPartial.code,
+            )
+            .toList(),
+        refreshingRules: true,
+      );
+      _removeStalePrompts(_segmentList);
+    }
     if (change == SbDataChange.clearing) {
       _clearing.value = true;
       _binding++;
@@ -555,7 +637,9 @@ mixin BlockMixin on GetxController {
       return;
     }
     final cleared =
-        change == SbDataChange.clearedAll || change == SbDataChange.clearedAi;
+        change == SbDataChange.clearedAll ||
+        change == SbDataChange.clearedAi ||
+        change == SbDataChange.thresholdsChanged;
     if (change != SbDataChange.imported) {
       _clearing.value = false;
       _binding++;
@@ -596,7 +680,10 @@ mixin BlockMixin on GetxController {
       final rows = result is Success<List<SegmentItemModel>>
           ? result.response
           : <SegmentItemModel>[];
-      final newHit = rows.isNotEmpty && !sbHitLocalDb.value;
+      final hasBlockingRows = rows.any(
+        (item) => item.source != SbSegmentSource.aiPartial.code,
+      );
+      final newHit = hasBlockingRows && !sbHitLocalDb.value;
       final stopAuto =
           newHit &&
           !sbStatus.forceRescan &&
@@ -611,8 +698,8 @@ mixin BlockMixin on GetxController {
       final live = stopAuto
           ? <SegmentItemModel>[]
           : _rawItems.where(_isLive).toList();
-      sbHitLocalDb.value = rows.isNotEmpty;
-      if (rows.isNotEmpty) {
+      sbHitLocalDb.value = hasBlockingRows;
+      if (hasBlockingRows) {
         _localStatus.value = SbEngineStatus(
           phase: SbEnginePhase.hitLocal,
           bvid: bvid,
@@ -628,6 +715,13 @@ mixin BlockMixin on GetxController {
       _lastBlockPos = null;
       _mergeScanResults(live, refreshingRules: true);
       _removeStalePrompts(_segmentList);
+      if ((change == SbDataChange.thresholdsChanged || modeChanged) &&
+          current() &&
+          !hasBlockingRows &&
+          !sbScanManuallyPaused &&
+          canRescanSbWithAi) {
+        _triggerAiAnalysis(forceRescan: false);
+      }
     });
   }
 
@@ -655,6 +749,10 @@ mixin BlockMixin on GetxController {
 
   void refreshSbRules() {
     if (isClosed || sbPageClosed) return;
+    if (isUgc && !blockConfig.enableSponsorBlock) {
+      resetBlock();
+      return;
+    }
     blockConfig.reloadBlockRules();
     if (_rawItems.isEmpty) return;
     _lastBlockPos = null;
@@ -662,7 +760,10 @@ mixin BlockMixin on GetxController {
     _removeStalePrompts(_segmentList);
   }
 
-  void _replaceActiveSegments(List<SegmentItemModel> list, {bool refreshingRules = false}) {
+  void _replaceActiveSegments(
+    List<SegmentItemModel> list, {
+    bool refreshingRules = false,
+  }) {
     final skipped = sbSegmentListRx.where((s) => s.hasSkipped).toList();
     videoLabel?.value = '';
     _segmentList.clear();
@@ -684,12 +785,21 @@ mixin BlockMixin on GetxController {
       );
     }
     for (final s in sbSegmentListRx) {
-      s.hasSkipped = s.hasSkipped || skipped.any((old) =>
-          (old.uuid.isNotEmpty && old.uuid == s.uuid) ||
-          (old.source == SbSegmentSource.aiLive.code &&
-              old.segmentType == s.segmentType && sbRangesOverlap(
-                old.segment.$1, old.segment.$2, s.segment.$1, s.segment.$2,
-              )));
+      s.hasSkipped =
+          s.hasSkipped ||
+          skipped.any(
+            (old) =>
+                (old.uuid.isNotEmpty && old.uuid == s.uuid) ||
+                ((old.source == SbSegmentSource.aiLive.code ||
+                        old.source == SbSegmentSource.aiPartial.code) &&
+                    old.segmentType == s.segmentType &&
+                    sbRangesOverlap(
+                      old.segment.$1,
+                      old.segment.$2,
+                      s.segment.$1,
+                      s.segment.$2,
+                    )),
+          );
     }
   }
 
@@ -704,6 +814,7 @@ mixin BlockMixin on GetxController {
   }
 
   void _onPosChanged(Duration position) {
+    if (isUgc && !blockConfig.enableSponsorBlock) return;
     final currentPos = position.inSeconds;
     if (currentPos != _lastBlockPos) {
       _lastBlockPos = currentPos;
@@ -744,7 +855,10 @@ mixin BlockMixin on GetxController {
     }
   }
 
-  Future<void> handleSBData(List<SegmentItemModel> list, {bool refreshingRules = false}) async {
+  Future<void> handleSBData(
+    List<SegmentItemModel> list, {
+    bool refreshingRules = false,
+  }) async {
     if (isClosed) return;
 
     if (list.isNotEmpty) {
@@ -769,14 +883,27 @@ mixin BlockMixin on GetxController {
             .toList();
 
         final models = all
-            .where((s) => blockConfig.blockSettings[s.segmentType.index].second != SkipType.disable)
+            .where(
+              (s) =>
+                  blockConfig.blockSettings[s.segmentType.index].second !=
+                  SkipType.disable,
+            )
             .toList();
         sbSegmentListRx.assignAll([...sbSegmentListRx, ...all]..sort());
         // 连续跳过跨度 >= 75% 总时长时，降级为手动跳过提示，防止直接跳至片尾
-        if (isBlock && durationMs >= SegmentModel.minGuardDurationMs && models.isNotEmpty) {
-          final sorted = models.where((s) => !s.segment.isEq &&
-              (s.skipType == SkipType.alwaysSkip || s.skipType == SkipType.skipOnce)).toList()
-            ..sort();
+        if (isBlock &&
+            durationMs >= SegmentModel.minGuardDurationMs &&
+            models.isNotEmpty) {
+          final sorted =
+              models
+                  .where(
+                    (s) =>
+                        !s.segment.isEq &&
+                        (s.skipType == SkipType.alwaysSkip ||
+                            s.skipType == SkipType.skipOnce),
+                  )
+                  .toList()
+                ..sort();
           int i = 0;
           while (i < sorted.length) {
             final first = sorted[i];
@@ -786,14 +913,18 @@ mixin BlockMixin on GetxController {
             int j = i + 1;
             while (j < sorted.length) {
               final nxt = sorted[j];
-              if (nxt.segment.$1 <= chainEnd + const Duration(seconds: 2).inMilliseconds) {
+              if (nxt.segment.$1 <=
+                  chainEnd + const Duration(seconds: 2).inMilliseconds) {
                 chainEnd = math.max(chainEnd, nxt.segment.$2);
                 j++;
               } else {
                 break;
               }
             }
-            if (SegmentModel.needsSkipGuard(chainEnd - chainStart, durationMs)) {
+            if (SegmentModel.needsSkipGuard(
+              chainEnd - chainStart,
+              durationMs,
+            )) {
               for (int k = i; k < j; k++) {
                 sorted[k].skipType = SkipType.skipManually;
               }
@@ -813,7 +944,10 @@ mixin BlockMixin on GetxController {
             }
           }
 
-          if (!refreshingRules && _blockListener == null && autoPlay && player != null) {
+          if (!refreshingRules &&
+              _blockListener == null &&
+              autoPlay &&
+              player != null) {
             final currPos = currPosInMilliseconds;
             if (segmentModel.segment.contains(currPos)) {
               _lastBlockPos = currPos;
@@ -829,7 +963,9 @@ mixin BlockMixin on GetxController {
                         // Settings or a replacement scan may have retired this rule.
                         if (_segmentList.contains(segmentModel) &&
                             !segmentModel.hasSkipped &&
-                            segmentModel.segment.contains(currPosInMilliseconds)) {
+                            segmentModel.segment.contains(
+                              currPosInMilliseconds,
+                            )) {
                           segmentModel.hasSkipped = true;
                           future = onSkip(segmentModel);
                         }
@@ -1012,7 +1148,9 @@ mixin BlockMixin on GetxController {
     final scan = _scan;
     if (bvid == null || cid == null || !_currentScan(scan) || sbResetting)
       return;
-    final raw = segment.source == SbSegmentSource.aiLive.code
+    final raw =
+        segment.source == SbSegmentSource.aiLive.code ||
+            segment.source == SbSegmentSource.aiPartial.code
         ? _findAi(
             segment.uuid,
             segment.segmentType.name,
@@ -1022,6 +1160,7 @@ mixin BlockMixin on GetxController {
           )
         : _rawItems.firstWhereOrNull((e) => e.uuid == segment.uuid);
     if (raw == null || _editing.containsKey(raw.uuid)) return;
+    if (_isLive(raw) && sbStatus.running && sbStatus.forceRescan) return;
     final token = _editing[raw.uuid] = Object();
     _dismissed.add(segment);
     bool valid() => _currentScan(scan) && identical(_editing[raw.uuid], token);
@@ -1048,7 +1187,7 @@ mixin BlockMixin on GetxController {
           if (updated != null) updated,
         ];
         _replaceActiveSegments(kept);
-        sbHitLocalDb.value = kept.any((e) => !_isLive(e));
+        sbHitLocalDb.value = _hasBlockingLocalItems;
         if (kept.isEmpty &&
             _localStatus.value.phase == SbEnginePhase.hitLocal) {
           _localStatus.value = const SbEngineStatus();
@@ -1077,17 +1216,25 @@ mixin BlockMixin on GetxController {
     final scan = _scan;
     if (bvid == null || cid == null || sbResetting || !_currentScan(scan))
       return;
+    if (sbStatus.forceRescan && sbStatus.running) return;
     final live = _rawItems.where(_isLive).where(_keepItem).toList();
     if (live.isEmpty) return;
     await _writes.synchronized(() async {
       bool valid() => _currentScan(scan);
       if (!valid()) return;
       try {
+        final finalKey = _completedKey;
+        final snapshot = finalKey == null
+            ? live
+            : _rawItems.where(_isLive).where(_keepItem).toList();
+        if (snapshot.isEmpty) return;
         final saved = await SbDatabase.instance.persistLiveSegments(
           bvid: bvid,
           cid: cid,
           durationMs: timeLength ?? 0,
-          items: live,
+          items: snapshot,
+          replaceCache: finalKey != null,
+          profile: finalKey,
           valid: valid,
           resolve: (item) => _findAi(
             item.uuid,
@@ -1099,7 +1246,9 @@ mixin BlockMixin on GetxController {
           keep: (item) => _isLive(item) && _keepItem(item),
         );
         if (!valid() || saved.isEmpty) return;
-        _applySaved(saved);
+        final replaced = finalKey != null;
+        if (replaced) _completedKey = null;
+        _applySaved(saved, replace: replaced);
         await _recordIfSettled(scan);
         SmartDialog.showToast('已保存识别结果');
       } on SbWriteSuperseded {
@@ -1134,6 +1283,7 @@ mixin BlockMixin on GetxController {
   }
 
   void resetBlock() {
+    _databaseOnly.value = Pref.sbDatabaseOnly;
     _dataSubscription?.cancel();
     _dataSubscription = null;
     _clearing.value = false;
@@ -1141,6 +1291,7 @@ mixin BlockMixin on GetxController {
     cancelBlockListener();
     if (_sbBvid != null) SbAiEngine.instance.cancelForVideo(_sbOwner);
     _sbOwner = Object();
+    _pausedRescan = false;
     _scan = Object();
     _resetting.value = false;
     _completedKey = null;

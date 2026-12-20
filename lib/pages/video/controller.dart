@@ -1356,10 +1356,8 @@ class VideoDetailController extends GetxController
     vttSubtitlesIndex.value = -1;
     vttSubtitles.clear();
 
-    // sponsor block
-    if (blockConfig.enableBlock) {
-      resetBlock();
-    }
+    // A reused player may have had the assistant disabled since the last P.
+    resetBlock();
 
     // view point
     if (plPlayerController.showViewPoints) {
