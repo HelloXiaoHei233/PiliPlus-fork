@@ -107,10 +107,11 @@ void main() async {
     if (kDebugMode) debugPrint('GStorage init error: $e');
     DeviceUtils.exitApp();
   }
-  SbDatabase.instance
-    ..policy = () => SbPolicy(Pref.sbSponsorThreshold, Pref.sbOtherThreshold)
-    ..databaseOnly = () => Pref.sbDatabaseOnly
-    ..activeModelKey = SbModelManager.instance.selectedKey;
+  final sbDatabase = SbDatabase.instance;
+  sbDatabase.policy = () =>
+      SbPolicy(Pref.sbSponsorThreshold, Pref.sbOtherThreshold);
+  sbDatabase.databaseOnly = () => Pref.sbDatabaseOnly;
+  sbDatabase.activeModelKey = SbModelManager.instance.selectedKey;
   ScaledWidgetsFlutterBinding.instance.scaleFactor = Pref.uiScale;
   await Future.wait([
     _initDownPath(),
