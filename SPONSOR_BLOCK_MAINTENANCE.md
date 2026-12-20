@@ -94,8 +94,10 @@ $tests = Get-ChildItem -LiteralPath test/utils -Filter 'sb_*_test.dart' | ForEac
 flutter analyze
 flutter test --no-pub @tests
 Push-Location android
-try { gradle :app:testReleaseUnitTest --no-daemon } finally { Pop-Location }
+try { gradle :app:testReleaseUnitTest --no-daemon '-Pandroid.onlyEnableUnitTestForTheTestedBuildType=false' } finally { Pop-Location }
 ```
+
+AGP 9 默认只为受测构建类型（本项目为 debug）创建单测任务。上面的参数仅为这次调用开启 release 单测；复现 PR 的 DEV 构建时再加 `-Pdev=1`。
 
 真机优先测：44.1/48 kHz 与 Hi-Res 分片首尾、开头广告、多 P 切换、拖动时暂停、仅数据库模式不加载模型、下载坏包与恢复、断网导出自定义 ZIP 再导入。发现回归时记录 BV/CID、播放点、轨道、模式、版本、实际扫描范围和操作顺序，不记录私有下载地址。
 

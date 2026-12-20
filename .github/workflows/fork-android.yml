@@ -82,7 +82,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           Push-Location android
           try {
-            gradle :app:testReleaseUnitTest --no-daemon
+            # AGP 9 only registers debug unit tests by default. Enable release for this invocation.
+            $testArgs = @('-Pandroid.onlyEnableUnitTestForTheTestedBuildType=false')
+            if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $testArgs += '-Pdev=1' }
+            gradle :app:testReleaseUnitTest --no-daemon @testArgs
             if ($LASTEXITCODE) { throw 'Android unit tests failed' }
           } finally {
             Pop-Location
