@@ -11,6 +11,7 @@ const double senseVoiceChunkSec = 30.0;
 const double senseVoiceOverlapSec = 2.0;
 const double senseVoiceMinTailSec = 6.0;
 const double senseVoiceLfrFrameSec = 0.06;
+const int senseVoiceMaxFrames = 620;
 const int senseVoiceHiddenDim = 512;
 const int posFeatDim = 3;
 const int sponsorV2Hz = 4;
@@ -79,7 +80,13 @@ List<AudioSubChunkPlan> buildOverlappingSubChunkPlan({
     double nxt = math.min(effKeepEnd, cur + chunkSec);
     final rem = effKeepEnd - nxt;
     if (rem > 1e-4 && rem < minTailSec) {
-      nxt = effKeepEnd;
+      // Only merge when the actual padded input fits the encoder.
+      // Otherwise split evenly rather than creating a tiny second chunk.
+      final padded = math.min(decodeEndSec, effKeepEnd + overlapSec) -
+          math.max(decodeStartSec, cur - overlapSec);
+      nxt = padded <= senseVoiceMaxFrames * senseVoiceLfrFrameSec
+          ? effKeepEnd
+          : (cur + effKeepEnd) / 2;
     }
     coreEdges.add((cur, nxt));
     cur = nxt;

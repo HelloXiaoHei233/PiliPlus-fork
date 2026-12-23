@@ -32,7 +32,8 @@ abstract final class MultiThreadProxy {
 
   static HttpServer? _server;
   static Future<void>? _starting;
-  static bool get shareAudio => Platform.isAndroid && Pref.enableSponsorBlock;
+  static bool get shareAudio =>
+      Platform.isAndroid && Pref.enableSponsorBlock && !Pref.sbDatabaseOnly;
   static bool get isRunning => _server != null;
   static final _entries = <String, _Track>{};
   static final _random = Random.secure();

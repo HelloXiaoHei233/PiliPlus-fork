@@ -152,3 +152,6 @@ dist
 test*
 !/test/
 !/test/**
+# Keep native Android DSP regression tests visible to Git.
+!/android/app/src/test/
+!/android/app/src/test/**

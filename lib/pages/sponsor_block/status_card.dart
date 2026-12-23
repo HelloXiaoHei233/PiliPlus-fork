@@ -7,12 +7,16 @@ import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart';
 
 class SbDownloadIndicator extends StatelessWidget {
-  const SbDownloadIndicator({super.key});
+  const SbDownloadIndicator({super.key, this.includeModelUpdate = false});
+
+  final bool includeModelUpdate;
 
   @override
   Widget build(BuildContext context) => Obx(() {
     final manager = SbModelManager.instance;
-    final progress = manager.download.value;
+    final progress =
+        manager.download.value ??
+        (includeModelUpdate ? manager.modelUpdateDownload.value : null);
     if (progress == null) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(top: 12),
@@ -126,76 +130,82 @@ class SbStatusCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Obx(() {
-              final engine = SbAiEngine.instance;
-              final resident = engine.loadedInfo;
-              final current = status.running ? engine.currentInfo : null;
-              final minutes = status.forceRescan ? 0 : Pref.sbLookaheadMinutes;
-              Widget modelName(SbModelInfo? info) => Text(
-                info == null
-                    ? SbModelTier.fromCode(Pref.sbModelTier).title
-                    : info.version == '版本未知'
-                    ? info.title
-                    : '${info.title} · ${info.version}',
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.titleSmall,
-              );
-              Widget modelLine(SbModelInfo? info) {
-                final loaded = info != null && identical(resident, info);
-                return Row(
-                  children: [
-                    Flexible(child: modelName(info)),
-                    const SizedBox(width: 8),
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: loaded
-                            ? cs.secondaryContainer
-                            : cs.surfaceContainerHighest,
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 7,
-                          vertical: 3,
+            if (status.phase != SbEnginePhase.databaseOnly) ...[
+              Obx(() {
+                final engine = SbAiEngine.instance;
+                final resident = engine.loadedInfo;
+                final current = status.running ? engine.currentInfo : null;
+                final minutes = status.forceRescan
+                    ? 0
+                    : Pref.sbLookaheadMinutes;
+                Widget modelName(SbModelInfo? info) => Text(
+                  info == null
+                      ? SbModelTier.fromCode(Pref.sbModelTier).title
+                      : info.version == '版本未知'
+                      ? info.title
+                      : '${info.title} · ${info.version}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleSmall,
+                );
+                Widget modelLine(SbModelInfo? info) {
+                  final loaded = info != null && identical(resident, info);
+                  return Row(
+                    children: [
+                      Flexible(child: modelName(info)),
+                      const SizedBox(width: 8),
+                      DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: loaded
+                              ? cs.secondaryContainer
+                              : cs.surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(6),
                         ),
-                        child: Text(
-                          loaded ? '已加载' : '未加载',
-                          style: theme.textTheme.labelSmall?.copyWith(
-                            color: loaded
-                                ? cs.onSecondaryContainer
-                                : cs.onSurfaceVariant,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 3,
+                          ),
+                          child: Text(
+                            loaded ? '已加载' : '未加载',
+                            style: theme.textTheme.labelSmall?.copyWith(
+                              color: loaded
+                                  ? cs.onSecondaryContainer
+                                  : cs.onSurfaceVariant,
+                            ),
                           ),
                         ),
+                      ),
+                    ],
+                  );
+                }
+
+                final mode = status.throttleTitle(
+                  SbThrottleMode.fromCode(Pref.sbThrottleMode),
+                );
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (current != null)
+                      modelLine(current)
+                    else
+                      FutureBuilder<SbModelInfo>(
+                        future: SbModelManager.instance.selectedInfo(),
+                        builder: (_, snapshot) => modelLine(snapshot.data),
+                      ),
+                    const SizedBox(height: 5),
+                    Text(
+                      '$mode · ${minutes <= 0 ? '完整视频' : '超前 $minutes 分钟'}',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
                       ),
                     ),
                   ],
                 );
-              }
-
-              final mode = SbThrottleMode.fromCode(Pref.sbThrottleMode).title;
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  if (current != null)
-                    modelLine(current)
-                  else
-                    FutureBuilder<SbModelInfo>(
-                      future: SbModelManager.instance.selectedInfo(),
-                      builder: (_, snapshot) => modelLine(snapshot.data),
-                    ),
-                  const SizedBox(height: 5),
-                  Text(
-                    '$mode · ${minutes <= 0 ? '完整视频' : '超前 $minutes 分钟'}',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: cs.onSurfaceVariant,
-                    ),
-                  ),
-                ],
-              );
-            }),
-            const SbDownloadIndicator(),
-            const Divider(height: 26),
+              }),
+              const SbDownloadIndicator(),
+              const Divider(height: 26),
+            ],
             SbScanProgress(status),
             if (source.isNotEmpty) ...[
               const SizedBox(height: 8),

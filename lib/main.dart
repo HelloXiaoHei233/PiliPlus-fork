@@ -16,6 +16,10 @@ import 'package:PiliPlus/services/download/download_service.dart';
 import 'package:PiliPlus/services/logger.dart';
 import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/services/service_locator.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/cache_manager.dart';
 import 'package:PiliPlus/utils/date_utils.dart';
 import 'package:PiliPlus/utils/desktop/calc_window_position.dart';
@@ -104,6 +108,12 @@ void main() async {
     if (kDebugMode) debugPrint('GStorage init error: $e');
     DeviceUtils.exitApp();
   }
+  GStorage.onSbModeChanged = SbAiEngine.syncRecognitionMode;
+  final sbDatabase = SbDatabase.instance;
+  sbDatabase.policy = () =>
+      SbPolicy(Pref.sbSponsorThreshold, Pref.sbOtherThreshold);
+  sbDatabase.databaseOnly = () => Pref.sbDatabaseOnly;
+  sbDatabase.activeModelKey = SbModelManager.instance.selectedKey;
   ScaledWidgetsFlutterBinding.instance.scaleFactor = Pref.uiScale;
   await Future.wait([
     _initDownPath(),

@@ -67,10 +67,29 @@ jobs:
       - name: Build APKs without release credentials
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $extra = @("--dart-define=pili.releaseRepo=$env:GITHUB_REPOSITORY")
           if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $extra = @('--android-project-arg', 'dev=1') }
           flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json @extra --no-pub
           if ($LASTEXITCODE) { throw 'APK build failed' }
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.5.0'
+      - name: Test Android PCM resampling
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Push-Location android
+          try {
+            # AGP 9 only registers debug unit tests by default. Enable release for this invocation.
+            $testArgs = @('-Pandroid.onlyEnableUnitTestForTheTestedBuildType=false')
+            if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $testArgs += '-Pdev=1' }
+            gradle :app:testReleaseUnitTest --no-daemon @testArgs
+            if ($LASTEXITCODE) { throw 'Android unit tests failed' }
+          } finally {
+            Pop-Location
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ github.event_name == 'pull_request' && 'Android-DEV' || 'build-inputs' }}

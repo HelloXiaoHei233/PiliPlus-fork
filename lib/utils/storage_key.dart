@@ -213,8 +213,7 @@ abstract final class SettingBoxKey {
       sbSponsorThreshold = 'sbSponsorThreshold',
       sbOtherThreshold = 'sbOtherThreshold',
       sbLookaheadMinutes = 'sbLookaheadMinutes',
-      sbBatteryProtect = 'sbBatteryProtect',
-      sbMirrorPrefix = 'sbMirrorPrefix';
+      sbBatteryProtect = 'sbBatteryProtect';
 
   static const String enableShowDanmaku = 'enableShowDanmaku',
       enableShowLiveDanmaku = 'enableShowLiveDanmaku',

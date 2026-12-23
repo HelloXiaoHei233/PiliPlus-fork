@@ -58,6 +58,8 @@ class SbResults extends StatelessWidget {
                     ? '检出后将实时显示'
                     : st.phase == SbEnginePhase.completed
                     ? '未检测到有效片段'
+                    : st.phase == SbEnginePhase.databaseOnly
+                    ? '暂无匹配'
                     : '暂无片段',
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodyMedium?.copyWith(
@@ -76,6 +78,7 @@ class SbResults extends StatelessWidget {
                   ),
                 ),
                 if (controller.hasUnsavedLiveSbSegments &&
+                    !(scanning && st.forceRescan) &&
                     (!Pref.sbAutoSaveHit || !scanning))
                   TextButton.icon(
                     onPressed: resetting
@@ -94,7 +97,15 @@ class SbResults extends StatelessWidget {
               ],
             ),
             for (final item in items)
-              _segment(context, item, identity, resetting),
+              _segment(
+                context,
+                item,
+                identity,
+                resetting ||
+                    (scanning &&
+                        st.forceRescan &&
+                        item.source == SbSegmentSource.aiLive.code),
+              ),
           ],
         ],
       );
@@ -115,7 +126,8 @@ class SbResults extends StatelessWidget {
         ? '番剧'
         : confidence != null &&
               (source == SbSegmentSource.aiLive ||
-                  source == SbSegmentSource.aiCache)
+                  source == SbSegmentSource.aiCache ||
+                  source == SbSegmentSource.aiPartial)
         ? '${source.badge} ${(confidence * 100).round()}%'
         : source.badge;
     final (start, end) = item.segment;

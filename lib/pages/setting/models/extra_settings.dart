@@ -72,7 +72,7 @@ List<SettingsModel> get extraSettings => [
       defaultVal: false,
       setKey: SettingBoxKey.enableSponsorBlock,
       onChanged: (value) async {
-        if (value && Platform.isAndroid) await MultiThreadProxy.start();
+        if (value && MultiThreadProxy.shareAudio) await MultiThreadProxy.start();
       },
       onTap: (context) => Get.toNamed('/sponsorBlock'),
     ),

@@ -15,6 +15,7 @@ import 'package:sqflite/sqflite.dart';
 class SbImportSummary {
   final int importedCount;
   final int skippedCount;
+  final int keptLocalCount;
   final int restoredScans;
   final int legacyCount;
   final int aiCount;
@@ -23,6 +24,7 @@ class SbImportSummary {
   const SbImportSummary({
     required this.importedCount,
     required this.skippedCount,
+    this.keptLocalCount = 0,
     this.restoredScans = 0,
     required this.legacyCount,
     required this.aiCount,
@@ -38,13 +40,19 @@ class SbPartialImport implements Exception {
 
 class _ImportProgress {
   final counts = [0, 0, 0];
+  void add(int source, int n) {
+    counts[source == 4 ? 1 : source] += n;
+  }
+
   int skipped = 0;
+  int keptLocal = 0;
   int scans = 0;
   int get imported => counts[0] + counts[1] + counts[2];
 
   SbImportSummary get summary => SbImportSummary(
     importedCount: imported,
     skippedCount: skipped,
+    keptLocalCount: keptLocal,
     restoredScans: scans,
     legacyCount: counts[0],
     aiCount: counts[1],
@@ -67,6 +75,8 @@ abstract final class SbArchiveCodec {
       '0' || 'legacy' => SbSegmentSource.legacy,
       '1' || 'ai' || 'aicache' || 'local-onnx' => SbSegmentSource.aiCache,
       '2' || 'manual' => SbSegmentSource.manual,
+      '3' || 'ailive' => SbSegmentSource.aiLive,
+      '4' || 'aipartial' => SbSegmentSource.aiPartial,
       _ => null,
     };
     if (explicit != null) return explicit.code;
@@ -83,34 +93,82 @@ abstract final class SbArchiveCodec {
   static const _baseColumns =
       'uuid,bvid,cid,start_ms,end_ms,category,action_type,duration_ms,'
       'votes,source,confidence,created_at';
-  static const _columns = '$_baseColumns,origin_cid';
-  // 0..2 are the only persisted sources. Equal priority restores a backup;
-  // an old in-memory marker (3) must not outrank a manual edit.
-  static const _mergeRow =
+  static const _columns = '$_baseColumns,origin_cid,policy_key';
+  // Persistent precedence is independent of enum codes and display order.
+  static String _rank(String field) =>
+      'CASE $field WHEN 2 THEN 3 WHEN 1 THEN 2 WHEN 0 THEN 1 WHEN 4 THEN 0 ELSE -1 END';
+  static const _batchSize = 4000;
+  static final _rowColumns = _baseColumns.split(',');
+  static final _mergeRow =
       '''
     INSERT OR REPLACE INTO segments ($_columns)
-    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,COALESCE(?, (
-      SELECT origin_cid FROM segments WHERE uuid = ? AND bvid = ? AND cid = ?
-      AND source = 2 AND ? = 2
-    )) WHERE NOT EXISTS (
-      SELECT 1 FROM segments WHERE uuid = ? AND source BETWEEN 0 AND 2 AND source > ?
+    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,NULL,? WHERE NOT EXISTS (
+      SELECT 1 FROM segments WHERE uuid = ? AND (
+        ${_rank('source')} > ${_rank('?')}
+        OR (? = 1 AND source=1 AND (policy_key IS NULL OR policy_key=?))
+      )
     )
   ''';
-  static String _mergeTable(bool hasOrigin) {
-    final origin = hasOrigin
-        ? 'CASE WHEN incoming.source = 2 AND incoming.cid > 0 AND incoming.origin_cid > 0 '
-              'AND incoming.origin_cid != incoming.cid THEN incoming.origin_cid END'
-        : 'NULL';
+
+  // A manual edit keeps its UUID and created_at, so timestamps cannot
+  // resolve two different edits. Only enrich a matching row, never replace
+  // its local metadata with an older or rounded copy from the backup.
+  static const _mergeManual =
+      '''
+    INSERT OR REPLACE INTO segments ($_columns)
+    SELECT i.uuid,i.bvid,i.cid,i.start_ms,i.end_ms,i.category,i.action_type,
+      CASE WHEN m.duration_ms>0 THEN m.duration_ms ELSE i.duration_ms END,
+      COALESCE(m.votes,i.votes),2,COALESCE(m.confidence,i.confidence),
+      CASE WHEN m.created_at>0 THEN m.created_at ELSE i.created_at END,
+      COALESCE(m.origin_cid,i.origin_cid),NULL
+    FROM (SELECT ? AS uuid,? AS bvid,? AS cid,? AS start_ms,? AS end_ms,
+      ? AS category,? AS action_type,? AS duration_ms,? AS votes,
+      ? AS confidence,? AS created_at,? AS origin_cid) AS i
+    LEFT JOIN segments AS m ON m.uuid=i.uuid AND m.source=2
+    WHERE m.uuid IS NULL OR (
+      (CASE WHEN substr(trim(m.bvid),1,2)='bv' THEN 'BV'||substr(trim(m.bvid),3)
+        ELSE trim(m.bvid) END)=i.bvid AND m.cid=i.cid AND m.start_ms=i.start_ms AND
+      m.end_ms=i.end_ms AND m.category=i.category AND m.action_type=i.action_type
+    )
+  ''';
+
+  static void _queueManual(Batch batch, Map<String, Object?> row) {
+    final cid = row['cid'] as int;
+    final origin = row['origin_cid'];
+    batch.rawUpdate(_mergeManual, [
+      row['uuid'],
+      SbDatabase.normalizeBvid(row['bvid'] as String),
+      cid,
+      row['start_ms'],
+      row['end_ms'],
+      row['category'],
+      row['action_type'],
+      row['duration_ms'] ?? 0,
+      row['votes'] ?? 1,
+      row['confidence'],
+      row['created_at'] ?? 0,
+      cid > 0 && origin is int && origin > 0 && origin != cid ? origin : null,
+    ]);
+  }
+
+  // Keep the existing set-based path for the large community/AI tables.
+  static String _mergeTable(bool hasPolicy) {
+    final partial = hasPolicy ? 'incoming.policy_key' : 'NULL';
+    final inactive =
+        'incoming.source=1 AND origin_key IS NOT NULL '
+        "AND NULLIF($partial,'') IS NOT NULL AND $partial != origin_key";
     return '''
     INSERT OR REPLACE INTO segments ($_columns)
-    SELECT $_baseColumns, COALESCE($origin, (
-      SELECT origin_cid FROM segments AS prior WHERE prior.uuid = incoming.uuid
-      AND prior.bvid = incoming.bvid AND prior.cid = incoming.cid
-      AND prior.source = 2 AND incoming.source = 2
-    )) FROM ext_db.segments AS incoming
+    SELECT $_baseColumns, NULL, CASE WHEN $inactive THEN $partial
+             WHEN incoming.source=1 THEN receiver_key
+             WHEN incoming.source=4 THEN $partial END
+    FROM ext_db.segments AS incoming
+    CROSS JOIN (SELECT ? AS origin_key, ? AS receiver_key)
     WHERE incoming.source = ? AND NOT EXISTS (
       SELECT 1 FROM segments AS local WHERE local.uuid = incoming.uuid
-        AND local.source BETWEEN 0 AND 2 AND local.source > incoming.source
+        AND (${_rank('local.source')} > ${_rank('incoming.source')}
+          OR ($inactive AND local.source=1 AND
+             (local.policy_key IS NULL OR local.policy_key=receiver_key)))
     )
   ''';
   }
@@ -323,6 +381,67 @@ abstract final class SbArchiveCodec {
     }
   }
 
+  // Legacy snapshots can lack a UUID constraint. Run manual rows in order
+  // against the live transaction so even duplicates in one batch see the
+  // first edit. No per-row round trips and no new SQLite syntax required.
+  static Future<(int, int)> _mergeSnapshotManual(
+    Transaction txn, {
+    required bool hasOrigin,
+  }) async {
+    final columns = hasOrigin ? '$_baseColumns,origin_cid' : _baseColumns;
+    final cursor = await txn.rawQueryCursor(
+      'SELECT $columns FROM ext_db.segments WHERE source=2',
+      null,
+      bufferSize: _batchSize,
+    );
+    var merged = 0, conflicts = 0;
+    var batch = txn.batch();
+    Future<void> flush() async {
+      if (batch.length == 0) return;
+      final writes = await batch.commit();
+      for (final n in writes) {
+        if (n == 0) {
+          conflicts++;
+        } else {
+          merged++;
+        }
+      }
+      batch = txn.batch();
+    }
+
+    try {
+      while (await cursor.moveNext()) {
+        final row = cursor.current;
+        if (row
+            case {
+              'uuid': String id,
+              'bvid': String bv,
+              'cid': int cid,
+              'start_ms': int start,
+              'end_ms': int end,
+              'category': int cat,
+              'action_type': int action,
+            }
+            when id.trim().isNotEmpty &&
+                bv.trim().isNotEmpty &&
+                cid >= 0 &&
+                start >= 0 &&
+                end >= start &&
+                cat >= 0 &&
+                cat < SegmentType.values.length &&
+                action >= 0 &&
+                action < ActionType.values.length) {
+          _queueManual(batch, row);
+          if (batch.length >= _batchSize) await flush();
+        }
+      }
+      await flush();
+      return (merged, conflicts);
+    } finally {
+      await cursor.close();
+    }
+  }
+
   static Future<void> _importSqliteFile(
     File sqliteFile,
     _ImportProgress progress, {
@@ -339,11 +458,36 @@ abstract final class SbArchiveCodec {
             ) ??
             0;
         final schema = await txn.rawQuery('PRAGMA ext_db.table_info(segments)');
-        final merge = _mergeTable(schema.any((r) => r['name'] == 'origin_cid'));
-        final counts = <int>[];
-        for (final source in [0, 1, 2]) {
-          counts.add(await txn.rawUpdate(merge, [source]));
+        bool has(String col) => schema.any((r) => r['name'] == col);
+        final merge = _mergeTable(has('policy_key'));
+        String? originKey;
+        if (has('policy_key') &&
+            (await txn.rawQuery(
+              "SELECT 1 FROM ext_db.sqlite_master WHERE type='table' AND name='sb_policy_meta'",
+            )).isNotEmpty) {
+          final rows = await txn.rawQuery(
+            'SELECT active_policy_key FROM ext_db.sb_policy_meta WHERE id=1',
+          );
+          final key = rows.firstOrNull?['active_policy_key'];
+          if (key is! String || !_thresholdKey.hasMatch(key)) {
+            throw const FormatException('备份中的识别阈值无效');
+          }
+          originKey = key;
         }
+        final current = SbDatabase.instance.policy().key;
+        final counts = <int, int>{};
+        for (final source in [4, 0, 1]) {
+          counts[source] = await txn.rawUpdate(merge, [
+            originKey,
+            current,
+            source,
+          ]);
+        }
+        final (manual, conflicts) = await _mergeSnapshotManual(
+          txn,
+          hasOrigin: has('origin_cid'),
+        );
+        counts[SbSegmentSource.manual.code] = manual;
         final scanSchema = await txn.rawQuery(
           'PRAGMA ext_db.table_info(scan_state)',
         );
@@ -359,10 +503,11 @@ abstract final class SbArchiveCodec {
               )
           """);
         }
-        return (counts, total, scans);
+        return (counts, total, scans, conflicts);
       });
-      progress.counts.setAll(0, result.$1);
-      progress.skipped = result.$2 - progress.imported;
+      result.$1.forEach(progress.add);
+      progress.keptLocal = result.$4;
+      progress.skipped = result.$2 - progress.imported - progress.keptLocal;
       progress.scans = result.$3;
       if (progress.imported > 0 || progress.scans > 0)
         SbDatabase.instance.notifyImport();
@@ -370,6 +515,9 @@ abstract final class SbArchiveCodec {
       await db.execute('DETACH DATABASE ext_db');
     }
   }
+
+  static final _thresholdKey = RegExp(r'^s[01]\.[0-9]{2}\|o[01]\.[0-9]{2}$');
+  static const _inactive = 'inactive-v2';
 
   static Future<void> _importCsvFile(
     File csvFile,
@@ -385,8 +533,6 @@ abstract final class SbArchiveCodec {
 
     Map<String, int>? colIdx;
 
-    const batchSize = 4000;
-    final columns = _columns.split(',');
     var pending = <Map<String, Object?>>[];
 
     Future<void> flushPending() async {
@@ -395,15 +541,20 @@ abstract final class SbArchiveCodec {
       pending = <Map<String, Object?>>[];
       final writes = await db.transaction((txn) async {
         final batch = txn.batch();
+        final current = SbDatabase.instance.policy().key;
         for (final row in toCommit) {
+          if (row['source'] == SbSegmentSource.manual.code) {
+            _queueManual(batch, row);
+            continue;
+          }
+          final inactive = row['source'] == 1 && row['policy_key'] != null;
           batch.rawUpdate(_mergeRow, [
-            for (final name in columns) row[name],
-            row['uuid'],
-            row['bvid'],
-            row['cid'],
-            row['source'],
+            for (final name in _rowColumns) row[name],
+            row['source'] == 1 && !inactive ? current : row['policy_key'],
             row['uuid'],
             row['source'],
+            inactive ? 1 : 0,
+            current,
           ]);
         }
         return batch.commit();
@@ -412,9 +563,13 @@ abstract final class SbArchiveCodec {
       var changed = false;
       for (var i = 0; i < writes.length; i++) {
         if (writes[i] == 0) {
-          progress.skipped++;
+          if (toCommit[i]['source'] == SbSegmentSource.manual.code) {
+            progress.keptLocal++;
+          } else {
+            progress.skipped++;
+          }
         } else {
-          progress.counts[toCommit[i]['source'] as int]++;
+          progress.add(toCommit[i]['source'] as int, 1);
           changed = true;
         }
       }
@@ -515,10 +670,20 @@ abstract final class SbArchiveCodec {
           ? rawUuid
           : 'csv-$bvid-$cid-$catIdx-$startMs-$endMs';
 
-      final src =
-          forcedSource ??
-          importSource(fieldAt('source'), fieldAt('userAgent'), uuid);
-
+      final explicit = fieldAt('source').trim();
+      final src = explicit.isEmpty && forcedSource != null
+          ? forcedSource
+          : importSource(explicit, fieldAt('userAgent'), uuid);
+      if (src == SbSegmentSource.aiLive.code) {
+        progress.skipped++;
+        continue;
+      }
+      // Only a versioned state, not a generic policy_key, conveys inactivity.
+      final inactive = src == 1 && fieldAt('piliplus_ai_state') == _inactive;
+      final key = fieldAt('policy_key').trim();
+      if (inactive && !_thresholdKey.hasMatch(key)) {
+        throw const FormatException('停用的识别标记缺少有效阈值');
+      }
       final origin = int.tryParse(fieldAt('origin_cid').trim());
       final conf = double.tryParse(fieldAt('confidence'));
       final createdAt =
@@ -528,12 +693,7 @@ abstract final class SbArchiveCodec {
         'uuid': uuid,
         'bvid': bvid,
         'cid': cid,
-        if (src == SbSegmentSource.manual.code &&
-            cid > 0 &&
-            origin != null &&
-            origin > 0 &&
-            origin != cid)
-          'origin_cid': origin,
+        if (src == SbSegmentSource.manual.code) 'origin_cid': origin,
         'start_ms': startMs,
         'end_ms': endMs,
         'category': catIdx,
@@ -541,10 +701,11 @@ abstract final class SbArchiveCodec {
         'duration_ms': durMs,
         'votes': votes,
         'source': src,
+        if (src == 4 || inactive) 'policy_key': key,
         'confidence': conf,
         'created_at': createdAt,
       });
-      if (pending.length >= batchSize) {
+      if (pending.length >= _batchSize) {
         await flushPending();
       }
     }
@@ -557,6 +718,7 @@ abstract final class SbArchiveCodec {
   static Future<File> exportHybridZip({
     required bool includeLegacy,
     bool includeScans = true,
+    bool share = false,
     void Function(int exported, String stage)? onProgress,
   }) async {
     final db = await SbDatabase.instance.database;
@@ -584,7 +746,10 @@ abstract final class SbArchiveCodec {
       // The completion rows must describe exactly the same database snapshot
       // as the markers. Do not retain a read lock while compressing the ZIP.
       final (scanCount, exported) = await db.transaction((txn) async {
-        final scanCount = includeScans ? await _exportScans(txn, scans) : 0;
+        final current = SbDatabase.instance.policy().key;
+        final scanCount = includeScans && !share
+            ? await _exportScans(txn, scans)
+            : 0;
         final sink = File(csvPath).openWrite();
         try {
           // 保留原生 sponsorTimes.csv 列顺序；借用证据随手动项一同备份。
@@ -592,18 +757,24 @@ abstract final class SbArchiveCodec {
             'videoID,startTime,endTime,votes,locked,incorrectVotes,UUID,userID,'
             'timeSubmitted,views,category,actionType,service,videoDuration,hidden,'
             'reputation,shadowHidden,hashedVideoID,userAgent,description,ytbID,'
-            'ytbSegmentUUID,portUUID,cid,source,confidence,origin_cid',
+            'ytbSegmentUUID,portUUID,cid,source,confidence,origin_cid,policy_key,piliplus_ai_state',
           );
 
           const pageSize = 10000;
           int offset = 0;
           int exported = 0;
-          final whereClause = includeLegacy ? null : 'source != 0';
+          final whereClause = [
+            'source IN (0,1,2,4)',
+            if (!includeLegacy) 'source != 0',
+            if (share) 'source != 4',
+            if (share) '(source != 1 OR policy_key IS NULL OR policy_key = ?)',
+          ].join(' AND ');
 
           while (true) {
             final rows = await txn.query(
               'segments',
               where: whereClause,
+              whereArgs: share ? [current] : null,
               orderBy: 'rowid ASC',
               limit: pageSize,
               offset: offset,
@@ -635,6 +806,14 @@ abstract final class SbArchiveCodec {
               final cid = (r['cid'] as int?) ?? 0;
               final origin = r['origin_cid'] ?? '';
               final src = (r['source'] as int?) ?? 0;
+              final key = r['policy_key'] as String?;
+              final inactive = src == 1 && key != null && key != current;
+              final profile = src == 4 || inactive ? _escapeCsv(key ?? '') : '';
+              final state = src != 1
+                  ? ''
+                  : inactive
+                  ? _inactive
+                  : 'active-v2';
               final conf = (r['confidence'] as num?)?.toStringAsFixed(4) ?? '';
               final ua = src == SbSegmentSource.aiCache.code
                   ? 'SponsorSkipperNet/local-onnx'
@@ -644,7 +823,7 @@ abstract final class SbArchiveCodec {
 
               sb.writeln(
                 '$bvid,$startSec,$endSec,$votes,0,0,$uuid,,$createdAt,0,'
-                '$catName,$actName,YouTube,$durSec,0,0,0,,$ua,"",,,,$cid,$src,$conf,$origin',
+                '$catName,$actName,YouTube,$durSec,0,0,0,,$ua,"",,,,$cid,$src,$conf,$origin,$profile,$state',
               );
               exported++;
             }
@@ -665,7 +844,7 @@ abstract final class SbArchiveCodec {
       final metaPath = path.join(workDir.path, 'metadata.json');
       await File(metaPath).writeAsString(
         const JsonEncoder.withIndent('  ').convert({
-          'format': 'piliplus-sponsorblock-hybrid-v1',
+          'format': 'piliplus-sponsorblock-hybrid-v2',
           'exportedAt': DateTime.now().toIso8601String(),
           'includeLegacy': includeLegacy,
           'exportedSegments': exported,

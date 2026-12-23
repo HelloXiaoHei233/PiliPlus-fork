@@ -16,7 +16,6 @@ import java.nio.ByteOrder
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
-import kotlin.math.max
 import kotlin.math.min
 
 /**
@@ -52,6 +51,7 @@ object SbAudioDecoderChannel {
                     }
                     "decodeBytesTo16kMonoPcm" -> {
                         val generation = decodeGeneration.get()
+                        val timed = call.argument<Boolean>("includeTiming") == true
                         val initBytes = call.argument<ByteArray>("initBytes") ?: ByteArray(0)
                         val mediaBytes = call.argument<ByteArray>("mediaBytes")
                         if (mediaBytes == null || mediaBytes.isEmpty()) {
@@ -61,8 +61,11 @@ object SbAudioDecoderChannel {
                         executor.execute {
                             try {
                                 checkActive(generation)
-                                val pcmBytes = decodeBytesTo16kMonoS16Le(initBytes, mediaBytes, generation)
-                                mainHandler.post { result.success(pcmBytes) }
+                                val timeline = if (timed) SbPcmTimeline(TARGET_SAMPLE_RATE) else null
+                                val pcm = decodeBytesTo16kMonoS16Le(initBytes, mediaBytes, generation, timeline)
+                                val reply = timeline?.result(pcm) ?: pcm
+                                checkActive(generation)
+                                mainHandler.post { result.success(reply) }
                             } catch (t: Throwable) {
                                 mainHandler.post {
                                     result.error("DECODE_FAILED", t.message ?: t.toString(), null)
@@ -111,6 +114,7 @@ object SbAudioDecoderChannel {
         initBytes: ByteArray,
         mediaBytes: ByteArray,
         generation: Int,
+        timeline: SbPcmTimeline?,
     ): ByteArray {
         val extractor = MediaExtractor()
         val dataSource = ConcatMediaDataSource(initBytes, mediaBytes)
@@ -149,12 +153,13 @@ object SbAudioDecoderChannel {
             val estCapacity = (mediaBytes.size * 3).coerceIn(65536, 3 * 1024 * 1024)
             val pcmOut = ByteArrayOutputStream(estCapacity)
             val bufferInfo = MediaCodec.BufferInfo()
+            val clock = timeline ?: SbPcmTimeline(TARGET_SAMPLE_RATE)
             var sawInputEOS = false
             var sawOutputEOS = false
 
-            var srcPos = 0.0
-            var prevMonoSample = 0f
-            var hasPrevSample = false
+            var activeSampleRate: Int? = null
+            var resampler: SbPcmResampler? = null
+            var emittedSamples = 0L
             val outByteBuf = ByteBuffer.allocate(16384).order(ByteOrder.LITTLE_ENDIAN)
 
             fun flushOutBuf() {
@@ -162,6 +167,13 @@ object SbAudioDecoderChannel {
                     pcmOut.write(outByteBuf.array(), 0, outByteBuf.position())
                     outByteBuf.clear()
                 }
+            }
+
+            fun writeSample(sample: Float) {
+                if ((emittedSamples and 0x0fffL) == 0L) checkActive(generation)
+                if (outByteBuf.remaining() < 2) flushOutBuf()
+                outByteBuf.putShort(floatToS16(sample))
+                emittedSamples++
             }
 
             while (!sawOutputEOS) {
@@ -181,7 +193,7 @@ object SbAudioDecoderChannel {
                             )
                             sawInputEOS = true
                         } else {
-                            val pts = max(0L, extractor.sampleTime)
+                            val pts = clock.input(extractor.sampleTime)
                             codec.queueInputBuffer(inIdx, 0, sampleSize, pts, 0)
                             extractor.advance()
                         }
@@ -193,7 +205,11 @@ object SbAudioDecoderChannel {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                         val outFmt = codec.outputFormat
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                            srcSampleRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            val outputRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                            require(activeSampleRate == null || activeSampleRate == outputRate) {
+                                "PCM sample rate changed during decode"
+                            }
+                            srcSampleRate = outputRate
                         }
                         if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                             srcChannels = outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
@@ -221,35 +237,22 @@ object SbAudioDecoderChannel {
                             )
                             val nFrames = monoFrames.size
                             if (nFrames > 0) {
+                                val previousRate = activeSampleRate
+                                require(previousRate == null || previousRate == srcSampleRate) {
+                                    "PCM sample rate changed during decode"
+                                }
+                                activeSampleRate = srcSampleRate
+                                timeline?.output(bufferInfo.presentationTimeUs, nFrames, srcSampleRate)
                                 if (srcSampleRate == TARGET_SAMPLE_RATE) {
-                                    for (i in 0 until nFrames) {
-                                        if (outByteBuf.remaining() < 2) flushOutBuf()
-                                        outByteBuf.putShort(floatToS16(monoFrames[i]))
+                                    require(resampler == null) {
+                                        "PCM sample rate changed during decode"
                                     }
+                                    for (sample in monoFrames) writeSample(sample)
                                 } else {
-                                    val step = srcSampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
-                                    if (!hasPrevSample) {
-                                        prevMonoSample = monoFrames[0]
-                                        hasPrevSample = true
-                                        srcPos = 0.0
-                                    }
-                                    while (srcPos < nFrames - 1) {
-                                        val s: Float = if (srcPos < 0.0) {
-                                            val frac = (srcPos + 1.0).toFloat().coerceIn(0f, 1f)
-                                            prevMonoSample + frac * (monoFrames[0] - prevMonoSample)
-                                        } else {
-                                            val idx = srcPos.toInt()
-                                            val frac = (srcPos - idx).toFloat()
-                                            val a = monoFrames[idx]
-                                            val b = monoFrames[min(nFrames - 1, idx + 1)]
-                                            a + frac * (b - a)
-                                        }
-                                        if (outByteBuf.remaining() < 2) flushOutBuf()
-                                        outByteBuf.putShort(floatToS16(s))
-                                        srcPos += step
-                                    }
-                                    prevMonoSample = monoFrames[nFrames - 1]
-                                    srcPos -= nFrames.toDouble()
+                                    val filter = resampler
+                                        ?: SbPcmResampler(srcSampleRate, TARGET_SAMPLE_RATE)
+                                            .also { resampler = it }
+                                    filter.process(monoFrames, ::writeSample)
                                 }
                             }
                         }
@@ -257,6 +260,7 @@ object SbAudioDecoderChannel {
                     }
                 }
             }
+            resampler?.finish(::writeSample)
             flushOutBuf()
             return pcmOut.toByteArray()
         } finally {

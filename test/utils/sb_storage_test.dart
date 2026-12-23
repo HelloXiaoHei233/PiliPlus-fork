@@ -248,4 +248,570 @@ void main() {
       expect((await query(bv)).single.source, SbSegmentSource.manual.code);
     },
   );
+
+  test(
+    'partial AI snapshots survive until a complete result replaces them',
+    () async {
+      const bv = 'BVpartial';
+      SbPredictedSegment segment(double start, double end) =>
+          SbPredictedSegment(
+            category: SegmentType.sponsor,
+            startSec: start,
+            endSec: end,
+            confidence: 0.9,
+          );
+
+      await store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        segments: [segment(10, 20)],
+      );
+      final partial = await store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        segments: [segment(40, 50)],
+        partial: true,
+      );
+      expect(partial.single.source, SbSegmentSource.aiPartial.code);
+      await store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        segments: [segment(100, 110)],
+        partial: true,
+      );
+      final partialRows = (await query(bv))
+          .where((item) => item.source == SbSegmentSource.aiPartial.code)
+          .toList();
+      expect(
+        partialRows.map((item) => item.segment[0]),
+        containsAll([40000, 100000]),
+      );
+      expect(
+        (await query(bv)).map((item) => item.source),
+        containsAll([
+          SbSegmentSource.aiCache.code,
+          SbSegmentSource.aiPartial.code,
+        ]),
+      );
+      expect(
+        await store.isAiScanComplete(
+          bvid: bv,
+          cid: 600,
+          modelKey: 'profile-v1',
+        ),
+        isFalse,
+      );
+
+      await store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        segments: const [],
+      );
+      expect(await query(bv), isEmpty);
+    },
+  );
+
+  const hit = SbPredictedSegment(
+    category: SegmentType.sponsor,
+    startSec: 10,
+    endSec: 20,
+    confidence: 0.9,
+  );
+  test(
+    'older ZIP and SQLite cannot revert an edited manual category',
+    () async {
+      const bv = 'BVkeepManual';
+      final item = (await store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        segments: [hit],
+      )).single;
+      await store.updateSegmentCategory(item.uuid, SegmentType.sponsor);
+      final old = (await query(bv)).single;
+      final zip = await SbArchiveCodec.exportHybridZip(includeLegacy: false);
+      final snapshot = File('${sandbox.path}/before-edit.db');
+      await db.execute('VACUUM INTO ?', [snapshot.path]);
+      await store.editSegment(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        item: old,
+        valid: () => true,
+        replacement: SegmentItemModel.fromNormalizedJson(old.toJson())
+          ..category = SegmentType.outro.name,
+      );
+      for (final file in [zip, snapshot]) {
+        final summary = await SbArchiveCodec.importArchiveFile(file.path);
+        expect(summary.keptLocalCount, 1);
+        expect((await query(bv)).single.category, 'outro');
+      }
+    },
+  );
+
+  test('manual conflicts compare six fields, not rounded metadata', () async {
+    final csv = File('${sandbox.path}/manual.csv');
+    const header =
+        'uuid,bvid,cid,start_ms,end_ms,category,action_type,source,duration_ms,confidence,origin_cid,created_at\n';
+    await csv.writeAsString(
+      '${header}manual-b,bvcase,600,1000,3000,sponsor,mute,2,0,0.87966,,15\n',
+    );
+    await SbArchiveCodec.importArchiveFile(csv.path);
+    // Simulate an older SQLite snapshot with a lower-case prefix.
+    await db.update(
+      'segments',
+      {'bvid': 'bvcase'},
+      where: 'uuid=?',
+      whereArgs: ['manual-b'],
+    );
+    await csv.writeAsString(
+      '${header}manual-b,BVcase,600,1000,3000,sponsor,mute,2,80000,0.8797,400,17\n'
+      'manual-b,BVcase,600,1000,3000,sponsor,mute,2,98000,0.8,300,14\n'
+      'manual-b,BVother,600,1000,3000,sponsor,mute,2,,,,\n'
+      'manual-b,BVcase,601,1000,3000,sponsor,mute,2,,,,\n'
+      'manual-b,BVcase,600,1001,3000,sponsor,mute,2,,,,\n'
+      'manual-b,BVcase,600,1000,3001,sponsor,mute,2,,,,\n'
+      'manual-b,BVcase,600,1000,3000,intro,mute,2,,,,\n'
+      'manual-b,BVcase,600,1000,3000,sponsor,skip,2,,,,\n'
+      'manual-b,BVcase,600,1000,3000,sponsor,mute,0,,,,\n'
+      'broken,BVcase,600,1000,3000,unknown,mute,2,,,,\n',
+    );
+    final result = await SbArchiveCodec.importArchiveFile(csv.path);
+    expect(result.importedCount, 2);
+    expect(result.manualCount, 2);
+    expect(result.keptLocalCount, 6);
+    expect(result.skippedCount, 2);
+    final row = (await db.query(
+      'segments',
+      where: 'uuid=?',
+      whereArgs: ['manual-b'],
+    )).single;
+    expect(row['origin_cid'], 400);
+    expect(row['duration_ms'], 80000);
+    expect(row['confidence'], 0.87966);
+    expect(row['created_at'], 15);
+    expect(row['bvid'], 'BVcase');
+  });
+
+  test('unkeyed snapshot: manual conflicts in and across batches keep first', () async {
+    final file = File('${sandbox.path}/unkeyed.db');
+    final other = await openDatabase(file.path);
+    await other.execute("""CREATE TABLE segments AS SELECT 'unkeyed' AS uuid,
+      'BVunkeyed' AS bvid,600 AS cid,10000 AS start_ms,40000 AS end_ms,
+      0 AS category,0 AS action_type,90000 AS duration_ms,1 AS votes,
+      2 AS source,.89 AS confidence,1 AS created_at""");
+    final batch = other.batch();
+    for (int i = 1; i <= 4000; i++) {
+      batch.rawInsert('INSERT INTO segments VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', [
+        'unkeyed',
+        'BVunkeyed',
+        600,
+        10000,
+        40000,
+        (i == 1 || i == 4000) ? 1 : 0,
+        0,
+        90000,
+        1,
+        2,
+        .88,
+        1,
+      ]);
+    }
+    batch.rawInsert(
+      "INSERT INTO segments SELECT 'bad','BVbad',1,3000,2000,0,0,6000,0,2,.7,0",
+    );
+    await batch.commit(noResult: true);
+    await other.close();
+    final result = await SbArchiveCodec.importArchiveFile(file.path);
+    expect(result.importedCount, 3999);
+    expect(result.keptLocalCount, 2);
+    expect(result.skippedCount, 1);
+    expect(
+      (await query('BVunkeyed')).single.category,
+      SegmentType.sponsor.name,
+    );
+  });
+
+  test(
+    'partial restore counts by rank and cannot overwrite a later manual edit',
+    () async {
+      const bv = 'BVroundtrip';
+      final saved = await store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        segments: [hit],
+        partial: true,
+      );
+      final zip = await SbArchiveCodec.exportHybridZip(includeLegacy: false);
+      final snapshot = File('${sandbox.path}/partial.db');
+      await db.execute('VACUUM INTO ?', [snapshot.path]);
+      await store.deleteVideoAiSegments(bv, 600);
+      final imported = await SbArchiveCodec.importArchiveFile(snapshot.path);
+      expect(imported.aiCount, greaterThan(0));
+      expect((await query(bv)).single.source, 4);
+      await store.updateSegmentCategory(saved.single.uuid, SegmentType.intro);
+      await SbArchiveCodec.importArchiveFile(zip.path);
+      await SbArchiveCodec.importArchiveFile(snapshot.path);
+      final edited = (await query(bv)).single;
+      expect(edited.source, 2);
+      expect(edited.category, 'intro');
+    },
+  );
+
+  test(
+    'empty core retracts only its own predictions, preserving a remote island',
+    () async {
+      const bv = 'BVcore';
+      final key = await store.activeProfile;
+      const a = (startMs: 0, endMs: 50000),
+          b = (startMs: 200000, endMs: 300000);
+      const other = SbPredictedSegment(
+        category: SegmentType.sponsor,
+        startSec: 215,
+        endSec: 223,
+        confidence: 0.9,
+      );
+      for (final (core, hits) in [
+        (a, [hit]),
+        (b, [other]),
+        (a, <SbPredictedSegment>[]),
+      ]) {
+        await store.saveAiSegments(
+          bvid: bv,
+          cid: 600,
+          durationMs: 600000,
+          segments: hits,
+          partial: true,
+          profile: key,
+          core: core,
+        );
+      }
+      expect((await query(bv)).single.segment, [215000, 223000]);
+      expect(await store.evaluatedRanges(bv, 600, key), [a, b]);
+      expect(await store.evaluatedRanges(bv, 600, 'other'), isEmpty);
+      final share = await SbArchiveCodec.exportHybridZip(
+        includeLegacy: false,
+        share: true,
+      );
+      await store.deleteVideoAiSegments(bv, 600);
+      await SbArchiveCodec.importArchiveFile(share.path);
+      expect(await query(bv), isEmpty);
+      expect(await store.evaluatedRanges(bv, 600, key), isEmpty);
+    },
+  );
+
+  test('legacy rows survive upgrades; changing threshold is reversible; imports are trusted', () async {
+    var policy = const SbPolicy(.85, .65);
+    final original = store.policy;
+    store.policy = () => policy;
+    addTearDown(() async {
+      final previous = original();
+      await store.changeThresholds(previous, () async {
+        policy = previous;
+      });
+      store.policy = original;
+    });
+    const bv = 'BVpolicy';
+    await db.insert('segments', {
+      'bvid': bv,
+      'uuid': 'old5703',
+      'cid': 600,
+      'source': 1,
+      'category': 0,
+      'start_ms': 10000,
+      'end_ms': 40000,
+    });
+    final backup = await SbArchiveCodec.exportHybridZip(includeLegacy: false);
+    int writes = 0;
+    Future<void> change(SbPolicy p) => store.changeThresholds(p, () async {
+      writes++;
+      policy = p;
+    });
+    await change(policy);
+    expect(writes, 0);
+    await change(const SbPolicy(.86, .65));
+    expect(await query(bv), isEmpty);
+    expect(
+      (await db.query('segments', where: 'uuid=?', whereArgs: ['old5703'])),
+      hasLength(1),
+    );
+    await change(const SbPolicy(.85, .65));
+    expect((await query(bv)).single.uuid, 'old5703');
+    await change(const SbPolicy(.86, .65));
+    await SbArchiveCodec.importArchiveFile(backup.path);
+    expect((await query(bv)).single.source, 1);
+  });
+
+  test(
+    'database-only uses durable markers without resolving a model',
+    () async {
+      expect(SbModelTier.fromCode(0), SbModelTier.lite);
+      expect(SbModelTier.fromCode(1), SbModelTier.legacyFull);
+      expect(SbModelTier.fromCode(3), SbModelTier.custom);
+      expect(SbModelTier.fromCode(2), SbModelTier.database);
+      const bv = 'BVdatabaseOnly';
+      final wasOnly = store.databaseOnly;
+      final previous = store.activeModelKey;
+      addTearDown(() {
+        store.databaseOnly = wasOnly;
+        store.activeModelKey = previous;
+      });
+      await store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 90000,
+        segments: [hit],
+      );
+      await store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 90000,
+        segments: [
+          const SbPredictedSegment(
+            category: SegmentType.sponsor,
+            startSec: 50,
+            endSec: 60,
+            confidence: .9,
+          ),
+        ],
+        partial: true,
+      );
+      store.databaseOnly = () => true;
+      store.activeModelKey = () async => throw StateError('model accessed');
+      final csv = File('${sandbox.path}/db-only.csv');
+      await csv.writeAsString(
+        'videoID,startTime,endTime,UUID,category,cid,source\n'
+        '$bv,21,30,db-import,sponsor,600,0\n$bv,35,40,db-manual,intro,600,2\n',
+      );
+      await SbArchiveCodec.importArchiveFile(csv.path);
+      expect(
+        (await query(bv)).map((r) => r.source),
+        unorderedEquals([0, 1, 2]),
+      );
+      await store.getLocalStats();
+      await store.updateSegmentCategory('db-import', SegmentType.intro);
+      expect((await query(bv)).where((r) => r.source == 2), hasLength(2));
+      store.activeModelKey = previous;
+      store.databaseOnly = wasOnly;
+      expect((await query(bv)).map((r) => r.source), contains(4));
+    },
+  );
+
+  test('inactive formal rows stay reversible and never replace an active UUID', () async {
+    const a = SbPolicy(.85, .65), b = SbPolicy(.86, .65);
+    var now = a;
+    final original = store.policy;
+    store.policy = () => now;
+    addTearDown(() => store.policy = original);
+    Future<void> change(SbPolicy next) =>
+        store.changeThresholds(next, () async {
+          now = next;
+        });
+    const bv = 'BVr3policy';
+    Future<void> save(double score) async {
+      await store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 90000,
+        segments: [
+          SbPredictedSegment(
+            category: SegmentType.sponsor,
+            startSec: 10,
+            endSec: 40,
+            confidence: score,
+          ),
+        ],
+      );
+    }
+
+    Future<String> meta() async =>
+        (await db.query('sb_policy_meta')).single['active_policy_key']
+            as String;
+    await save(.87);
+    expect(await meta(), a.key);
+    await expectLater(
+      store.changeThresholds(b, () async {
+        throw StateError('write failed');
+      }),
+      throwsStateError,
+    );
+    expect(await meta(), a.key);
+    await change(b);
+    expect(await meta(), b.key);
+    expect(await query(bv), isEmpty);
+    final dir = sandbox.path;
+    final zip = await (await SbArchiveCodec.exportHybridZip(
+      includeLegacy: false,
+    )).copy('$dir/policy-personal.zip');
+    final snapshot = File('$dir/policy.db');
+    await db.execute('VACUUM INTO ?', [snapshot.path]);
+    final share = await SbArchiveCodec.exportHybridZip(
+      includeLegacy: false,
+      share: true,
+    );
+    final shared = await share.copy('$dir/policy-share.zip');
+    // Name generation uses a timestamp. Keep the backup independent of sharing.
+    for (final file in [zip, snapshot]) {
+      await store.deleteVideoAiSegments(bv, 600);
+      await SbArchiveCodec.importArchiveFile(file.path);
+      expect(await query(bv), isEmpty);
+      await change(a);
+      expect((await query(bv)).single.confidence, closeTo(.87, .0001));
+      await change(b);
+      await save(.99);
+      final merged = await SbArchiveCodec.importArchiveFile(file.path);
+      expect(merged.skippedCount, greaterThanOrEqualTo(1));
+      expect((await query(bv)).single.confidence, closeTo(.99, .0001));
+      await change(a);
+      expect(await query(bv), isEmpty);
+      await change(b);
+    }
+    await store.deleteVideoAiSegments(bv, 600);
+    await SbArchiveCodec.importArchiveFile(shared.path);
+    await change(a);
+    expect(await query(bv), isEmpty);
+  });
+
+  test(
+    'ordinary CSV and older snapshots do not infer inactivity from keys',
+    () async {
+      const bv = 'BVcompatR3';
+      final csv = File('${sandbox.path}/plain.csv');
+      await csv.writeAsString(
+        'videoID,startTime,endTime,UUID,category,cid,source,policy_key\n'
+        '$bv,10,40,r3legacy,sponsor,600,1,s0.75|o0.65\n',
+      );
+      await SbArchiveCodec.importArchiveFile(csv.path);
+      expect((await query(bv)).single.source, 1);
+      final old = File('${sandbox.path}/legacy-r3.db');
+      final oldDb = await openDatabase(old.path);
+      await oldDb.execute("""CREATE TABLE segments AS SELECT 'r3old' AS uuid,
+      'BVoldR3' AS bvid,600 AS cid,10000 AS start_ms,40000 AS end_ms,0 AS category,
+      0 AS action_type,90000 AS duration_ms,1 AS votes,1 AS source,.89 AS confidence,
+      1 AS created_at,'s0.75|o0.65' AS policy_key""");
+      await oldDb.close();
+      await SbArchiveCodec.importArchiveFile(old.path);
+      expect((await query('BVoldR3')).single.source, 1);
+    },
+  );
+
+  test(
+    'generic partial edit and inactive partial backup stay scoped',
+    () async {
+      const bv = 'BVgeneric';
+      final current = store.activeModelKey;
+      addTearDown(() => store.activeModelKey = current);
+      store.activeModelKey = () async => 'A';
+      final row = (await store.saveAiSegments(
+        bvid: bv,
+        cid: 0,
+        durationMs: 600000,
+        segments: [hit],
+        partial: true,
+      )).single;
+      await store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        segments: [hit],
+        partial: true,
+      );
+      await store.editSegment(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        item: row,
+        replacement: null,
+        valid: () => true,
+      );
+      expect((await query(bv)).single.cid, '600');
+      store.activeModelKey = () async => 'B';
+      expect(await query(bv), isEmpty);
+      final backup = await SbArchiveCodec.exportHybridZip(includeLegacy: false);
+      await store.deleteVideoAiSegments(bv, 600);
+      await SbArchiveCodec.importArchiveFile(backup.path);
+      expect(await query(bv), isEmpty);
+      store.activeModelKey = () async => 'A';
+      expect((await query(bv)).single.source, 4);
+    },
+  );
+
+  test('legacy filenames cannot promote live and partial markers', () async {
+    final zip = ZipFileEncoder();
+    final out = File('${sandbox.path}/provenance.zip');
+    final csv = File('${sandbox.path}/ai_segments.csv');
+    await csv.writeAsString(
+      'videoID,startTime,endTime,UUID,category,cid,source,policy_key\n'
+      'BVfile,10,20,tmp1,sponsor,600,3,\n'
+      'BVfile,40,50,tmp2,sponsor,600,4,old-model\n',
+    );
+    zip.create(out.path);
+    await zip.addFile(csv);
+    await zip.close();
+    final summary = await SbArchiveCodec.importArchiveFile(out.path);
+    expect(summary.importedCount, 1);
+    expect(summary.skippedCount, 1);
+    expect(await query('BVfile'), isEmpty);
+    expect(
+      (await db.query(
+        'segments',
+        where: 'bvid=?',
+        whereArgs: ['BVfile'],
+      )).single['source'],
+      4,
+    );
+  });
+
+  test('atomic zero replaces generic AI but not another part; failure rolls back both keys', () async {
+    const bv = 'BVparts';
+    final key = await store.activeProfile;
+    for (final id in [601, 0]) {
+      await store.saveAiSegments(
+        bvid: bv,
+        cid: id,
+        durationMs: 600000,
+        segments: [hit],
+      );
+    }
+    await store.markAiScanComplete(bvid: bv, cid: 600, modelKey: 'prior');
+    var checks = 0;
+    await expectLater(
+      store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        segments: [],
+        profile: key,
+        valid: () => ++checks < 3,
+      ),
+      throwsA(isA<SbWriteSuperseded>()),
+    );
+    expect(
+      await store.isAiScanComplete(bvid: bv, cid: 600, modelKey: 'prior'),
+      isTrue,
+    );
+    expect(await query(bv), hasLength(1));
+    await store.saveAiSegments(
+      bvid: bv,
+      cid: 600,
+      durationMs: 600000,
+      segments: [],
+      profile: key,
+    );
+    expect(
+      await store.isAiScanComplete(bvid: bv, cid: 600, modelKey: key),
+      isTrue,
+    );
+    expect(
+      await store.isAiScanComplete(bvid: bv, cid: 600, modelKey: 'prior'),
+      isFalse,
+    );
+    expect(await query(bv), isEmpty);
+    expect(await store.querySegments(bvid: bv, cid: 601), hasLength(1));
+  });
 }
