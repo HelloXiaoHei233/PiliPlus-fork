@@ -4,7 +4,6 @@ import 'dart:io' show Platform, File;
 
 import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/modal_bottom_sheet_layout.dart';
-import 'package:PiliPlus/common/widgets/pair.dart';
 import 'package:PiliPlus/common/widgets/progress_bar/segment_progress_bar.dart';
 import 'package:PiliPlus/common/widgets/scaffold/mini_scaffold.dart';
 import 'package:PiliPlus/grpc/bilibili/app/listener/v1.pbenum.dart'
@@ -17,10 +16,7 @@ import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/user.dart';
 import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models/common/account_type.dart';
-import 'package:PiliPlus/models/common/sponsor_block/action_type.dart';
-import 'package:PiliPlus/models/common/sponsor_block/post_segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_model.dart';
-import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/video/base_quality.dart';
 import 'package:PiliPlus/models/common/video/source_type.dart';
 import 'package:PiliPlus/models/common/video/video_decode_type.dart';
@@ -51,6 +47,7 @@ import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/services/download/download_service.dart';
+import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/connectivity_utils.dart';
 import 'package:PiliPlus/utils/extension/nested_scroll_ext.dart';
@@ -550,6 +547,14 @@ class VideoDetailController extends GetxController
   @override
   BlockConfigMixin get blockConfig => plPlayerController;
   @override
+  bool confirmedSinglePart(String bvid, int cid) {
+    if (!isUgc || !Get.isRegistered<UgcIntroController>(tag: heroTag)) return false;
+    final detail = ugcIntroCtr.videoDetail.value;
+    final pages = detail.pages;
+    return detail.bvid == bvid && (detail.videos ?? 1) == 1 &&
+        pages != null && pages.length == 1 && pages.first.cid == cid;
+  }
+  @override
   Player? get player => plPlayerController.videoPlayerController;
   @override
   bool get isFullScreen => plPlayerController.isFullScreen.value;
@@ -559,10 +564,13 @@ class VideoDetailController extends GetxController
   @override
   bool get preInitPlayer => plPlayerController.preInitPlayer;
   @override
+  int get pendingStartMs => defaultST?.inMilliseconds ?? 0;
+  @override
   int get currPosInMilliseconds =>
       defaultST?.inMilliseconds ?? plPlayerController.positionInMilliseconds;
   @override
-  Future<void> onSeek(Duration duration) => plPlayerController.seekTo(duration);
+  Future<void> onSeek(Duration duration) =>
+      plPlayerController.seekTo(duration, requireCommit: true);
 
   @override
   Widget buildItem(Object item, Animation<double> animation) {
@@ -605,7 +613,7 @@ class VideoDetailController extends GetxController
                     SmartDialog.showToast('跳转失败');
                   }
                   onRemoveItem(listData.indexOf(item), item);
-                } else if (item is SegmentModel) {
+                } else if (item is SegmentModel && listData.contains(item)) {
                   onSkip(item);
                   onRemoveItem(listData.indexOf(item), item);
                 }
@@ -694,17 +702,26 @@ class VideoDetailController extends GetxController
   }
 
   /// 更新画质、音质
-  void updatePlayer() {
+  void updatePlayer() async {
+    final generation = _mediaGeneration;
+    if (_shareAudio && !MultiThreadProxy.isRunning) {
+      await MultiThreadProxy.start();
+      if (!_isCurrentMedia(generation)) return;
+    }
     final currentVideoQa = this.currentVideoQa.value;
     if (currentVideoQa == null) return;
     _autoPlay.value = true;
-    playedTime = plPlayerController.videoPlayerController?.state.position;
+    playedTime = plPlayerController.initialSeekFor(bvid, cid.value)?.position ??
+        plPlayerController.videoPlayerController?.state.position;
     plPlayerController
       ..isBuffering.value = false
       ..buffered.value = 0;
 
     firstVideo = findVideoByQa(currentVideoQa.code, setCodecs: true);
-    videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
+    videoUrl = MultiThreadProxy.wrap(
+      VideoUtils.getCdnUrl(firstVideo.playUrls),
+      firstVideo,
+    );
 
     /// 根据currentAudioQa 重新设置audioUrl
     if (currentAudioQa != null) {
@@ -712,7 +729,23 @@ class VideoDetailController extends GetxController
         (i) => i.id == currentAudioQa!.code,
         orElse: () => data.dash!.audio!.first,
       );
-      audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+      final previousAudioUrl = audioUrl;
+      audioUrl = MultiThreadProxy.wrap(
+        VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true),
+        firstAudio,
+        isAudio: true,
+        forAnalysis: _shareAudio,
+        previousAudioUrl: previousAudioUrl,
+      );
+      if (plPlayerController.enableSponsorBlock && isUgc &&
+          (audioUrl != previousAudioUrl || !sbHasAudioStream.value)) {
+        unawaited(attachSbAudioStream(
+          bvid: bvid,
+          cid: cid.value,
+          audioItem: firstAudio,
+          resolvedAudioUrl: audioUrl,
+        ));
+      }
     }
 
     playerInit();
@@ -794,6 +827,10 @@ class VideoDetailController extends GetxController
   }
 
   bool isQuerying = false;
+  int _mediaGeneration = 0;
+  bool get _shareAudio => isUgc && MultiThreadProxy.shareAudio;
+  bool _isCurrentMedia(int generation) =>
+      !isClosed && !sbPageClosed && generation == _mediaGeneration;
 
   final languages = Rxn<List<LanguageItem>>();
   final currLang = Rxn<String>();
@@ -822,11 +859,12 @@ class VideoDetailController extends GetxController
   }
 
   Future<void> _supplementVideoQualities() async {
-    final quality = data.missingVideoQualityBelowHighest;
+    final current = data;
+    final quality = current.missingVideoQualityBelowHighest;
     if (quality == -1) return;
     final result = await _getVideoUrl(quality);
     if (result case Success(:final response)) {
-      data.dash!.video!.merge(response.dash?.video);
+      if (identical(data, current)) current.dash!.video!.merge(response.dash?.video);
     }
   }
 
@@ -845,15 +883,17 @@ class VideoDetailController extends GetxController
       return;
     }
     isQuerying = true;
+    final generation = _mediaGeneration;
     try {
       await _queryVideoUrl(fromReset, autoFullScreenFlag);
     } finally {
-      isQuerying = false;
+      if (generation == _mediaGeneration) isQuerying = false;
     }
   }
 
   @pragma('vm:prefer-inline')
   Future<void> _queryVideoUrl(bool fromReset, bool autoFullScreenFlag) async {
+    final generation = _mediaGeneration;
     if (plPlayerController.enableSponsorBlock && isBlock && !fromReset) {
       querySponsorBlock(bvid: bvid, cid: cid.value);
     }
@@ -871,11 +911,17 @@ class VideoDetailController extends GetxController
       preferCodecs = isWiFi ? Pref.preferCodecs : Pref.preferCodecsCellular;
     }
 
+    if (!_isCurrentMedia(generation)) return;
     final result = await _getVideoUrl(VideoQuality.hdrVivid.code);
+    if (!_isCurrentMedia(generation)) return;
 
     if (result case Success(:final response)) {
       data = response;
-      if (data.dash != null) await _supplementVideoQualities();
+      if (data.dash != null) {
+        await _supplementVideoQualities();
+        if (_shareAudio && !MultiThreadProxy.isRunning) await MultiThreadProxy.start();
+        if (!_isCurrentMedia(generation)) return;
+      }
 
       languages.value = data.language?.items;
       currLang.value = data.curLanguage;
@@ -975,7 +1021,10 @@ class VideoDetailController extends GetxController
       currentDecodeFormats = targetDecode;
       currentVideoQa.value = VideoQuality.fromCode(targetQuality);
       _setVideoHeight();
-      videoUrl = VideoUtils.getCdnUrl(firstVideo.playUrls);
+      videoUrl = MultiThreadProxy.wrap(
+        VideoUtils.getCdnUrl(firstVideo.playUrls),
+        firstVideo,
+      );
 
       AudioItem? firstAudio;
       final audioList = dash.audio;
@@ -984,10 +1033,24 @@ class VideoDetailController extends GetxController
           audioList,
           plPlayerController.cacheAudioQa,
         );
-        audioUrl = VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true);
+        audioUrl = MultiThreadProxy.wrap(
+          VideoUtils.getCdnUrl(firstAudio.playUrls, isAudio: true),
+          firstAudio,
+          isAudio: true,
+          forAnalysis: _shareAudio,
+          previousAudioUrl: audioUrl,
+        );
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
       } else {
         audioUrl = '';
+      }
+      if (plPlayerController.enableSponsorBlock && isUgc) {
+        unawaited(attachSbAudioStream(
+          bvid: bvid,
+          cid: cid.value,
+          audioItem: firstAudio,
+          resolvedAudioUrl: audioUrl,
+        ));
       }
       await initPlayerIfNeeded(autoFullScreenFlag);
     } else {
@@ -1000,25 +1063,11 @@ class VideoDetailController extends GetxController
     }
   }
 
-  late final List<PostSegmentModel> postList = <PostSegmentModel>[];
   void onBlock(BuildContext context) {
-    if (postList.isEmpty) {
-      postList.add(
-        PostSegmentModel(
-          segment: Pair(
-            first: 0,
-            second: plPlayerController.positionInMilliseconds / 1000,
-          ),
-          category: SegmentType.sponsor,
-          actionType: ActionType.skip,
-        ),
-      );
-    }
     if (plPlayerController.isFullScreen.value || showVideoSheet) {
       final child = PostPanel(
         enableSlide: false,
         videoDetailController: this,
-        plPlayerController: plPlayerController,
       );
       PageUtils.showVideoBottomSheet(
         context,
@@ -1031,7 +1080,6 @@ class VideoDetailController extends GetxController
         constraints: const BoxConstraints(),
         (context) => PostPanel(
           videoDetailController: this,
-          plPlayerController: plPlayerController,
         ),
       );
     }
@@ -1269,6 +1317,8 @@ class VideoDetailController extends GetxController
   @override
   void onClose() {
     cid.close();
+    MultiThreadProxy.release(videoUrl);
+    MultiThreadProxy.release(audioUrl);
     if (isFileSource) {
       cacheLocalProgress();
     }
@@ -1285,6 +1335,10 @@ class VideoDetailController extends GetxController
   }
 
   void onReset({bool isStein = false}) {
+    _mediaGeneration++;
+    isQuerying = false;
+    MultiThreadProxy.release(videoUrl);
+    MultiThreadProxy.release(audioUrl);
     if (isFileSource) {
       cacheLocalProgress();
     }
@@ -1302,10 +1356,8 @@ class VideoDetailController extends GetxController
     vttSubtitlesIndex.value = -1;
     vttSubtitles.clear();
 
-    // sponsor block
-    if (blockConfig.enableBlock) {
-      resetBlock();
-    }
+    // A reused player may have had the assistant disabled since the last P.
+    resetBlock();
 
     // view point
     if (plPlayerController.showViewPoints) {

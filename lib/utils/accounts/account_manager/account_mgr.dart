@@ -10,7 +10,6 @@ import 'package:PiliPlus/utils/accounts/api_type.dart';
 import 'package:PiliPlus/utils/app_sign.dart';
 import 'package:PiliPlus/utils/extension/string_ext.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
-import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kDebugMode;
@@ -21,8 +20,6 @@ final _setCookieReg = RegExp('(?<=)(,)(?=[^;]+?=)');
 
 class AccountManager extends Interceptor {
   AccountManager();
-
-  static String blockServer = Pref.blockServer;
 
   static String getCookies(List<Cookie> cookies) {
     // Sort cookies by path (longer path first).
@@ -215,7 +212,8 @@ class AccountManager extends Interceptor {
   }
 
   static bool _skipCookie(String path) {
-    return path.startsWith(blockServer) ||
+    return path.contains('github.com') ||
+        path.contains('githubusercontent.com') ||
         path.contains('hdslb.com') ||
         path.contains('biliimg.com');
   }

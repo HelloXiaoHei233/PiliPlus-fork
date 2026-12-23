@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:PiliPlus/common/widgets/gesture/horizontal_drag_gesture_recognizer.dart'
     show deviceTouchSlop;
 import 'package:PiliPlus/common/widgets/pair.dart';
-import 'package:PiliPlus/http/constants.dart';
 import 'package:PiliPlus/models/common/bar_hide_type.dart';
 import 'package:PiliPlus/models/common/dynamic/dynamic_badge_mode.dart';
 import 'package:PiliPlus/models/common/dynamic/dynamics_type.dart';
@@ -33,6 +32,7 @@ import 'package:PiliPlus/plugin/pl_player/models/bottom_progress_behavior.dart';
 import 'package:PiliPlus/plugin/pl_player/models/fullscreen_mode.dart';
 import 'package:PiliPlus/plugin/pl_player/models/hwdec_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_types.dart' show SbModelTier;
 import 'package:PiliPlus/utils/device_utils.dart';
 import 'package:PiliPlus/utils/extension/iterable_ext.dart';
 import 'package:PiliPlus/utils/global_data.dart';
@@ -117,7 +117,10 @@ abstract final class Pref {
     final list = _setting.get(SettingBoxKey.blockSettings) as List?;
     if (list == null || list.length > SegmentType.values.length) {
       return SegmentType.values
-          .map((i) => Pair(first: i, second: SkipType.skipOnce))
+          .map((i) => Pair(
+            first: i,
+            second: i == SegmentType.sponsor ? SkipType.skipOnce : SkipType.skipManually,
+          ))
           .toList();
     }
     return SegmentType.values
@@ -328,27 +331,31 @@ abstract final class Pref {
     defaultValue: PlatformUtils.isMobile ? 20.0 : 40.0,
   );
 
-  static String get blockUserID {
-    String? blockUserID = _setting.get(SettingBoxKey.blockUserID);
-    if (blockUserID == null || blockUserID.isEmpty) {
-      blockUserID = Digest(
-        List.generate(16, (_) => Utils.random.nextInt(256)),
-      ).toString();
-      _setting.put(SettingBoxKey.blockUserID, blockUserID);
-    }
-    return blockUserID;
-  }
-
   static bool get blockToast =>
       _setting.get(SettingBoxKey.blockToast, defaultValue: true);
 
-  static String get blockServer => _setting.get(
-    SettingBoxKey.blockServer,
-    defaultValue: HttpString.sponsorBlockBaseUrl,
-  );
+  static bool get sbAutoSaveHit =>
+      _setting.get(SettingBoxKey.sbAutoSaveHit, defaultValue: true);
 
-  static bool get blockTrack =>
-      _setting.get(SettingBoxKey.blockTrack, defaultValue: !kDebugMode);
+  static int get sbModelTier =>
+      _setting.get(SettingBoxKey.sbModelTier, defaultValue: 0);
+
+  static bool get sbDatabaseOnly => sbModelTier == SbModelTier.database.code;
+
+  static int get sbThrottleMode =>
+      _setting.get(SettingBoxKey.sbThrottleMode, defaultValue: 3);
+
+  static double get sbSponsorThreshold =>
+      _setting.get(SettingBoxKey.sbSponsorThreshold, defaultValue: 0.85);
+
+  static double get sbOtherThreshold =>
+      _setting.get(SettingBoxKey.sbOtherThreshold, defaultValue: 0.65);
+
+  static int get sbLookaheadMinutes =>
+      _setting.get(SettingBoxKey.sbLookaheadMinutes, defaultValue: 5);
+
+  static bool get sbBatteryProtect =>
+      _setting.get(SettingBoxKey.sbBatteryProtect, defaultValue: false);
 
   static bool get checkDynamic =>
       _setting.get(SettingBoxKey.checkDynamic, defaultValue: true);
@@ -652,6 +659,12 @@ abstract final class Pref {
 
   static bool get disableAudioCDN =>
       _setting.get(SettingBoxKey.disableAudioCDN, defaultValue: false);
+
+  static bool get enableMultiThread =>
+      _setting.get(SettingBoxKey.enableMultiThread, defaultValue: false);
+
+  static int get multiThreadCount =>
+      _setting.get(SettingBoxKey.multiThreadCount, defaultValue: 8);
 
   static int get minDurationForRcmd =>
       _setting.get(SettingBoxKey.minDurationForRcmd, defaultValue: 0);

@@ -1,0 +1,178 @@
+name: Fork Android
+
+on:
+  push:
+    branches: [feat/local-ai-sponsor-block]
+    paths-ignore: ['**.md']
+  pull_request:
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  build:
+    # The release branch already builds on push. Other PRs only get DEV artifacts.
+    if: >-
+      github.repository == 'HelloXiaoHei233/PiliPlus-fork' &&
+      !(github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.head_ref == 'feat/local-ai-sponsor-block')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: zulu
+          java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            android/*.gradle*
+            android/**/gradle-wrapper.properties
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version-file: pubspec.yaml
+          cache: true
+      - name: Apply upstream patches
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./lib/scripts/patch.ps1 android
+      - name: Prepare version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./lib/scripts/build.ps1 android
+      - name: Install Linux headers for Flutter native test hooks
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libgtk-3-dev libx11-dev libxi-dev libasound2-dev
+      - name: Test skip logic and storage
+        timeout-minutes: 12
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tests = Get-ChildItem test/utils/sb_*_test.dart | ForEach-Object FullName
+          if (!$tests) { throw 'No sponsor block tests found' }
+          flutter test --no-pub @tests
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+      - name: Build APKs without release credentials
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $extra = @("--dart-define=pili.releaseRepo=$env:GITHUB_REPOSITORY")
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $extra = @('--android-project-arg', 'dev=1') }
+          flutter build apk --release --split-per-abi --dart-define-from-file=pili_release.json @extra --no-pub
+          if ($LASTEXITCODE) { throw 'APK build failed' }
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.5.0'
+      - name: Test Android PCM resampling
+        timeout-minutes: 10
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          Push-Location android
+          try {
+            # AGP 9 only registers debug unit tests by default. Enable release for this invocation.
+            $testArgs = @('-Pandroid.onlyEnableUnitTestForTheTestedBuildType=false')
+            if ($env:GITHUB_EVENT_NAME -eq 'pull_request') { $testArgs += '-Pdev=1' }
+            gradle :app:testReleaseUnitTest --no-daemon @testArgs
+            if ($LASTEXITCODE) { throw 'Android unit tests failed' }
+          } finally {
+            Pop-Location
+          }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ github.event_name == 'pull_request' && 'Android-DEV' || 'build-inputs' }}
+          path: build/app/outputs/flutter-apk/app-*-release.apk
+          if-no-files-found: error
+          retention-days: 2
+
+  release:
+    needs: build
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/feat/local-ai-sponsor-block'
+    runs-on: ubuntu-latest
+    concurrency: fork-android-release
+    environment: android-release
+    permissions:
+      contents: write
+    steps:
+      # No project checkout, build tools or PR code in the signing job.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-inputs
+          path: inputs
+      - name: Sign and validate all three APKs
+        env:
+          STORE: ${{ secrets.SIGN_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ vars.KEY_ALIAS }}
+          SIGNER_SHA256: ${{ vars.SIGNER_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if (!$env:STORE -or !$env:STORE_PASSWORD -or !$env:KEY_ALIAS -or
+              $env:SIGNER_SHA256 -notmatch '^[0-9a-f]{64}$') { throw 'Incomplete signing configuration' }
+          $tool = Get-ChildItem "$env:ANDROID_HOME/build-tools" -Directory |
+            Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$tool) { throw 'Missing Android SDK build tools' }
+          $signer = Join-Path $tool.FullName 'apksigner'
+          $aapt = Join-Path $tool.FullName 'aapt2'
+          $key = Join-Path $env:RUNNER_TEMP 'android-release.p12'
+          $version = $null
+          try {
+            [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:STORE))
+            $env:STORE = $null
+            foreach ($abi in 'arm64-v8a','armeabi-v7a','x86_64') {
+              $apk = "PiliPlus_android_$abi.apk"
+              & $signer sign --ks $key --ks-type PKCS12 --ks-key-alias $env:KEY_ALIAS --ks-pass env:STORE_PASSWORD --key-pass env:STORE_PASSWORD --out $apk "inputs/app-$abi-release.apk"
+              $output = & $signer verify --print-certs-pem $apk
+              if ($LASTEXITCODE -ne 0) { throw "APK verification failed: $abi" }
+              $certs = [regex]::Matches(($output -join "`n"), '(?s)-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----')
+              if ($certs.Count -ne 1) { throw "Expected one signing certificate for $abi, found $($certs.Count)" }
+              $der = [Convert]::FromBase64String($certs[0].Groups[1].Value)
+              $actual = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($der))
+              if ($actual -ine $env:SIGNER_SHA256) { throw "Certificate mismatch for $abi, actual SHA-256: $actual" }
+              $pkg = & $aapt dump badging $apk | Where-Object { $_ -like 'package:*' }
+              if ($pkg -notmatch "^package: name='com\.example\.piliplus' versionCode='(\d+)' versionName='([0-9.]+-[0-9a-f]+)'") { throw "Invalid package: $abi" }
+              $code = [long]$Matches[1]
+              $current = "$($Matches[2])+$code"
+              if ($version -and $current -ne $version) { throw 'APK versions differ' }
+              $version = $current
+              "$abi : com.example.piliplus $version" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+            }
+          } finally {
+            if (Test-Path -LiteralPath $key) { Remove-Item -LiteralPath $key }
+          }
+          "Certificate SHA-256: $env:SIGNER_SHA256" | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
+          "APP_VERSION=$version","APP_CODE=$code" | Add-Content -LiteralPath $env:GITHUB_ENV -Encoding UTF8
+      - name: Publish stable download links
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $repo = $env:GITHUB_REPOSITORY
+          $tag = "android-$env:APP_CODE"
+          $published = gh release list -R $repo --exclude-drafts --limit 100 --json tagName --jq '.[].tagName'
+          $codes = @($published | ForEach-Object { if ($_ -match '^android-(\d+)$') { [long]$Matches[1] } })
+          if ($codes.Count -and [long]$env:APP_CODE -le ($codes | Measure-Object -Maximum).Maximum) {
+            Write-Host "Already released or superseded: $tag"
+            exit 0
+          }
+          $files = Get-ChildItem -File 'PiliPlus_android_*.apk' | ForEach-Object FullName
+          if ($files.Count -ne 3) { throw 'Expected three signed APKs' }
+          $notes = "固定签名 · com.example.piliplus · $env:APP_VERSION。普通手机选 arm64-v8a，模拟器选 x86_64。首次从其他签名切换前请先备份数据。"
+          gh release create $tag -R $repo --target $env:GITHUB_SHA --latest --title "PiliPlus $env:APP_VERSION" --notes $notes @files

@@ -39,6 +39,8 @@ abstract final class SettingBoxKey {
       horizontalScreen = 'horizontalScreen',
       CDNService = 'CDNService',
       disableAudioCDN = 'disableAudioCDN',
+      enableMultiThread = 'enableMultiThread',
+      multiThreadCount = 'multiThreadCount',
       autoPiP = 'autoPiP',
       enableAutoLongPressSpeed = 'enableAutoLongPressSpeed',
       useRelativeSlide = 'useRelativeSlide',
@@ -203,10 +205,15 @@ abstract final class SettingBoxKey {
       blockSettings = 'blockSettings',
       blockLimit = 'blockLimit',
       blockColor = 'blockColor',
-      blockUserID = 'blockUserID',
       blockToast = 'blockToast',
-      blockServer = 'blockServer',
-      blockTrack = 'blockTrack';
+      sbEnableAi = 'sbEnableAi',
+      sbAutoSaveHit = 'sbAutoSaveHit',
+      sbModelTier = 'sbModelTier',
+      sbThrottleMode = 'sbThrottleMode',
+      sbSponsorThreshold = 'sbSponsorThreshold',
+      sbOtherThreshold = 'sbOtherThreshold',
+      sbLookaheadMinutes = 'sbLookaheadMinutes',
+      sbBatteryProtect = 'sbBatteryProtect';
 
   static const String enableShowDanmaku = 'enableShowDanmaku',
       enableShowLiveDanmaku = 'enableShowLiveDanmaku',

@@ -279,7 +279,7 @@ Commit Hash: ${BuildConfig.commitHash}''',
                             onPressed: () async {
                               Get.back();
                               await Future.wait([
-                                GStorage.setting.clear(),
+                                GStorage.resetSettings(),
                                 GStorage.video.clear(),
                               ]);
                               SmartDialog.showToast('重置成功');

@@ -1,4 +1,4 @@
-import 'dart:async' show StreamSubscription, Timer;
+import 'dart:async' show StreamController, StreamSubscription, Timer;
 import 'dart:convert' show ascii, utf8;
 import 'dart:io' show Platform;
 import 'dart:math' show max, min;
@@ -18,6 +18,7 @@ import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/models_new/video/video_shot/data.dart';
 import 'package:PiliPlus/pages/danmaku/danmaku_model.dart';
 import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_scan_scheduler.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/double_tap_type.dart';
@@ -29,6 +30,7 @@ import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/video_fit_type.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/fullscreen.dart';
+import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/plugin/pl_player/widgets/screenshot_layout.dart';
 import 'package:PiliPlus/services/service_locator.dart';
 import 'package:PiliPlus/utils/accounts.dart';
@@ -695,6 +697,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       .._playerCount += 1;
   }
 
+  Object? _setup;
   bool _processing = false;
   bool get processing => _processing;
 
@@ -728,6 +731,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     bool autoFullScreenFlag = false,
     int? rotate,
   }) async {
+    final setup = _setup = Object();
+    final source = _timeline.beginOpen(
+      seekTo ?? Duration.zero,
+      positionInMilliseconds,
+    );
     try {
       _processing = true;
       this.isLive = isLive;
@@ -743,6 +751,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _aid = aid;
       _bvid = bvid;
       this.cid = cid;
+      _seeks.add(_timeline.pending!);
       _epid = epid;
       _seasonId = seasonId;
       _pgcType = pgcType;
@@ -759,8 +768,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (_playerCount == 0) {
         return;
       }
+      if (!_timeline.current(source)) return;
       // 配置Player 音轨、字幕等等
-      await _createVideoController(dataSource, seekTo, volume, rotate);
+      await _createVideoController(dataSource, seekTo, volume, rotate, source);
 
       if (_playerCount == 0) {
         _removeListeners();
@@ -770,6 +780,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         return;
       }
 
+      if (!_timeline.current(source)) return;
+      _observeOpenedSource(source, _videoPlayerController!);
       updateDuration(duration ?? _videoPlayerController!.state.duration);
       position.value = buffered.value = seekTo?.inSeconds ?? 0;
 
@@ -780,15 +792,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       }
 
       await _initializePlayer();
-      onInit?.call();
+      if (_timeline.current(source)) onInit?.call();
     } catch (err, stackTrace) {
+      if (!_timeline.current(source)) return;
+      _timeline.invalidate();
       dataStatus.value = DataStatus.error;
       if (kDebugMode) {
         debugPrint(stackTrace.toString());
         debugPrint('plPlayer err:  $err');
       }
     } finally {
-      _processing = false;
+      if (identical(setup, _setup)) _processing = false;
     }
   }
 
@@ -900,6 +914,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     Duration? seekTo,
     Volume? volume,
     int? rotate,
+    int source,
   ) async {
     isBuffering.value = false;
     _heartDuration = 0;
@@ -950,7 +965,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       audioFilterExtras(volume, map: extras);
     }
 
+    if (!_timeline.current(source)) return;
     assert(!isLive || seekTo == null);
+    _timeline.startingPlayerOpen(source);
     await player.open(
       Media(
         video,
@@ -962,15 +979,29 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   Future<void>? refreshPlayer() {
-    if (dataSource is FileSource) {
+    if (dataSource is FileSource || _timeline.beforeOpen) {
       return null;
     }
     if (_videoPlayerController case final ctr? when (ctr.current.isNotEmpty)) {
-      var media = ctr.current.last;
-      if (!isLive) media = media.copyWith(start: ctr.state.position);
-      return ctr.open(media, play: true);
+      final media = ctr.current.last;
+      if (isLive) return ctr.open(media, play: true);
+      final start = _timeline.resumeAt(ctr.state.position);
+      return _refreshAt(ctr, media.copyWith(start: start), start);
     }
     return null;
+  }
+
+  Future<void> _refreshAt(Player player, Media media, Duration start) async {
+    final source = _timeline.beginOpen(start, positionInMilliseconds);
+    _seeks.add(_timeline.pending!);
+    try {
+      _timeline.startingPlayerOpen(source);
+      await player.open(media, play: true);
+      if (_timeline.current(source)) _observeOpenedSource(source, player);
+    } catch (_) {
+      if (_timeline.current(source)) _timeline.invalidate();
+      rethrow;
+    }
   }
 
   // 开始播放
@@ -1122,6 +1153,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           }
         })),
       stream.error.listen((String event) {
+        final source = _timeline.source;
         if (dataSource is FileSource &&
             event.startsWith("Failed to open file")) {
           return;
@@ -1130,7 +1162,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           if (event.startsWith('tcp: ffurl_read returned ') ||
               event.startsWith("Failed to open https://") ||
               event.startsWith("Can not open external file https://")) {
-            Timer(const Duration(milliseconds: 3000), refreshPlayer);
+            Timer(const Duration(milliseconds: 3000), () {
+              if (_timeline.current(source)) refreshPlayer();
+            });
           }
           return;
         }
@@ -1138,7 +1172,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
             event.startsWith("Can not open external file https://") ||
             //tcp: ffurl_read returned 0xdfb9b0bb
             //tcp: ffurl_read returned 0xffffff99
-            event.startsWith('tcp: ffurl_read returned ')) {
+            event.startsWith('tcp: ffurl_read returned ') ||
+            // 多线程加速或空降助手可能使用本地代理
+            (MultiThreadProxy.isRunning &&
+                (event.startsWith("Failed to open http://127.0.0.1:") ||
+                    event.startsWith(
+                      "Can not open external file http://127.0.0.1:",
+                    )))) {
           EasyThrottle.throttle(
             'controllerStream.error.listen',
             const Duration(milliseconds: 10000),
@@ -1149,7 +1189,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
               // if (kDebugMode) {
               //   debugPrint("_buffered.value: ${_buffered.value}");
               // }
-              if (isBuffering.value && buffered.value == 0) {
+              if (_timeline.current(source) &&
+                  isBuffering.value &&
+                  buffered.value == 0) {
                 SmartDialog.showToast(
                   '视频链接打开失败，重试中',
                   displayTime: const Duration(milliseconds: 500),
@@ -1183,17 +1225,57 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _subscriptions = null;
   }
 
-  /// 跳转至指定位置
-  Future<void> seekTo(Duration position) async {
-    if (_playerCount == 0) return;
+  final _seeks = StreamController<SbSeekTarget>.broadcast(sync: true);
+  final _timeline = SbSeekTimeline();
+  StreamSubscription<Duration>? _scanPositions;
+
+  void _observeOpenedSource(int source, Player player) {
+    _scanPositions?.cancel();
+    _timeline.opened(source);
+    // Do not reuse the UI listener: it also receives queued old-source events.
+    _scanPositions = player.stream.position.listen(
+      (sample) => _timeline.observe(source, sample.inMilliseconds),
+    );
+  }
+
+  @override
+  int? nativePositionFor(String bvid, int cid) =>
+      _bvid == bvid && this.cid == cid ? positionInMilliseconds : null;
+
+  @override
+  SbSeekTarget? initialSeekFor(String bvid, int cid) =>
+      _bvid == bvid && this.cid == cid ? _timeline.pending : null;
+
+  @override
+  Stream<SbSeekTarget> seeksFor(String bvid, int cid) =>
+      _seeks.stream.where((_) => _bvid == bvid && this.cid == cid);
+
+  /// 跳转至指定位置。只通知最后一次成功提交的落点，不跟随拖动预览。
+  Future<void> seekTo(Duration position, {bool requireCommit = false}) async {
+    final player = _videoPlayerController;
+    if (_playerCount == 0 || player == null) {
+      if (requireCommit) throw StateError('播放器尚未就绪');
+      return;
+    }
+    final request = _timeline.request();
+    final origin = positionInMilliseconds;
 
     _heartDuration = position.inSeconds;
 
     danmakuController?.clear();
     try {
-      await _videoPlayerController?.seek(position);
+      await player.seek(position);
+      final target = player == _videoPlayerController
+          ? _timeline.commit(request, position, origin)
+          : null;
+      if (target == null) {
+        if (requireCommit) throw StateError('跳转目标已变更');
+        return;
+      }
+      _seeks.add(target);
       _updateIOSPip(position);
     } catch (e) {
+      if (requireCommit) rethrow;
       if (kDebugMode) debugPrint('seek failed: $e');
     }
   }
@@ -1376,7 +1458,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   // 双击播放、暂停
   Future<void> onDoubleTapCenter() async {
     if (!isLive && isCompleted) {
-      await videoPlayerController!.seek(Duration.zero);
+      await seekTo(Duration.zero);
       await videoPlayerController!.play();
     } else if (videoPlayerController!.state.playing) {
       await pause();
@@ -1691,6 +1773,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     _removeListeners();
+    _timeline.invalidate();
+    _scanPositions?.cancel();
+    _seeks.close();
     _positionListeners.clear();
     _statusListeners.clear();
     _stopWakeLockTimer();

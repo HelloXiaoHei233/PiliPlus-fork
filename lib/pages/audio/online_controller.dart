@@ -99,6 +99,7 @@ class OnlineAudioController extends GetxController
   @override
   void updateCurrItem(DetailItem item) {
     super.updateCurrItem(item);
+    onSbPartInfoReady();
     hasLike.value = item.stat.hasLike_7;
     coinNum.value = item.stat.hasCoin_8 ? 2 : 0;
     hasFav.value = item.stat.hasFav;
@@ -159,15 +160,17 @@ class OnlineAudioController extends GetxController
     }
   }
 
-  @pragma('vm:notify-debugger-on-exception')
+  @override
+  bool confirmedSinglePart(String bvid, int cid) {
+    final item = audioItem.value;
+    return item != null && item.item.oid == oid &&
+        IdUtils.av2bv(oid.toInt()) == bvid && item.parts.length == 1 &&
+        item.parts.first.subId.toInt() == cid;
+  }
+
   void _querySponsorBlock() {
-    if (isUgc && enableSponsorBlock) {
-      try {
-        final bvid = IdUtils.av2bv(oid.toInt());
-        final cid = subId.first.toInt();
-        querySponsorBlock(bvid: bvid, cid: cid);
-      } catch (_) {}
-    }
+    if (!isUgc || !enableSponsorBlock || subId.isEmpty) return;
+    querySponsorBlock(bvid: IdUtils.av2bv(oid.toInt()), cid: subId.first.toInt());
   }
 
   Future<bool> _queryPlayUrl() async {
