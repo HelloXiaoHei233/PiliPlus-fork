@@ -1,3 +1,4 @@
+import 'package:PiliPlus/models/common/sponsor_block/action_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
 import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
@@ -41,9 +42,10 @@ class SegmentModel implements Comparable<SegmentModel> {
           skipType = SkipType.showOnly;
         } else if ((skipType == SkipType.alwaysSkip ||
                 skipType == SkipType.skipOnce) &&
-            videoDurationMs != null &&
-            needsSkipGuard(segment.length, videoDurationMs)) {
-          // 单段覆盖全片 75% 以上时降级为手动跳过提示，防止开播直接跳至片尾
+            (model.actionType == ActionType.mute.name ||
+                (videoDurationMs != null &&
+                    needsSkipGuard(segment.length, videoDurationMs)))) {
+          // 仅音频需要静音的片段可能含正常画面，和超长片段一样由用户决定是否跳过。
           skipType = SkipType.skipManually;
         }
       }

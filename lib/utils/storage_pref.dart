@@ -334,9 +334,6 @@ abstract final class Pref {
   static bool get blockToast =>
       _setting.get(SettingBoxKey.blockToast, defaultValue: true);
 
-  static bool get sbEnableAi =>
-      _setting.get(SettingBoxKey.sbEnableAi, defaultValue: true);
-
   static bool get sbAutoSaveHit =>
       _setting.get(SettingBoxKey.sbAutoSaveHit, defaultValue: true);
 
@@ -358,7 +355,7 @@ abstract final class Pref {
       _setting.get(SettingBoxKey.sbLookaheadMinutes, defaultValue: 5);
 
   static bool get sbBatteryProtect =>
-      _setting.get(SettingBoxKey.sbBatteryProtect, defaultValue: true);
+      _setting.get(SettingBoxKey.sbBatteryProtect, defaultValue: false);
 
   static bool get checkDynamic =>
       _setting.get(SettingBoxKey.checkDynamic, defaultValue: true);

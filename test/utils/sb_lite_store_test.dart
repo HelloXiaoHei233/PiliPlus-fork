@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:PiliPlus/services/sponsor_block/sb_lite_store.dart';
@@ -5,6 +6,46 @@ import 'package:PiliPlus/services/sponsor_block/sb_model_download.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'model manifest distinguishes gzip, bad JSON and a missing source',
+    () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      server.listen((request) async {
+        final response = request.response;
+        if (request.uri.path == '/missing') {
+          response.statusCode = 404;
+        } else {
+          final text = switch (request.uri.path) {
+            '/bad' => '<html>not json</html>',
+            '/large' => ' ' * 66000 + '{"schema":1,"revision":0}',
+            _ => '{"schema":1,"revision":0}',
+          };
+          response.headers.set(HttpHeaders.contentEncodingHeader, 'gzip');
+          response.add(gzip.encode(utf8.encode(text)));
+        }
+        await response.close();
+      });
+      Future<Map<String, dynamic>> read(String route) =>
+          SbModelDownload.readManifest(
+            Uri.http('127.0.0.1:${server.port}', route),
+          );
+      expect((await read('/stable.json'))['revision'], 0);
+      for (final route in ['/bad', '/large', '/missing']) {
+        await expectLater(
+          read(route),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              route == '/missing' ? '暂时无法检查更新' : '模型更新清单格式无效',
+            ),
+          ),
+        );
+      }
+    },
+  );
+
   test('only approved HTTPS hops are followed', () {
     for (final url in [
       'http://github.com/file',

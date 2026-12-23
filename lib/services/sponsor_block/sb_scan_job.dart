@@ -61,25 +61,28 @@ class _SbScanJob {
       !isPlayerDisposed();
 
   void seek(SbSeekTarget position) {
-    if (cancel.isCancelled ||
-        gen != engine._jobGeneration ||
-        isPlayerDisposed()) {
-      return;
-    }
+    if (!current()) return;
     cursor.commit(position);
     smart.reset();
-    final current = step;
-    if (current == null || current.isCancelled) return;
-    if (activePlan?.contains(cursor.seconds) == true) return;
+    final window = step;
+    if (window == null ||
+        window.isCancelled ||
+        activePlan?.contains(cursor.seconds) == true) {
+      if (status.value.smartSpeed != smart.speed) {
+        status.value = status.value.copyWith(smartSpeed: smart.speed);
+      }
+      return;
+    }
 
     // Only preempt this window. The session, SIDX, completed ranges and
     // playback's own requests all outlive a seek.
-    current.cancel();
+    window.cancel();
     unawaited(SbAudioStreamFetcher.cancelNativeDecode());
     unawaited(engine._ort.cancelRun());
     status.value = status.value.copyWith(
       phase: SbEnginePhase.scanning,
       scannedSec: engine._activeCache?.scannedSec ?? 0,
+      smartSpeed: smart.speed,
       detail: '正在定位音频 ${SbAiEngine._fmtTime(cursor.seconds)}',
     );
   }
@@ -295,7 +298,10 @@ class _SbScanJob {
         restoring: true,
         onStage: (_, detail) {
           if (current() && !work.isCancelled)
-            status.value = status.value.copyWith(detail: detail);
+            status.value = status.value.copyWith(
+              detail: detail,
+              smartSpeed: smart.speed,
+            );
         },
       );
       work.throwIfCancelled();
@@ -560,6 +566,7 @@ class _SbScanJob {
           status.value = status.value.copyWith(
             phase: SbEnginePhase.scanning,
             scannedSec: math.min(totalDurationSec, scanned),
+            smartSpeed: smart.speed,
             detail: detail,
           );
         },

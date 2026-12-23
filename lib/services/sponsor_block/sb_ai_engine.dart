@@ -300,15 +300,19 @@ class SbAiEngine with WidgetsBindingObserver {
   Future<void> selectTier(SbModelTier tier) async {
     final wasDatabaseOnly = Pref.sbDatabaseOnly;
     await SbModelManager.instance.select(tier);
-    if (tier == SbModelTier.database) {
-      cancelActiveScan(clearCache: true);
-      SbDatabase.instance.notifyRecognitionMode();
-      await unloadModels();
-    } else if (wasDatabaseOnly) {
-      SbDatabase.instance.notifyRecognitionMode();
+    if (wasDatabaseOnly != Pref.sbDatabaseOnly) {
+      await syncRecognitionMode();
     } else if (!hasActiveScan) {
       await unloadModels();
     }
+  }
+
+  // Register the settings callback without creating the engine at startup.
+  static Future<void> syncRecognitionMode() async {
+    final only = Pref.sbDatabaseOnly;
+    if (only) instance.cancelActiveScan(clearCache: true);
+    SbDatabase.instance.notifyRecognitionMode();
+    if (only) await instance.unloadModels();
   }
 
   Future<void> unloadModels() async {
@@ -666,7 +670,6 @@ class SbAiEngine with WidgetsBindingObserver {
         binOffset: dspOut.keepStartBin,
       );
 
-      stage(0.50 + 0.42 * (++encoded / dspOut.chunks.length), '正在分析音频');
       final playhead = cache.audioPosition(playheadSec());
       final (lead, _, _) = _bufferAt(cache.filledMask4Hz, playhead);
       final configured = SbThrottleMode.fromCode(Pref.sbThrottleMode);
@@ -674,6 +677,7 @@ class SbAiEngine with WidgetsBindingObserver {
           ? smart.select(lead, chunk.keepStartSec, chunk.keepEndSec)
           : configured;
       if (configured != SbThrottleMode.smart) smart.reset();
+      stage(0.50 + 0.42 * (++encoded / dspOut.chunks.length), '正在分析音频');
       final isCatchUp =
           configured != SbThrottleMode.smart &&
           (lead < 120.0 ||

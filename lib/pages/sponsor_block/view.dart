@@ -161,13 +161,13 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   }
 
   String _importMessage(SbImportSummary summary) {
-    final skipped = summary.skippedCount == 0
-        ? ''
-        : '，跳过 ${summary.skippedCount} 条';
-    final scans = summary.restoredScans == 0
-        ? ''
-        : '，恢复 ${summary.restoredScans} 条扫描记录';
-    return '已合并 ${summary.importedCount} 条标记$scans$skipped';
+    final parts = [
+      if (summary.importedCount > 0) '已合并 ${summary.importedCount} 条标记',
+      if (summary.keptLocalCount > 0) '冲突保留原记录 ${summary.keptLocalCount} 条',
+      if (summary.skippedCount > 0) '其他跳过 ${summary.skippedCount} 条',
+      if (summary.restoredScans > 0) '恢复 ${summary.restoredScans} 条扫描记录',
+    ];
+    return parts.isEmpty ? '没有可合并的标记或扫描记录' : parts.join('，');
   }
 
   Future<void> _showDataResult(String message) async {
@@ -276,7 +276,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                   dense: true,
                   leading: const Icon(Icons.storage_outlined),
                   title: Text(SbModelTier.database.subtitle),
-                  subtitle: const Text('不加载模型，不扫描音频'),
+                  subtitle: const Text('将按已有标记继续跳过'),
                 )
               else
                 Obx(() {
@@ -531,7 +531,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           leading: const Icon(Icons.drive_folder_upload_outlined),
           title: Text('导入标记数据', style: titleStyle),
           subtitle: Text(
-            '支持 sponsorTimes.csv、database.zip 或导出的备份压缩包',
+            '支持原空降助手database.zip数据库',
             style: subTitleStyle,
           ),
           onTap: _onImportArchive,
@@ -567,7 +567,13 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
         title: '推理速度',
         value: _throttleMode,
         values: [
-          for (final m in SbThrottleMode.values) (m, m.title),
+          for (final m in const [
+            SbThrottleMode.smart,
+            SbThrottleMode.full,
+            SbThrottleMode.balanced,
+            SbThrottleMode.eco,
+          ])
+            (m, m.title),
         ],
         subtitleBuilder: (_, _, m) => Text(
           m.subtitle,
@@ -660,12 +666,13 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
       context: context,
       builder: (_) => SimpleDialog(
         clipBehavior: Clip.hardEdge,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
         title: const Text('导出标记数据', style: TextStyle(fontSize: 16)),
         children: [
           ListTile(
             leading: const Icon(Icons.bookmark_added_outlined),
             title: const Text('仅导出本地新增标记'),
-            subtitle: const Text('包含本地标记和扫描记录，包括未检出片段的视频'),
+            subtitle: const Text('仅导出手动标记、AI 标记及识别完成记录'),
             onTap: () {
               Get.back();
               _onExportArchive(includeLegacy: false, useShare: false);
@@ -674,7 +681,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           ListTile(
             leading: const Icon(Icons.all_inbox_outlined),
             title: const Text('导出全部标记'),
-            subtitle: const Text('包含导入标记、本地标记和扫描记录'),
+            subtitle: const Text('导出所有已知视频片段标记'),
             onTap: () {
               Get.back();
               _onExportArchive(includeLegacy: true, useShare: false);
@@ -695,10 +702,38 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     );
   }
 
+  Future<void> _confirmClearAi() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+        title: const Text('清除识别缓存？'),
+        content: const Text('将删除全部 AI 识别结果和扫描记录，包括你主动保存的结果。社区标记和手动标记会保留。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: TextButton.styleFrom(
+              foregroundColor: Theme.of(ctx).colorScheme.error,
+            ),
+            child: const Text('清除'),
+          ),
+        ],
+      ),
+    );
+    if (mounted && confirmed == true) {
+      await _clearData(SbSegmentSource.aiCache.code);
+    }
+  }
+
   void _showCleanupDialog(ThemeData theme) {
     showDialog(
       context: context,
-      builder: (_) => SimpleDialog(
+      builder: (dialogContext) => SimpleDialog(
         clipBehavior: Clip.hardEdge,
         title: const Text('清理本地数据', style: TextStyle(fontSize: 16)),
         children: [
@@ -706,8 +741,8 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
             title: const Text('清除识别缓存'),
             subtitle: const Text('删除 AI 标记和扫描记录，保留社区与手动标记'),
             onTap: () async {
-              Get.back();
-              await _clearData(SbSegmentSource.aiCache.code);
+              Navigator.pop(dialogContext);
+              await _confirmClearAi();
             },
           ),
           ListTile(

@@ -115,6 +115,7 @@ class SbPolicy {
 /// segment ends the lock; falling behind always permits an immediate speedup.
 class SbSmartThrottle {
   SbThrottleMode _speed = SbThrottleMode.full;
+  SbThrottleMode get speed => _speed;
   double? _frontier;
   void reset() {
     _frontier = null;
@@ -164,6 +165,7 @@ class SbEngineStatus {
   final int? cid;
   final double scannedSec;
   final double speedMultiplier;
+  final SbThrottleMode smartSpeed;
   final double totalSec;
   final String detail;
   final SbModelTier activeTier;
@@ -179,12 +181,22 @@ class SbEngineStatus {
     this.cid,
     this.scannedSec = 0,
     this.speedMultiplier = 0,
+    this.smartSpeed = SbThrottleMode.full,
     this.totalSec = 0,
     this.detail = '',
     this.activeTier = SbModelTier.lite,
     this.lowBattery = false,
     this.forceRescan = false,
   });
+
+  String throttleTitle(SbThrottleMode configured) {
+    if (configured == SbThrottleMode.smart &&
+        (phase == SbEnginePhase.scanning ||
+            (phase == SbEnginePhase.paused && !lowBattery))) {
+      return '${configured.title}${smartSpeed.title}';
+    }
+    return configured.title;
+  }
 
   double get progress =>
       totalSec > 0 ? (scannedSec / totalSec).clamp(0.0, 1.0) : 0.0;
@@ -195,6 +207,7 @@ class SbEngineStatus {
     int? cid,
     double? scannedSec,
     double? speedMultiplier,
+    SbThrottleMode? smartSpeed,
     double? totalSec,
     String? detail,
     SbModelTier? activeTier,
@@ -206,6 +219,7 @@ class SbEngineStatus {
       cid: cid ?? this.cid,
       scannedSec: scannedSec ?? this.scannedSec,
       speedMultiplier: speedMultiplier ?? this.speedMultiplier,
+      smartSpeed: smartSpeed ?? this.smartSpeed,
       totalSec: totalSec ?? this.totalSec,
       detail: detail ?? this.detail,
       activeTier: activeTier ?? this.activeTier,

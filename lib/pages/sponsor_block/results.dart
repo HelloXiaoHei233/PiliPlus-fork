@@ -58,6 +58,8 @@ class SbResults extends StatelessWidget {
                     ? '检出后将实时显示'
                     : st.phase == SbEnginePhase.completed
                     ? '未检测到有效片段'
+                    : st.phase == SbEnginePhase.databaseOnly
+                    ? '暂无匹配'
                     : '暂无片段',
                 textAlign: TextAlign.center,
                 style: theme.textTheme.bodyMedium?.copyWith(

@@ -1,4 +1,9 @@
+import 'package:PiliPlus/common/widgets/pair.dart';
+import 'package:PiliPlus/models/common/sponsor_block/segment_model.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
+import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
+import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
+import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_archive_codec.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_decoder.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
@@ -6,6 +11,8 @@ import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
 import 'package:PiliPlus/utils/update.dart';
 import 'package:battery_plus/battery_plus.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+class _Rules with BlockConfigMixin {}
 
 void main() {
   test('only a valid low reading while discharging pauses automatic scans', () {
@@ -88,8 +95,7 @@ void main() {
           SbThrottleMode.smartForLookahead((boundary + d).toDouble(), start),
       ], expected);
     }
-    final smart = SbSmartThrottle();
-    smart.observe(45, true);
+    final smart = SbSmartThrottle()..observe(45, true);
     expect(smart.select(80, 45, 75), full);
     smart.observe(110, false);
     expect(smart.select(110, 110, 140), balanced);
@@ -99,7 +105,55 @@ void main() {
     smart.observe(2500, true);
     expect(smart.select(90, 60, 90), balanced);
     smart.reset();
+    expect(smart.speed, full);
     expect(smart.select(250, 90, 120), eco);
+  });
+
+  test('smart speed is shown only during scanning and lookahead holds', () {
+    const smart = SbThrottleMode.smart;
+    const scan = SbEngineStatus(phase: SbEnginePhase.scanning);
+    expect(scan.throttleTitle(smart), '智能全速');
+    final balanced = scan.copyWith(smartSpeed: SbThrottleMode.balanced);
+    expect(balanced.throttleTitle(smart), '智能均衡');
+    final hold = scan.copyWith(
+      phase: SbEnginePhase.paused,
+      smartSpeed: SbThrottleMode.eco,
+    );
+    expect(hold.throttleTitle(smart), '智能省电');
+    expect(hold.throttleTitle(SbThrottleMode.full), '全速');
+    expect(hold.copyWith(lowBattery: true).throttleTitle(smart), '智能');
+    for (final phase in [SbEnginePhase.manualPaused, SbEnginePhase.completed]) {
+      expect(hold.copyWith(phase: phase).throttleTitle(smart), '智能');
+    }
+  });
+
+  test('mute prompts instead of auto-skipping without changing the marker', () {
+    final rule = Pair(first: SegmentType.sponsor, second: SkipType.skipOnce);
+    final config = _Rules()
+      ..blockSettings = [rule]
+      ..blockLimit = 1000;
+    final item = SegmentItemModel(
+      uuid: 'manual',
+      category: 'sponsor',
+      segment: [0, 5000],
+      source: SbSegmentSource.manual.code,
+    );
+    SkipType resolve() => SegmentModel.fromItemModel(item, config).skipType;
+
+    for (final type in SkipType.values) {
+      rule.second = type;
+      item.actionType = 'mute';
+      final auto = type == SkipType.alwaysSkip || type == SkipType.skipOnce;
+      expect(resolve(), auto ? SkipType.skipManually : type);
+      expect(item.actionType, 'mute');
+      item.actionType = 'skip';
+      expect(resolve(), type);
+    }
+    rule.second = SkipType.skipOnce;
+    item
+      ..actionType = 'mute'
+      ..segment = [0, 999];
+    expect(resolve(), SkipType.showOnly);
   });
 
   test('an edited AI prediction remains manual through CSV export/import', () {

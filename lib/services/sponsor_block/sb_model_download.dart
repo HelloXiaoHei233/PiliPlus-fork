@@ -25,7 +25,9 @@ class SbModelDownload {
     ..autoUncompress = false;
 
   static Future<String> manifest(Uri uri) async {
-    final client = _client();
+    // GitHub serves JSON with Content-Encoding: gzip. Enforce the size
+    // limit on decoded bytes, not on the much smaller wire representation.
+    final client = _client()..autoUncompress = true;
     const limit = Duration(seconds: 15);
     try {
       final req = await client.getUrl(uri).timeout(limit);
@@ -43,6 +45,23 @@ class SbModelDownload {
     } finally {
       client.close(force: true);
     }
+  }
+
+  static Future<Map<String, dynamic>> readManifest(Uri uri) async {
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(await manifest(uri));
+    } on FormatException {
+      throw const FormatException('模型更新清单格式无效');
+    } on IOException {
+      throw const FormatException('暂时无法检查更新');
+    } on TimeoutException {
+      throw const FormatException('暂时无法检查更新');
+    }
+    if (decoded is! Map<String, dynamic> || decoded['schema'] != 1) {
+      throw const FormatException('模型更新清单格式无效');
+    }
+    return decoded;
   }
 
   static Future<void> asset(
@@ -64,6 +83,7 @@ class SbModelDownload {
       for (int redirects = 0; redirects <= 5; redirects++) {
         if (!allowed(uri)) throw const FormatException('模型下载地址无效');
         final request = await client.getUrl(uri).timeout(timeout);
+        request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
         request.followRedirects = false;
         final response = await request.close().timeout(timeout);
         if (response.isRedirect) {

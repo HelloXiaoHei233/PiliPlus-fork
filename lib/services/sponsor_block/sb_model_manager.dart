@@ -524,16 +524,13 @@ class SbModelManager {
   Future<SbModelRelease?> checkForModelUpdate() async {
     final repo = _releaseRepo.trim();
     if (!RegExp(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$').hasMatch(repo)) {
-      throw const FormatException('当前版本未配置自有模型仓库');
+      throw const FormatException('此版本未启用模型在线更新');
     }
     final uri = Uri.https(
       'raw.githubusercontent.com',
       '/$repo/$_releaseManifestPath',
     );
-    final Object? decoded = jsonDecode(await SbModelDownload.manifest(uri));
-    if (decoded is! Map || decoded['schema'] != 1) {
-      throw const FormatException('模型更新清单格式无效');
-    }
+    final decoded = await SbModelDownload.readManifest(uri);
     final revision = decoded['revision'];
     if (revision is! int || revision < 0) {
       throw const FormatException('模型更新序号无效');

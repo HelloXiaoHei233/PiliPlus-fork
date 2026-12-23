@@ -322,6 +322,121 @@ void main() {
     confidence: 0.9,
   );
   test(
+    'older ZIP and SQLite cannot revert an edited manual category',
+    () async {
+      const bv = 'BVkeepManual';
+      final item = (await store.saveAiSegments(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        segments: [hit],
+      )).single;
+      await store.updateSegmentCategory(item.uuid, SegmentType.sponsor);
+      final old = (await query(bv)).single;
+      final zip = await SbArchiveCodec.exportHybridZip(includeLegacy: false);
+      final snapshot = File('${sandbox.path}/before-edit.db');
+      await db.execute('VACUUM INTO ?', [snapshot.path]);
+      await store.editSegment(
+        bvid: bv,
+        cid: 600,
+        durationMs: 600000,
+        item: old,
+        valid: () => true,
+        replacement: SegmentItemModel.fromNormalizedJson(old.toJson())
+          ..category = SegmentType.outro.name,
+      );
+      for (final file in [zip, snapshot]) {
+        final summary = await SbArchiveCodec.importArchiveFile(file.path);
+        expect(summary.keptLocalCount, 1);
+        expect((await query(bv)).single.category, 'outro');
+      }
+    },
+  );
+
+  test('manual conflicts compare six fields, not rounded metadata', () async {
+    final csv = File('${sandbox.path}/manual.csv');
+    const header =
+        'uuid,bvid,cid,start_ms,end_ms,category,action_type,source,duration_ms,confidence,origin_cid,created_at\n';
+    await csv.writeAsString(
+      '${header}manual-b,bvcase,600,1000,3000,sponsor,mute,2,0,0.87966,,15\n',
+    );
+    await SbArchiveCodec.importArchiveFile(csv.path);
+    // Simulate an older SQLite snapshot with a lower-case prefix.
+    await db.update(
+      'segments',
+      {'bvid': 'bvcase'},
+      where: 'uuid=?',
+      whereArgs: ['manual-b'],
+    );
+    await csv.writeAsString(
+      '${header}manual-b,BVcase,600,1000,3000,sponsor,mute,2,80000,0.8797,400,17\n'
+      'manual-b,BVcase,600,1000,3000,sponsor,mute,2,98000,0.8,300,14\n'
+      'manual-b,BVother,600,1000,3000,sponsor,mute,2,,,,\n'
+      'manual-b,BVcase,601,1000,3000,sponsor,mute,2,,,,\n'
+      'manual-b,BVcase,600,1001,3000,sponsor,mute,2,,,,\n'
+      'manual-b,BVcase,600,1000,3001,sponsor,mute,2,,,,\n'
+      'manual-b,BVcase,600,1000,3000,intro,mute,2,,,,\n'
+      'manual-b,BVcase,600,1000,3000,sponsor,skip,2,,,,\n'
+      'manual-b,BVcase,600,1000,3000,sponsor,mute,0,,,,\n'
+      'broken,BVcase,600,1000,3000,unknown,mute,2,,,,\n',
+    );
+    final result = await SbArchiveCodec.importArchiveFile(csv.path);
+    expect(result.importedCount, 2);
+    expect(result.manualCount, 2);
+    expect(result.keptLocalCount, 6);
+    expect(result.skippedCount, 2);
+    final row = (await db.query(
+      'segments',
+      where: 'uuid=?',
+      whereArgs: ['manual-b'],
+    )).single;
+    expect(row['origin_cid'], 400);
+    expect(row['duration_ms'], 80000);
+    expect(row['confidence'], 0.87966);
+    expect(row['created_at'], 15);
+    expect(row['bvid'], 'BVcase');
+  });
+
+  test('unkeyed snapshot: manual conflicts in and across batches keep first', () async {
+    final file = File('${sandbox.path}/unkeyed.db');
+    final other = await openDatabase(file.path);
+    await other.execute("""CREATE TABLE segments AS SELECT 'unkeyed' AS uuid,
+      'BVunkeyed' AS bvid,600 AS cid,10000 AS start_ms,40000 AS end_ms,
+      0 AS category,0 AS action_type,90000 AS duration_ms,1 AS votes,
+      2 AS source,.89 AS confidence,1 AS created_at""");
+    final batch = other.batch();
+    for (int i = 1; i <= 4000; i++) {
+      batch.rawInsert('INSERT INTO segments VALUES(?,?,?,?,?,?,?,?,?,?,?,?)', [
+        'unkeyed',
+        'BVunkeyed',
+        600,
+        10000,
+        40000,
+        (i == 1 || i == 4000) ? 1 : 0,
+        0,
+        90000,
+        1,
+        2,
+        .88,
+        1,
+      ]);
+    }
+    batch.rawInsert(
+      "INSERT INTO segments SELECT 'bad','BVbad',1,3000,2000,0,0,6000,0,2,.7,0",
+    );
+    await batch.commit(noResult: true);
+    await other.close();
+    final result = await SbArchiveCodec.importArchiveFile(file.path);
+    expect(result.importedCount, 3999);
+    expect(result.keptLocalCount, 2);
+    expect(result.skippedCount, 1);
+    expect(
+      (await query('BVunkeyed')).single.category,
+      SegmentType.sponsor.name,
+    );
+  });
+
+  test(
     'partial restore counts by rank and cannot overwrite a later manual edit',
     () async {
       const bv = 'BVroundtrip';

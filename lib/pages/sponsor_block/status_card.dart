@@ -180,7 +180,9 @@ class SbStatusCard extends StatelessWidget {
                   );
                 }
 
-                final mode = SbThrottleMode.fromCode(Pref.sbThrottleMode).title;
+                final mode = status.throttleTitle(
+                  SbThrottleMode.fromCode(Pref.sbThrottleMode),
+                );
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
