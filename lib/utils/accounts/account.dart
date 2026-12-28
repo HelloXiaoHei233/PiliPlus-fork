@@ -108,10 +108,20 @@ class LoginAccount extends Account {
   late final Map<String, String> grpcHeaders = GrpcHeaders.newHeaders(this);
 
   @override
-  late final String csrf =
+  String get csrf =>
       cookieJar.domainCookies['bilibili.com']!['/']!['bili_jct']!.cookie.value;
 
   bool _hasDelete = false;
+
+  // A cleared or replaced account must not be written back by a late response.
+  bool get isStored =>
+      !_hasDelete && _box.isOpen && identical(_box.get(_midStr), this);
+
+  bool get canRefresh =>
+      type.isNotEmpty &&
+      _accessKey?.isNotEmpty == true &&
+      _refresh?.isNotEmpty == true &&
+      isStored;
 
   @override
   Future<void> delete() {
@@ -151,6 +161,7 @@ class LoginAccount extends Account {
     this._expiresIn,
   }) : type = type ?? {} {
     if (buvid != null) _buvid = buvid;
+    cookieJar.setBuvid3();
   }
 
   factory LoginAccount.fromJson(Map json) => LoginAccount(
@@ -166,7 +177,8 @@ class LoginAccount extends Account {
 
   static int get _nowInSeconds => DateTime.now().millisecondsSinceEpoch ~/ 1000;
 
-  Future<void> refreshTokenIfNeeded([_]) async {
+  Future<void> refreshTokenIfNeeded() async {
+    if (!canRefresh) return;
     try {
       var expiresIn = _expiresIn;
       if (kDebugMode) {
@@ -174,13 +186,14 @@ class LoginAccount extends Account {
       }
       if (expiresIn == null) {
         final oauthInfo = await RefreshHttp.oauthInfo(this);
+        if (!canRefresh) return;
         if (oauthInfo case Success(:final response)) {
           _expiresIn = expiresIn =
               _nowInSeconds + (response['expires_in'] as int);
           await onChange();
         }
       }
-      if (expiresIn == null) return;
+      if (expiresIn == null || !canRefresh) return;
 
       final expiresInDays =
           (expiresIn - _nowInSeconds) / Duration.secondsPerDay;
@@ -189,6 +202,7 @@ class LoginAccount extends Account {
       }
       if (expiresInDays < 5) {
         final refreshToken = await RefreshHttp.refreshToken(this);
+        if (!canRefresh) return;
 
         if (refreshToken case Success(:final response)) {
           if (response['status'] != 0) return;
@@ -203,7 +217,7 @@ class LoginAccount extends Account {
             this,
             session: SESSDATA,
           );
-          if (confirm.isSuccess) {
+          if (confirm.isSuccess && canRefresh) {
             final nowInSeconds = _nowInSeconds;
 
             final token_info = response['token_info'] as Map;
@@ -214,6 +228,7 @@ class LoginAccount extends Account {
             _accessKey = accessKey;
             _refresh = refresh;
             _expiresIn = nowInSeconds + expires_in;
+            grpcHeaders.addAll(GrpcHeaders.newHeaders(this));
 
             final domainCookies = (cookieJar.domainCookies['bilibili.com'] ??= {
               '/': {},
@@ -243,7 +258,7 @@ class LoginAccount extends Account {
 
             await onChange();
 
-            if (type.contains(AccountType.main)) {
+            if (isStored && identical(Accounts.main, this)) {
               await LoginUtils.setWebCookie(this);
             }
           }

@@ -19,7 +19,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:dio_http2_adapter/dio_http2_adapter.dart';
-import 'package:flutter/foundation.dart' show kDebugMode, listEquals;
+import 'package:flutter/foundation.dart' show debugPrint, kDebugMode, listEquals;
 
 class Request {
   static final gzip = ZLibDecoder(gzip: true);
@@ -40,6 +40,10 @@ class Request {
     dio.interceptors.add(accountManager);
     Accounts.refresh();
     LoginUtils.setWebCookie();
+    // Account routing must be installed before any background refresh.
+    for (final account in Accounts.accountMode.whereType<LoginAccount>().toSet()) {
+      unawaited(account.refreshTokenIfNeeded());
+    }
 
     if (Accounts.main.isLogin) {
       final coin = Pref.userInfoCache?.money;
@@ -241,6 +245,13 @@ class Request {
           request: false,
           requestHeader: false,
           responseHeader: false,
+          logPrint: (message) {
+            final text = message.toString();
+            if (text.contains('access_key=') || text.contains('refresh_token=')) {
+              return;
+            }
+            debugPrint(text);
+          },
         ),
       );
     }

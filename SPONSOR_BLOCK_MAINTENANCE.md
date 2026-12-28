@@ -188,7 +188,7 @@ SQLite 保留 `user_version=2`，老库按需补列。修改 schema 时同时测
 
 ## 修改后的最小验证
 
-在已有项目环境中使用 PowerShell 7，Flutter 3.50.3、JDK 21、Gradle 9.5.0。按项目既有方式准备依赖和生成文件后执行：
+在已有项目环境中使用 PowerShell 7，Flutter 3.50.4、JDK 21、Gradle 9.5.0。按项目既有方式准备依赖和生成文件后执行：
 
 ```powershell
 $ErrorActionPreference = 'Stop'

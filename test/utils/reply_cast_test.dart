@@ -42,6 +42,7 @@ void main() {
     expect(medal.colorName, Int64(_medal_color_name));
     expect(medal.colorStart, Int64(_medal_color_start));
 
+    expect(replyInfo.content.emotes['test']!.size, Int64(2));
     expect(replyInfo.content.message, _message);
     expect(replyInfo.content.pictures.first.imgSrc, _imageUrl);
   });
@@ -117,6 +118,11 @@ const _replyHttpJson = {
   "content": {
     "message": _message,
     "members": [],
+    "emote": {
+      "test": {
+        "meta": {"size": 2},
+      },
+    },
     "pictures": [
       {
         "img_src": _imageUrl,

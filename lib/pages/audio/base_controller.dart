@@ -191,7 +191,10 @@ mixin BaseAudioController<T>
     final opening = _opening = Object();
     try {
       _setMediaHeaderIfNeeded(grpc);
-      final media = Media(url, start: commitSelection == null ? start : null);
+      final media = Media(
+        url,
+        start: isFileSource || commitSelection == null ? start : null,
+      );
       await player!.open(media, play: false);
       if (_opening != opening || player == null || sbPageClosed) return;
       if (commitSelection?.call() == false) return;

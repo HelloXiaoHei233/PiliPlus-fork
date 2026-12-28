@@ -137,7 +137,7 @@ class AccountManager extends Interceptor {
       return handler.next(err);
     }
 
-    if (options.method != 'POST') toast(err);
+    if (options.method != 'POST' && options.path != Api.oauthInfo) toast(err);
 
     if (err.response case final res?) {
       if (_boundRequestAccount(options) case final account?) {
@@ -208,6 +208,7 @@ class AccountManager extends Interceptor {
         ),
       );
     }
+    if (account is LoginAccount && !account.isStored) return;
     await account.onChange();
   }
 

@@ -306,12 +306,16 @@ https://api.bilibili.com/x/v2/reply/reply?oid=$oid&pn=1&ps=20&root=$id&type=$typ
   }
 
   static ReplyInfo replyCast(Map res) {
-    Map? emote = res['content']['emote'];
-    if (emote != null) {
-      emote.forEach((key, value) {
-        value['size'] = value['meta']['size'];
-      });
-      res['content']['emotes'] = emote;
+    final content = Map<String, dynamic>.from(res['content'] as Map)
+      ..remove('members');
+    if (content['emote'] case final Map emotes) {
+      content['emotes'] = {
+        for (final entry in emotes.entries)
+          entry.key: {
+            ...entry.value as Map,
+            'size': entry.value['meta']?['size'] ?? entry.value['size'],
+          },
+      };
     }
     final member = res['member'];
     final vip = member['vip'];
@@ -354,10 +358,12 @@ https://api.bilibili.com/x/v2/reply/reply?oid=$oid&pn=1&ps=20&root=$id&type=$typ
         },
     };
     return ReplyInfo.create()..mergeFromProto3Json(
-      res
-        ..['content'].remove('members')
-        ..['id'] = res['rpid']
-        ..['memberV2'] = memberV2,
+      {
+        ...res,
+        'content': content,
+        'id': res['rpid'],
+        'memberV2': memberV2,
+      },
       ignoreUnknownFields: true,
     );
   }

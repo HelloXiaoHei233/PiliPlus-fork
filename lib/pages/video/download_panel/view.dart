@@ -322,6 +322,23 @@ class _DownloadPanelState extends State<DownloadPanel> {
     bool isDownloadAll = false,
     ugc.EpisodeItem? parent,
   }) {
+    // The parent CID often equals the first part. Check each part before
+    // deciding that an entire multi-part episode is already cached.
+    if (episode is ugc.EpisodeItem && episode.pages!.length > 1) {
+      if (!isDownloadAll) return false;
+      var queued = false;
+      for (final part in episode.pages!) {
+        if (_onDownload(
+          indexInSeason: indexInSeason,
+          episode: part,
+          parent: episode,
+        )) {
+          queued = true;
+        }
+      }
+      return queued;
+    }
+
     final cid = episode.cid;
     // on download
     if (cid == null) {
@@ -334,23 +351,6 @@ class _DownloadPanelState extends State<DownloadPanel> {
         SmartDialog.showToast('downloaded');
       }
       return false;
-    }
-
-    if (episode is ugc.EpisodeItem) {
-      final pages = episode.pages!;
-      if (pages.length > 1) {
-        if (isDownloadAll) {
-          for (int i = 0; i < pages.length; i++) {
-            _onDownload(
-              indexInSeason: indexInSeason,
-              episode: pages[i],
-              parent: episode,
-            );
-          }
-          return true;
-        }
-        return false;
-      }
     }
 
     try {

@@ -5,6 +5,8 @@ import 'dart:typed_data';
 import 'package:PiliPlus/grpc/bilibili/app/listener/v1.pb.dart' as listen;
 import 'package:PiliPlus/models/common/video/cdn_type.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
+import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
+import 'package:PiliPlus/pages/audio/offline_controller.dart';
 import 'package:PiliPlus/pages/audio/online_controller.dart'
     show OnlineAudioController;
 import 'package:PiliPlus/pages/video/controller.dart' show VideoSourceRequests;
@@ -22,6 +24,7 @@ import 'package:media_kit/media_kit.dart' show Media, Playable, Player;
 class _DelayedPlayer extends Fake implements Player {
   final opens = <Completer<void>>[];
   final offsets = <Duration?>[];
+  final urls = <String>[];
 
   @override
   void setMediaHeader({
@@ -38,10 +41,27 @@ class _DelayedPlayer extends Fake implements Player {
   }) {
     expect(play, isFalse);
     offsets.add((playable as Media).start);
+    urls.add(playable.uri);
     final result = Completer<void>();
     opens.add(result);
     return result.future;
   }
+}
+
+class _OfflineProbe extends OfflineAudioController {
+  final resets = <String>[];
+
+  @override
+  bool get enableBlock => true;
+
+  @override
+  void resetBlock() => resets.add(audioItem.value!.title);
+
+  @override
+  void updateCurrItem(BiliDownloadEntryInfo item) => audioItem.value = item;
+
+  @override
+  Future<void> onPlay() => Future.value();
 }
 
 class _AudioProbe extends OnlineAudioController {
@@ -373,6 +393,47 @@ void main() {
     await closing;
     expect(committed, [2]);
     expect(audio.plays, 1);
+  });
+
+  test('offline audio-only and DASH opens commit only the latest segments', () async {
+    BiliDownloadEntryInfo entry(String title, bool only) => BiliDownloadEntryInfo(
+      mediaType: 2,
+      hasDashAudio: true,
+      audioOnly: only,
+      isCompleted: true,
+      totalBytes: 128,
+      downloadedBytes: 128,
+      title: title,
+      typeTag: '80',
+      cover: '',
+      preferedVideoQuality: 80,
+      guessedTotalBytes: 128,
+      totalTimeMilli: 60000,
+      danmakuCount: 0,
+      avid: 1,
+      bvid: 'BVtest',
+      pageData: PageInfo(
+        cid: only ? 101 : 102,
+        page: only ? 1 : 2,
+        hasAlias: false,
+        tid: 0,
+      ),
+    )..entryDirPath = title;
+    final player = _DelayedPlayer();
+    final probe = _OfflineProbe()
+      ..player = player
+      ..start = const Duration(seconds: 7)
+      ..playlist = [entry('only', true), entry('both', false)]
+      ..playIndex(0)
+      ..playIndex(1);
+    expect(player.urls.first, endsWith('video.m4s'));
+    expect(player.urls.last, endsWith('audio.m4s'));
+    expect(player.offsets, [const Duration(seconds: 7), null]);
+    player.opens.last.complete();
+    await Future<void>.delayed(Duration.zero);
+    player.opens.first.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(probe.resets, ['both']);
   });
 
   test('expired URLs and mirror ports are handled independently', () {
