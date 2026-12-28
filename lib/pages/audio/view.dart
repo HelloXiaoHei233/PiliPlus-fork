@@ -3,6 +3,7 @@ import 'dart:io' show File;
 import 'package:PiliPlus/common/assets.dart';
 import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/button/icon_button.dart';
+import 'package:PiliPlus/common/widgets/flutter/pop_scope.dart' show popScope;
 import 'package:PiliPlus/common/widgets/flutter/refresh_indicator.dart';
 import 'package:PiliPlus/common/widgets/gesture/tap_gesture_recognizer.dart';
 import 'package:PiliPlus/common/widgets/image/network_img_layer.dart';
@@ -136,7 +137,7 @@ class _AudioPageState extends State<AudioPage> {
 
   @override
   Widget build(BuildContext context) {
-    return SimpleScaffold(
+    final page = SimpleScaffold(
       appBar: _buildAppBar(),
       body: ViewSafeArea.horizontal(
         bottom: true,
@@ -166,6 +167,13 @@ class _AudioPageState extends State<AudioPage> {
         ),
       ),
     );
+    if (!_isOnline) return page;
+    return popScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) _onlineController.cancelActiveSbScanIfOwned();
+      },
+      child: page,
+    );
   }
 
   Widget _buildAppBar() {
@@ -173,7 +181,7 @@ class _AudioPageState extends State<AudioPage> {
       actions: [
         if (_controller.isUgc && _controller.enableBlock)
           Obx(() {
-            if (_controller.segmentProgressList.isNotEmpty) {
+            if (_controller.sbSegmentListRx.isNotEmpty) {
               return IconButton(
                 tooltip: '片段信息',
                 onPressed: _controller.showSBDetail,

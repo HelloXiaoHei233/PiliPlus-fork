@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -46,6 +47,52 @@ void main() {
     },
   );
 
+  test(
+    'custom downloads bound declared and chunked sizes before writing',
+    () async {
+      final root = await Directory.systemTemp.createTemp('sb-custom-limit-');
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() async {
+        await server.close(force: true);
+        await root.delete(recursive: true);
+      });
+      server.listen((request) async {
+        final res = request.response;
+        if (request.uri.path == '/redirect') {
+          await res.redirect(Uri.parse('/valid'));
+          return;
+        }
+        if (request.uri.path == '/large') res.contentLength = 5;
+        res.add([1, 2, 3]);
+        if (request.uri.path != '/valid') res.add([4, 5]);
+        await res.close();
+      });
+      final cancel = Completer<void>();
+      Future<void> fetch(String route, File dest) =>
+          SbModelDownload.customAsset(
+            Uri.http('127.0.0.1:${server.port}', route),
+            dest,
+            4,
+            cancel.future,
+            (_, _) {},
+          );
+      final file = File('${root.path}/model.zip');
+      await expectLater(fetch('/large', file), throwsFormatException);
+      expect(file.existsSync(), isFalse);
+      await expectLater(fetch('/stream', file), throwsFormatException);
+      expect(await file.length(), lessThanOrEqualTo(4));
+      await fetch('/redirect', file);
+      expect(await file.readAsBytes(), [1, 2, 3]);
+      expect(
+        SbModelDownload.customAllowed(
+          Uri.parse('http://a.example/model'),
+          requireHttps: true,
+        ),
+        isFalse,
+      );
+    },
+  );
+
   test('only approved HTTPS hops are followed', () {
     for (final url in [
       'http://github.com/file',
@@ -76,6 +123,38 @@ void main() {
       }
     },
   );
+  test(
+    'a bundled revision excludes obsolete installs and fallback candidates',
+    () async {
+      final root = await Directory.systemTemp.createTemp('sb-floor-');
+      addTearDown(() => root.delete(recursive: true));
+      final old = SbLiteStore(root.path);
+      Future<void> publish(int n) async {
+        final stage = await Directory('${root.path}/stage').create();
+        for (final name in SbLiteStore.files) {
+          await File('${stage.path}/$name').writeAsString('r$n');
+        }
+        await old.publish(stage, n, 'a' * 64);
+      }
+
+      await publish(1);
+      final good = (await old.active())!;
+      await old.confirm(good.key);
+      final current = SbLiteStore(root.path, bundledThrough: 1);
+      expect(await current.active(), isNull);
+      expect(await current.newer(1), isFalse);
+      expect(await current.newer(2), isTrue);
+      await publish(2);
+      final newer = (await current.active())!;
+      expect(newer.revision, 2);
+      expect(await current.reject(good.key), isFalse);
+      expect(await current.reject(newer.key), isTrue);
+      expect(await current.active(), isNull);
+      expect(await current.newer(2), isFalse);
+      expect(await current.newer(3), isTrue);
+    },
+  );
+
   test(
     'corrupt, missing and failing releases fall back persistently to last good',
     () async {

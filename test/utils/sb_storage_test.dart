@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
@@ -396,6 +397,199 @@ void main() {
     expect(row['created_at'], 15);
     expect(row['bvid'], 'BVcase');
   });
+
+  for (final (name, key) in const [
+    ('uuid', ', PRIMARY KEY(uuid))'),
+    ('pair', ', PRIMARY KEY(uuid,source))'),
+    ('legacy', ')'),
+    ('compound', ', PRIMARY KEY(uuid,created_at)) WITHOUT ROWID'),
+  ]) {
+    test(
+      'snapshot validates before selection and normalizes BV: $name',
+      () async {
+        final file = File('${sandbox.path}/dirty-$name.db');
+        final other = await openDatabase(file.path);
+        final bv = 'BV${name}AbC';
+        await other.execute("""CREATE TABLE segments(
+        uuid TEXT, bvid TEXT, cid INT, start_ms INT, end_ms INT,
+        category INT, action_type INT, duration_ms INT, votes INT,
+        source INT, confidence REAL, created_at INT$key""");
+        if (name == 'legacy' || name == 'compound') {
+          await other.execute("""INSERT INTO segments VALUES
+          ('good-$name','$bv',600,1,2,1.5,0,0,1,0,NULL,0)""");
+        }
+        await other.execute("""INSERT INTO segments VALUES
+        ('good-$name',char(9)||' bv${name}AbC '||char(160),600,1,2,0,0,NULL,NULL,0,NULL,1),
+        ('ai-$name',' bv${name}AbC ',600,3,3,0,0,0,1,1,0.9,1),
+        ('mixed-$name',' Bv${name}AbC ',600,1,2,0,0,0,1,0,NULL,1),
+        ('null-$name',NULL,600,1,2,0,0,0,1,0,NULL,1),
+        ('time-$name','$bv',600,3,2,0,0,0,1,1,NULL,1),
+        ('cat-$name','$bv',600,1,2,1.5,0,0,1,0,NULL,1),
+        ('act-$name','$bv',600,1,2,0,999,0,1,4,NULL,1),
+        ('cid-$name','$bv',-1,1,2,0,0,0,1,0,NULL,1),
+        ('votes-$name','$bv',600,1,2,0,0,0,'bad',2,NULL,1),
+        (' ', '$bv',600,1,2,0,0,0,1,0,NULL,1)""");
+        if (name == 'uuid') {
+          await other.execute("""INSERT INTO segments VALUES
+          (NULL,'$bv',600,1,2,0,0,0,1,0,NULL,1)""");
+        }
+        await other.close();
+        final result = await SbArchiveCodec.importArchiveFile(file.path);
+        expect(result.importedCount, 3);
+        expect(result.skippedCount, name == 'pair' ? 7 : 8);
+        expect(result.keptLocalCount, 0);
+        expect(
+          (await query(bv)).map((s) => s.uuid),
+          unorderedEquals(['good-$name', 'ai-$name']),
+        );
+        expect((await query('Bv${name}AbC')).single.uuid, 'mixed-$name');
+      },
+    );
+  }
+
+  test(
+    'scan aliases keep newest completion, counting each changed key once',
+    () async {
+      final file = File('${sandbox.path}/alias.db');
+      final other = await openDatabase(file.path);
+      await other.execute("""CREATE TABLE segments(
+      uuid TEXT PRIMARY KEY, bvid TEXT, cid INT, start_ms INT, end_ms INT,
+      category INT, action_type INT, duration_ms INT, votes INT,
+      source INT, confidence REAL, created_at INT)""");
+      await other.execute("""CREATE TABLE scan_state(
+      bvid TEXT,cid INT,model_key TEXT,completed_at INT)""");
+      await other.execute("""INSERT INTO scan_state VALUES
+      (' bvaBc ',1,'k',300),('BVaBc',1,'k',200),
+      ('BVaBc',2,'k',200),(' bvaBc ',2,'k',300),
+      (' bvaBc ',3,'k',400),('BVaBc',2,'k','bad')""");
+      await other.close();
+      await db.execute("""INSERT INTO scan_state VALUES
+      ('BVaBc',1,'k',150),('BVaBc',3,'k',600)""");
+      expect(
+        (await SbArchiveCodec.importArchiveFile(file.path)).restoredScans,
+        2,
+      );
+      expect(
+        (await SbArchiveCodec.importArchiveFile(file.path)).restoredScans,
+        0,
+      );
+      expect(
+        await store.isAiScanComplete(bvid: 'bvaBc', cid: 2, modelKey: 'k'),
+        isTrue,
+      );
+      final rows = await db.query(
+        'scan_state',
+        where: 'model_key=?',
+        whereArgs: ['k'],
+        orderBy: 'cid',
+      );
+      expect(rows.map((row) => row['completed_at']), [300, 300, 600]);
+    },
+  );
+
+  test('composite-key snapshots can be imported without rowid', () async {
+    final source = File('${sandbox.path}/composite.db');
+    final other = await openDatabase(source.path);
+    await other.execute("""CREATE TABLE segments(
+      uuid TEXT, bvid TEXT, cid INT, start_ms INT, end_ms INT,
+      category INT, action_type INT, duration_ms INT, votes INT,
+      source INT, confidence REAL, created_at INT,
+      PRIMARY KEY(uuid,source)) WITHOUT ROWID""");
+    await other.execute("""INSERT INTO segments VALUES
+      ('direct','BVdirect',600,1000,2000,0,0,20000,1,0,NULL,1)""");
+    await other.close();
+    final summary = await SbArchiveCodec.importArchiveFile(source.path);
+    expect(summary.importedCount, 1);
+    expect((await query('BVdirect')).single.uuid, 'direct');
+  });
+
+  test('unkeyed snapshots prefer active AI in either input order', () async {
+    final source = File('${sandbox.path}/duplicated.db');
+    final other = await openDatabase(source.path);
+    await other.execute(
+      """CREATE TABLE segments AS SELECT 'dup-a' AS uuid,
+      'BVdupa' AS bvid,600 AS cid,1000 AS start_ms,3000 AS end_ms,
+      0 AS category,0 AS action_type,90000 AS duration_ms,1 AS votes,
+      1 AS source,.89 AS confidence,1 AS created_at,'s0.85|o0.65' AS policy_key""",
+    );
+    await other.execute("""CREATE TABLE sb_policy_meta AS
+      SELECT 1 AS id,'s0.85|o0.65' AS active_policy_key""");
+    await other.execute("""INSERT INTO segments VALUES
+      ('dup-a','BVdupa',600,8000,9000,0,0,90000,1,1,.8,2,'s0.72|o0.65'),
+      ('dup-b','BVdupb',600,8000,9000,0,0,90000,1,1,.8,2,'s0.72|o0.65'),
+      ('dup-b','BVdupb',600,1000,3000,0,0,90000,1,1,.9,3,'s0.85|o0.65'),
+      ('dup-b','BVdupb',600,5000,7000,0,0,90000,1,1,.9,4,'s0.85|o0.65')""");
+    await other.close();
+    final result = await SbArchiveCodec.importArchiveFile(source.path);
+    expect(result.importedCount, 2);
+    expect(result.skippedCount, 3);
+    for (final bv in ['BVdupa', 'BVdupb']) {
+      expect((await query(bv)).single.segment, [1000, 3000]);
+    }
+  });
+
+  test(
+    'shared ZIP omits private counters and never overwrites backup',
+    () async {
+      await store.recordAiScannedVideo();
+      final previous = (await store.getLocalStats()).aiScannedVideos;
+      await store.resetStats();
+      expect((await store.getLocalStats()).aiScannedVideos, previous);
+      final personal = await SbArchiveCodec.exportHybridZip(
+        includeLegacy: false,
+      );
+      final shared = await SbArchiveCodec.exportHybridZip(
+        includeLegacy: false,
+        share: true,
+      );
+      expect(shared.path, isNot(personal.path));
+      for (final f in [personal, shared]) {
+        final archive = ZipDecoder().decodeBytes(await f.readAsBytes());
+        final meta = jsonDecode(
+          utf8.decode(archive.findFile('metadata.json')!.content),
+        ) as Map;
+        expect(meta.containsKey('stats'), f == personal);
+        if (f == shared) expect(archive.findFile('scan_state.jsonl'), isNull);
+      }
+      await shared.setLastModified(
+        DateTime.now().subtract(const Duration(days: 2)),
+      );
+      await SbArchiveCodec.pruneSharedArchives();
+      expect(shared.existsSync(), isFalse);
+      expect(personal.existsSync(), isTrue);
+    },
+  );
+
+  test(
+    'stopping between CSV commits publishes exactly one partial import',
+    () async {
+      final csv = File('${sandbox.path}/cancel.csv');
+      final rows = List.generate(4001, (i) => 'BVstop,1,3,stop-$i,sponsor,600');
+      await csv.writeAsString(
+        'videoID,startTime,endTime,UUID,category,cid\n${rows.join('\n')}',
+      );
+      var stop = false;
+      final events = <SbDataChange>[];
+      final subscription = store.changes.listen(events.add);
+      addTearDown(subscription.cancel);
+      await expectLater(
+        SbArchiveCodec.importArchiveFile(
+          csv.path,
+          cancelled: () => stop,
+          onProgress: (n, _) => stop = n == 4000,
+        ),
+        throwsA(
+          isA<SbPartialImport>().having(
+            (e) => e.cause,
+            'cause',
+            isA<SbImportCancelled>(),
+          ),
+        ),
+      );
+      expect(await query('BVstop'), hasLength(4000));
+      expect(events, [SbDataChange.imported]);
+    },
+  );
 
   test('unkeyed snapshot: manual conflicts in and across batches keep first', () async {
     final file = File('${sandbox.path}/unkeyed.db');

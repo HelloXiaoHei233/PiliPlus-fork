@@ -76,6 +76,43 @@ import 'package:media_kit/media_kit.dart' hide Subtitle;
 
 typedef SubtitleData = ({bool isData, String id});
 
+// Page-local choices outlive a player retry, but not a newer media choice.
+// A covered route may finish fetching; it may not touch the shared tracks.
+class VideoSourceRequests {
+  int generation = 0;
+  bool fetching = false;
+  bool showing = true;
+  bool deferred = false;
+  bool wasCovered = false;
+
+  int replace({bool fetch = false}) {
+    fetching = fetch;
+    deferred = false;
+    wasCovered = false;
+    return ++generation;
+  }
+
+  void cover() {
+    showing = false;
+    if (fetching) wasCovered = true;
+  }
+
+  bool accept(
+    int request, {
+    required bool ownsPlayer,
+    bool background = false,
+  }) {
+    if (generation != request) return false;
+    if (ownsPlayer && (showing || background)) return true;
+    deferred = true;
+    return false;
+  }
+
+  void finish(int request) {
+    if (generation == request) fetching = false;
+  }
+}
+
 class VideoDetailController extends GetxController
     with GetTickerProviderStateMixin, BlockMixin {
   /// 路由传参
@@ -702,25 +739,36 @@ class VideoDetailController extends GetxController
   }
 
   /// 更新画质、音质
-  void updatePlayer() async {
-    final generation = _mediaGeneration;
-    if (_shareAudio && !MultiThreadProxy.isRunning) {
-      await MultiThreadProxy.start();
-      if (!_isCurrentMedia(generation)) return;
-    }
+  Future<void> updatePlayer() async {
+    if (!_canPresent) return;
     final currentVideoQa = this.currentVideoQa.value;
     if (currentVideoQa == null) return;
+    final startProxy = _needsProxy && !MultiThreadProxy.isRunning;
+    final generation = sources.replace(fetch: startProxy);
+    if (startProxy) {
+      try {
+        await MultiThreadProxy.start();
+      } finally {
+        sources.finish(generation);
+      }
+      if (!_accept(generation)) return;
+    }
+    final playing = sources.wasCovered
+        ? playerStatus?.isPlaying ?? false
+        : plPlayerController.playerStatus.isPlaying;
+    if (!sources.wasCovered) playedTime = plPlayerController.resumePosition;
+    defaultST = null;
     _autoPlay.value = true;
-    playedTime = plPlayerController.initialSeekFor(bvid, cid.value)?.position ??
-        plPlayerController.videoPlayerController?.state.position;
     plPlayerController
       ..isBuffering.value = false
       ..buffered.value = 0;
 
     firstVideo = findVideoByQa(currentVideoQa.code, setCodecs: true);
+    MultiThreadProxy.release(videoUrl);
     videoUrl = MultiThreadProxy.wrap(
       VideoUtils.getCdnUrl(firstVideo.playUrls),
       firstVideo,
+      previousAudioUrl: audioUrl,
     );
 
     /// 根据currentAudioQa 重新设置audioUrl
@@ -748,16 +796,41 @@ class VideoDetailController extends GetxController
       }
     }
 
-    playerInit();
+    await playerInit(autoplay: playing);
   }
 
-  Future<void>? initPlayerIfNeeded(bool autoFullScreenFlag) {
+  Future<void> reloadPlayback([Duration? position, bool? playing]) {
+    return queryVideoUrl(
+      fromReset: true,
+      resume: (position: position, playing: playing),
+    );
+  }
+
+  void resumePage() {
+    sources.showing = true;
+    if (!_canPresent || isQuerying) return;
+    if (!isFileSource && (sources.deferred || videoUrl == null)) {
+      if (videoUrl == null || !autoPlay) {
+        queryVideoUrl(fromReset: videoUrl != null);
+      } else {
+        reloadPlayback(playedTime ?? Duration.zero, playerStatus?.isPlaying);
+      }
+    } else if (autoPlay || plPlayerController.preInitPlayer) {
+      playerInit(autoplay: autoPlay && (playerStatus?.isPlaying ?? false));
+    }
+  }
+
+  Future<void>? initPlayerIfNeeded(
+    bool autoFullScreenFlag, {
+    bool fresh = false,
+  }) {
     if (_autoPlay.value ||
         (plPlayerController.preInitPlayer && !plPlayerController.processing) &&
             (isFileSource
                 ? true
                 : videoPlayerKey.currentState?.mounted == true)) {
       return playerInit(
+        fresh: fresh,
         autoFullScreenFlag: autoFullScreenFlag && _autoPlay.value,
       );
     }
@@ -767,7 +840,29 @@ class VideoDetailController extends GetxController
   Future<void> playerInit({
     bool? autoplay,
     bool autoFullScreenFlag = false,
+    bool fresh = false,
+    bool background = false,
   }) async {
+    final generation = sources.generation;
+    bool current() =>
+        _ownsPlayer &&
+        (sources.showing || background) &&
+        generation == sources.generation;
+    if (!current() || (!isFileSource && videoUrl == null)) return;
+    final expired =
+        !isFileSource &&
+        (MultiThreadProxy.expired(videoUrl) ||
+            MultiThreadProxy.expired(audioUrl));
+    final invalid =
+        MultiThreadProxy.invalidated(videoUrl) ||
+        MultiThreadProxy.invalidated(audioUrl);
+    if (!isFileSource && (invalid || (expired && !fresh))) {
+      // The shared player may still belong to the page we just left.
+      return reloadPlayback(
+        defaultST ?? playedTime ?? Duration.zero,
+        autoplay ?? autoPlay,
+      );
+    }
     Duration? seek = defaultST ?? playedTime;
     if (seek == .zero) seek = null;
     seek ??= getFirstSegment();
@@ -792,6 +887,20 @@ class VideoDetailController extends GetxController
       bvid: bvid,
       cid: cid.value,
       autoplay: autoplay ?? _autoPlay.value,
+      isCurrent: current,
+      // Do not recursively renew a newly returned, already-expired manifest.
+      onExpired: isFileSource || expired
+          ? null
+          : (position, playing) async {
+              if (!_ownsPlayer ||
+                  isQuerying ||
+                  generation != sources.generation) {
+                return;
+              }
+              if (sources.showing || playing == true) {
+                await reloadPlayback(position, playing);
+              }
+            },
       epid: isUgc ? null : epId,
       seasonId: isUgc ? null : seasonId,
       pgcType: isUgc ? null : pgcType,
@@ -807,7 +916,7 @@ class VideoDetailController extends GetxController
       rotate: _rotate,
     );
 
-    if (isClosed) return;
+    if (!current()) return;
 
     if (plPlayerController.enableBlock) {
       initSkip();
@@ -826,11 +935,20 @@ class VideoDetailController extends GetxController
     defaultST = null;
   }
 
-  bool isQuerying = false;
-  int _mediaGeneration = 0;
+  final sources = VideoSourceRequests();
+  bool get isQuerying => sources.fetching;
   bool get _shareAudio => isUgc && MultiThreadProxy.shareAudio;
-  bool _isCurrentMedia(int generation) =>
-      !isClosed && !sbPageClosed && generation == _mediaGeneration;
+  bool get _needsProxy => MultiThreadProxy.enable || _shareAudio;
+  bool get _ownsPlayer =>
+      !isClosed &&
+      !sbPageClosed &&
+      PlPlayerController.playOwner?.tag == heroTag;
+  bool get _canPresent => _ownsPlayer && sources.showing;
+  bool _accept(int generation, {bool background = false}) => sources.accept(
+    generation,
+    ownsPlayer: _ownsPlayer,
+    background: background,
+  );
 
   final languages = Rxn<List<LanguageItem>>();
   final currLang = Rxn<String>();
@@ -841,7 +959,11 @@ class VideoDetailController extends GetxController
       return;
     }
     currLang.value = language;
-    queryVideoUrl(fromReset: true);
+    if (videoUrl != null && autoPlay) {
+      reloadPlayback();
+    } else {
+      queryVideoUrl(fromReset: true);
+    }
   }
 
   Future<LoadingState<PlayUrlModel>> _getVideoUrl(int quality) {
@@ -858,13 +980,12 @@ class VideoDetailController extends GetxController
     );
   }
 
-  Future<void> _supplementVideoQualities() async {
-    final current = data;
+  Future<void> _supplementVideoQualities(PlayUrlModel current) async {
     final quality = current.missingVideoQualityBelowHighest;
     if (quality == -1) return;
     final result = await _getVideoUrl(quality);
     if (result case Success(:final response)) {
-      if (identical(data, current)) current.dash!.video!.merge(response.dash?.video);
+      current.dash!.video?.merge(response.dash?.video);
     }
   }
 
@@ -873,32 +994,65 @@ class VideoDetailController extends GetxController
   // 视频链接
   /// TODO: merge [DownloadHttp.getVideoUrl].
   Future<void> queryVideoUrl({
+    ({Duration? position, bool? playing})? resume,
     bool fromReset = false,
     bool autoFullScreenFlag = false,
   }) async {
     if (isFileSource) {
       return initPlayerIfNeeded(autoFullScreenFlag);
     }
-    if (isQuerying) {
-      return;
-    }
-    isQuerying = true;
-    final generation = _mediaGeneration;
+    if (isClosed || sbPageClosed || (isQuerying && !fromReset)) return;
+    final generation = sources.replace(fetch: true);
     try {
-      await _queryVideoUrl(fromReset, autoFullScreenFlag);
+      await _queryVideoUrl(fromReset, autoFullScreenFlag, resume);
     } finally {
-      if (generation == _mediaGeneration) isQuerying = false;
+      sources.finish(generation);
     }
   }
 
   @pragma('vm:prefer-inline')
-  Future<void> _queryVideoUrl(bool fromReset, bool autoFullScreenFlag) async {
-    final generation = _mediaGeneration;
+  Future<void> _queryVideoUrl(
+    bool fromReset,
+    bool autoFullScreenFlag,
+    ({Duration? position, bool? playing})? resume,
+  ) async {
+    final generation = sources.generation;
+    // An explicit media-key resume can renew an expired source off-screen.
+    // Merely covering a foreground request must never grant that permission.
+    final background =
+        !sources.showing && resume?.playing == true && _ownsPlayer;
+    bool current() => _accept(generation, background: background);
+    Future<void>? open() {
+      sources.finish(generation);
+      if (resume == null) {
+        return initPlayerIfNeeded(
+          autoFullScreenFlag && !sources.wasCovered,
+          fresh: true,
+        );
+      }
+      defaultST = null;
+      // Never borrow the position or playback state of the page just popped.
+      final returned = sources.wasCovered;
+      if (!returned) {
+        playedTime = resume.position ?? plPlayerController.resumePosition;
+      }
+      return playerInit(
+        fresh: true,
+        background: background,
+        autoplay: returned
+            ? playerStatus?.isPlaying ?? false
+            : resume.playing ?? plPlayerController.playerStatus.isPlaying,
+      );
+    }
+
+    if (!current()) return;
+
     if (plPlayerController.enableSponsorBlock && isBlock && !fromReset) {
       querySponsorBlock(bvid: bvid, cid: cid.value);
     }
     if (PlatformUtils.isMobile || Platform.isLinux) {
       final isWiFi = await ConnectivityUtils.isWiFi;
+      if (!current()) return;
       if (plPlayerController.cacheVideoQa == null) {
         plPlayerController
           ..cacheVideoQa = isWiFi
@@ -911,17 +1065,20 @@ class VideoDetailController extends GetxController
       preferCodecs = isWiFi ? Pref.preferCodecs : Pref.preferCodecsCellular;
     }
 
-    if (!_isCurrentMedia(generation)) return;
+    if (!current()) return;
     final result = await _getVideoUrl(VideoQuality.hdrVivid.code);
-    if (!_isCurrentMedia(generation)) return;
+    if (!current()) return;
 
     if (result case Success(:final response)) {
-      data = response;
-      if (data.dash != null) {
-        await _supplementVideoQualities();
-        if (_shareAudio && !MultiThreadProxy.isRunning) await MultiThreadProxy.start();
-        if (!_isCurrentMedia(generation)) return;
+      if (response.dash != null) {
+        await _supplementVideoQualities(response);
+        if (!current()) return;
+        if (_needsProxy && !MultiThreadProxy.isRunning) {
+          await MultiThreadProxy.start();
+        }
+        if (!current()) return;
       }
+      data = response;
 
       languages.value = data.language?.items;
       currLang.value = data.curLanguage;
@@ -953,6 +1110,8 @@ class VideoDetailController extends GetxController
       final dash = data.dash;
       if (dash == null) {
         if (data.durl case final durl?) {
+          MultiThreadProxy.release(videoUrl);
+          MultiThreadProxy.release(audioUrl);
           // it will cause all files to be opened simultaneously
           if (durl.length > 1) {
             // TODO: refa
@@ -982,7 +1141,7 @@ class VideoDetailController extends GetxController
           _setVideoHeight();
           currentDecodeFormats = VideoDecodeFormatType.AVC;
           currentVideoQa.value = videoQuality;
-          await initPlayerIfNeeded(autoFullScreenFlag);
+          await open();
           return;
         } else {
           SmartDialog.showToast('视频资源不存在');
@@ -1021,6 +1180,7 @@ class VideoDetailController extends GetxController
       currentDecodeFormats = targetDecode;
       currentVideoQa.value = VideoQuality.fromCode(targetQuality);
       _setVideoHeight();
+      MultiThreadProxy.release(videoUrl);
       videoUrl = MultiThreadProxy.wrap(
         VideoUtils.getCdnUrl(firstVideo.playUrls),
         firstVideo,
@@ -1042,6 +1202,7 @@ class VideoDetailController extends GetxController
         );
         currentAudioQa = AudioQuality.fromCode(firstAudio.id);
       } else {
+        MultiThreadProxy.release(audioUrl);
         audioUrl = '';
       }
       if (plPlayerController.enableSponsorBlock && isUgc) {
@@ -1052,7 +1213,7 @@ class VideoDetailController extends GetxController
           resolvedAudioUrl: audioUrl,
         ));
       }
-      await initPlayerIfNeeded(autoFullScreenFlag);
+      await open();
     } else {
       _autoPlay.value = false;
       videoState.value = false;
@@ -1335,8 +1496,7 @@ class VideoDetailController extends GetxController
   }
 
   void onReset({bool isStein = false}) {
-    _mediaGeneration++;
-    isQuerying = false;
+    sources.replace();
     MultiThreadProxy.release(videoUrl);
     MultiThreadProxy.release(audioUrl);
     if (isFileSource) {
@@ -1493,6 +1653,7 @@ class VideoDetailController extends GetxController
         }
       } catch (_) {}
     }
+    final audio = audioUrl;
     AudioPage.toAudioPage(
       itemType: 1,
       id: id,
@@ -1501,7 +1662,7 @@ class VideoDetailController extends GetxController
       from: from,
       heroTag: _autoPlay.value ? heroTag : null,
       start: playedTime,
-      audioUrl: audioUrl,
+      audioUrl: MultiThreadProxy.usableAudio(audio) ? audio : null,
       grpc: false,
       extraId: extraId,
       offline: isFileSource,
@@ -1637,6 +1798,8 @@ class VideoDetailController extends GetxController
           TextButton(
             onPressed: () {
               Get.back();
+              if (!_canPresent || videoUrl.isEmpty) return;
+              sources.replace();
               this.videoUrl = videoUrl;
               this.audioUrl = audioUrl;
               playerInit();

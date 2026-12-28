@@ -39,6 +39,18 @@ abstract final class Update {
     return latest;
   }
 
+  static List<Map> releaseList(Object? data) {
+    if (data is! List || data.isEmpty) {
+      throw const FormatException('发布列表无效');
+    }
+    final entries = data
+        .whereType<Map>()
+        .where((r) => r['tag_name'] is String)
+        .toList();
+    if (entries.isEmpty) throw const FormatException('发布信息无效');
+    return entries;
+  }
+
   // 检查更新
   static Future<void> checkUpdate([bool isAuto = true]) async {
     if (kDebugMode) return;
@@ -53,16 +65,11 @@ abstract final class Update {
           extra: {'account': const NoAccount()},
         ),
       );
-      if (res.data is Map || res.data.isEmpty) {
-        if (!isAuto) {
-          SmartDialog.showToast('检查更新失败，GitHub接口未返回数据，请检查网络');
-        }
-        return;
-      }
+      final entries = releaseList(res.data);
       final Map data;
       final bool upToDate;
       if (_fork) {
-        final latest = pickLatestForkAndroidRelease(res.data as List);
+        final latest = pickLatestForkAndroidRelease(entries);
         if (latest == null) {
           if (!isAuto) SmartDialog.showToast('暂无可用的 Android 发布版');
           return;
@@ -70,9 +77,10 @@ abstract final class Update {
         data = latest.$2;
         upToDate = BuildConfig.versionCode >= latest.$1;
       } else {
-        data = res.data[0];
-        final latest =
-            DateTime.parse(data['created_at']).millisecondsSinceEpoch ~/ 1000;
+        data = entries.first;
+        final created = data['created_at'];
+        if (created is! String) throw const FormatException('发布时间无效');
+        final latest = DateTime.parse(created).millisecondsSinceEpoch ~/ 1000;
         upToDate = BuildConfig.buildTime >= latest;
       }
       if (upToDate) {
@@ -160,18 +168,21 @@ abstract final class Update {
   static Future<void> onDownload(Map data, {String? ext}) async {
     SmartDialog.dismiss();
     try {
+      final assets = data['assets'];
+      if (assets is! List) throw const FormatException('发布附件无效');
       void download(String plat) {
-        if (data['assets'].isNotEmpty) {
-          for (Map<String, dynamic> i in data['assets']) {
-            final String name = i['name'];
-            if (name.contains(plat) &&
-                (ext == null || ext.isEmpty ? true : name.endsWith(ext))) {
-              PageUtils.launchURL(i['browser_download_url']);
-              return;
-            }
+        for (final item in assets.whereType<Map>()) {
+          final name = item['name'];
+          final url = item['browser_download_url'];
+          if (name is String &&
+              url is String &&
+              name.contains(plat) &&
+              (ext == null || ext.isEmpty || name.endsWith(ext))) {
+            PageUtils.launchURL(url);
+            return;
           }
-          throw UnsupportedError('platform not found: $plat');
         }
+        throw UnsupportedError('platform not found: $plat');
       }
 
       if (Platform.isAndroid) {
@@ -181,7 +192,7 @@ abstract final class Update {
         if (_fork) {
           for (final abi in androidInfo.supportedAbis) {
             final file = 'PiliPlus_android_$abi.apk';
-            if ((data['assets'] as List).any((a) => a['name'] == file)) {
+            if (assets.whereType<Map>().any((a) => a['name'] == file)) {
               PageUtils.launchURL(
                 '$_source/releases/download/${data['tag_name']}/$file',
               );

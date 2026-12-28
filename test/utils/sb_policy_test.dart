@@ -26,6 +26,29 @@ void main() {
     }
   });
 
+  test('malformed release responses cannot reach unchecked casts', () {
+    for (final value in [
+      null,
+      'html',
+      42,
+      {},
+      [],
+      [null, 1],
+      [
+        {'tag_name': 3},
+      ],
+    ]) {
+      expect(() => Update.releaseList(value), throwsFormatException);
+    }
+    expect(
+      Update.releaseList([
+        null,
+        {'tag_name': 'android-5721'},
+      ]),
+      hasLength(1),
+    );
+  });
+
   test('fork updates select the highest stable numeric tag', () {
     Map release(String code) => {
       'draft': false,

@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:PiliPlus/http/init.dart';
 import 'package:PiliPlus/services/logger.dart' show logger;
 import 'package:PiliPlus/services/sponsor_block/sb_fbank.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
@@ -11,7 +10,6 @@ import 'package:PiliPlus/services/sponsor_block/sb_custom_store.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_download.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ort_client.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
-import 'package:PiliPlus/utils/accounts/account.dart' show NoAccount;
 import 'package:PiliPlus/services/sponsor_block/sb_cleanup.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:PiliPlus/utils/storage.dart';
@@ -92,7 +90,10 @@ class SbModelManager {
   static const int _maxModelMetadataBytes = 2 * 1024 * 1024;
   static const _requiredFiles = SbLiteStore.files;
 
-  SbLiteStore get _lite => SbLiteStore(_modelsRootDir);
+  // v1.6 predates r1. Raise this only when the APK includes that update.
+  static const _bundledThrough = 0;
+  SbLiteStore get _lite =>
+      SbLiteStore(_modelsRootDir, bundledThrough: _bundledThrough);
   SbModelInfo? _managedInfo;
   SbModelInfo _managed(int revision) {
     if (_managedInfo?.version != 'r$revision')
@@ -623,16 +624,12 @@ class SbModelManager {
         );
       };
       if (release == null) {
-        await Request.dio.download(
-          url,
-          tmpZip.path,
-          cancelToken: token,
-          options: Options(
-            extra: {'account': const NoAccount()},
-            receiveTimeout: const Duration(minutes: 20),
-            followRedirects: true,
-          ),
-          onReceiveProgress: onProgress,
+        await SbModelDownload.customAsset(
+          Uri.parse(url),
+          tmpZip,
+          _maxModelArchiveBytes,
+          token.whenCancel.then<void>((_) {}),
+          onProgress,
         );
       } else {
         await SbModelDownload.asset(

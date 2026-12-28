@@ -132,7 +132,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   bool get pipNoDanmaku =>
       videoDetailController.plPlayerController.pipNoDanmaku;
 
-  bool isShowing = true;
+  bool get isShowing => videoDetailController.sources.showing;
 
   bool get isFullScreen =>
       videoDetailController.plPlayerController.isFullScreen.value;
@@ -191,7 +191,10 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   }
 
   void positionListener(Duration position) {
-    videoDetailController.playedTime = position;
+    if (plPlayerController?.sourceOwner?.tag == heroTag &&
+        PlPlayerController.playOwner?.tag == heroTag) {
+      videoDetailController.playedTime = position;
+    }
   }
 
   @override
@@ -227,6 +230,10 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
 
   // 播放器状态监听
   Future<void> playerListener(PlayerStatus status) async {
+    if (plPlayerController?.sourceOwner?.tag != heroTag ||
+        PlPlayerController.playOwner?.tag != heroTag) {
+      return;
+    }
     _overlayContext?.refresh();
 
     final state = videoDetailController.scrollKey.currentState;
@@ -377,7 +384,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   // 离开当前页面时
   void didPushNext() {
     super.didPushNext();
-    isShowing = false;
+    videoDetailController.sources.cover();
 
     removeObserverMobile(this);
 
@@ -387,10 +394,15 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
 
     introController.cancelTimer();
 
+    final loadingFirstUrl =
+        !videoDetailController.isFileSource && videoDetailController.videoUrl == null;
+    final pendingPlay = loadingFirstUrl || plPlayerController?.pendingAutoPlay == true;
     videoDetailController
       ..videoState.value = false
       ..cancelBlockListener()
-      ..playerStatus = plPlayerController?.playerStatus
+      ..playerStatus = videoDetailController.autoPlay && pendingPlay
+          ? PlayerStatus.playing
+          : plPlayerController?.playerStatus
       ..brightness = plPlayerController?.brightness.value;
     if (plPlayerController != null) {
       videoDetailController.makeHeartBeat();
@@ -409,8 +421,6 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
     if (videoDetailController.plPlayerController.isCloseAll) {
       return;
     }
-
-    isShowing = true;
 
     addObserverMobile(this);
 
@@ -445,15 +455,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
     plPlayerController
       ?..addStatusLister(playerListener)
       ..addPositionListener(positionListener);
-    if (videoDetailController.autoPlay) {
-      videoDetailController.playerInit(
-        autoplay: videoDetailController.playerStatus?.isPlaying ?? false,
-      );
-    } else if (videoDetailController.plPlayerController.preInitPlayer &&
-        !videoDetailController.isQuerying &&
-        videoDetailController.videoUrl != null) {
-      videoDetailController.playerInit();
-    }
+    videoDetailController.resumePage();
   }
 
   @override

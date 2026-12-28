@@ -64,14 +64,37 @@ class SbModelDownload {
     return decoded;
   }
 
+  static bool customAllowed(Uri uri, {required bool requireHttps}) =>
+      (uri.scheme == 'https' || (!requireHttps && uri.scheme == 'http')) &&
+      uri.host.isNotEmpty &&
+      uri.userInfo.isEmpty;
+
+  static Future<void> customAsset(
+    Uri uri,
+    File file,
+    int limit,
+    Future<void> cancelled,
+    void Function(int, int) progress,
+  ) => _download(uri, file, limit, cancelled, progress, custom: true);
+
   static Future<void> asset(
     Uri uri,
     File file,
     int size,
     Future<void> cancelled,
     void Function(int, int) progress,
-  ) async {
+  ) => _download(uri, file, size, cancelled, progress, custom: false);
+
+  static Future<void> _download(
+    Uri uri,
+    File file,
+    int size,
+    Future<void> cancelled,
+    void Function(int, int) progress, {
+    required bool custom,
+  }) async {
     final client = _client();
+    var requireHttps = uri.isScheme('https');
     const timeout = Duration(seconds: 45);
     var done = false;
     unawaited(
@@ -81,7 +104,12 @@ class SbModelDownload {
     );
     try {
       for (int redirects = 0; redirects <= 5; redirects++) {
-        if (!allowed(uri)) throw const FormatException('模型下载地址无效');
+        if (!(custom
+            ? customAllowed(uri, requireHttps: requireHttps)
+            : allowed(uri))) {
+          throw const FormatException('模型下载地址无效');
+        }
+        if (uri.isScheme('https')) requireHttps = true;
         final request = await client.getUrl(uri).timeout(timeout);
         request.headers.set(HttpHeaders.acceptEncodingHeader, 'identity');
         request.followRedirects = false;
@@ -89,12 +117,17 @@ class SbModelDownload {
         if (response.isRedirect) {
           final next = response.headers.value(HttpHeaders.locationHeader);
           if (next == null) throw const FormatException('模型跳转地址无效');
+          await response.listen(null).cancel();
           uri = uri.resolve(next);
           continue;
         }
         if (response.statusCode != 200)
           throw HttpException('无法下载模型（${response.statusCode}）');
-        if (response.contentLength >= 0 && response.contentLength != size) {
+        final total = custom ? response.contentLength : size;
+        if (custom && total > size) throw const FormatException('模型压缩包过大');
+        if (!custom &&
+            response.contentLength >= 0 &&
+            response.contentLength != size) {
           throw const FormatException('模型包大小与清单不符');
         }
         int count = 0;
@@ -102,11 +135,15 @@ class SbModelDownload {
         try {
           await for (final bytes in response.timeout(timeout)) {
             count += bytes.length;
-            if (count > size) throw const FormatException('模型包超出声明大小');
+            if (count > size) {
+              throw FormatException(custom ? '模型压缩包过大' : '模型包超出声明大小');
+            }
             await output.writeFrom(bytes);
-            progress(count, size);
+            progress(count, total);
           }
-          if (count != size) throw const FormatException('模型包不完整');
+          if (count == 0 || (total >= 0 && count != total)) {
+            throw const FormatException('模型包不完整');
+          }
         } finally {
           await output.close();
         }

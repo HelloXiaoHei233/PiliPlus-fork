@@ -18,6 +18,7 @@ import 'package:PiliPlus/pages/dynamics_repost/view.dart';
 import 'package:PiliPlus/pages/main_reply/view.dart';
 import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/widgets/triple_mixin.dart';
+import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/services/service_locator.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/connectivity_utils.dart';
@@ -52,9 +53,16 @@ class OnlineAudioController extends GetxController
   Int64? extraId;
   late final PlaylistSource from;
   @override
-  late final bool isUgc = itemType == 1;
+  bool get isUgc => itemType == 1;
 
-  late int cacheAudioQa;
+  int _playRequest = 0;
+  @override
+  bool hasPendingSelection = false;
+  bool _current(int request) =>
+      !isClosed && !sbPageClosed && request == _playRequest;
+  late final _quality = ConnectivityUtils.isWiFi.then(
+    (wifi) => wifi ? Pref.defaultAudioQa : Pref.defaultAudioQaCellular,
+  );
 
   @override
   late final isLogin = Accounts.main.isLogin;
@@ -83,17 +91,17 @@ class OnlineAudioController extends GetxController
     _queryPlayList(isInit: true);
 
     final String? audioUrl = args['audioUrl'];
-    final hasAudioUrl = audioUrl != null;
-    if (hasAudioUrl) {
+    if (audioUrl != null && MultiThreadProxy.usableAudio(audioUrl)) {
+      final request = ++_playRequest;
       _querySponsorBlock();
-      onOpenMedia(audioUrl, grpc: args['grpc'] ?? false);
+      onOpenMedia(
+        audioUrl,
+        grpc: args['grpc'] ?? false,
+        current: () => _current(request),
+      );
+    } else {
+      _queryPlayUrl();
     }
-    ConnectivityUtils.isWiFi.then((isWiFi) {
-      cacheAudioQa = isWiFi ? Pref.defaultAudioQa : Pref.defaultAudioQaCellular;
-      if (!hasAudioUrl) {
-        _queryPlayUrl();
-      }
-    });
   }
 
   @override
@@ -129,6 +137,7 @@ class OnlineAudioController extends GetxController
       extraId: extraId,
       order: order,
     );
+    if (isClosed || sbPageClosed) return;
     if (res case Success(:final response)) {
       if (isInit) {
         late final paginationReply = response.paginationReply;
@@ -173,44 +182,78 @@ class OnlineAudioController extends GetxController
     querySponsorBlock(bvid: IdUtils.av2bv(oid.toInt()), cid: subId.first.toInt());
   }
 
-  Future<bool> _queryPlayUrl() async {
-    _querySponsorBlock();
-    final res = await AudioGrpc.audioPlayUrl(
-      itemType: itemType,
-      oid: oid,
-      subId: subId,
-    );
-    if (res case Success(:final response)) {
-      _onPlay(response);
-      return true;
-    } else {
-      res.toast();
-      return false;
+  static String? selectPlayUrl(PlayURLResp data, int quality) {
+    final PlayInfo? info = data.playerInfo.values.firstOrNull;
+    if (info == null) return null;
+    if (info.hasPlayDash()) {
+      final audios = [
+        for (final item in info.playDash.audio)
+          if (item.playUrls.where(MultiThreadProxy.usableAudio).toList()
+              case final urls when urls.isNotEmpty)
+            (id: item.id, urls: urls),
+      ];
+      if (audios.isEmpty) return null;
+      final audio = audios.findTargetMedia((e) => e.id, quality);
+      return VideoUtils.getCdnUrl(audio.urls, isAudio: true);
     }
+    if (info.hasPlayUrl()) {
+      final urls = info.playUrl.durl.firstOrNull?.playUrls
+          .where(MultiThreadProxy.usableAudio)
+          .toList();
+      if (urls != null && urls.isNotEmpty) return VideoUtils.getCdnUrl(urls);
+    }
+    return null;
   }
 
-  void _onPlay(PlayURLResp data) {
-    final PlayInfo? playInfo = data.playerInfo.values.firstOrNull;
-    if (playInfo != null) {
-      if (playInfo.hasPlayDash()) {
-        final playDash = playInfo.playDash;
-        final audios = playDash.audio;
-        if (audios.isEmpty) {
+  Future<void> _queryPlayUrl([
+    ({DetailItem entry, Int64 oid, List<Int64> parts})? target,
+  ]) async {
+    final request = ++_playRequest;
+    hasPendingSelection = true;
+    try {
+      final quality = await _quality;
+      if (!_current(request)) return;
+      final res = await AudioGrpc.audioPlayUrl(
+        itemType: target?.entry.item.itemType ?? itemType,
+        oid: target?.oid ?? oid,
+        subId: target?.parts ?? subId,
+      );
+      if (!_current(request)) return;
+      if (res case Success(:final response)) {
+        final url = selectPlayUrl(response, quality);
+        if (url == null || !MultiThreadProxy.usableAudio(url)) {
+          SmartDialog.showToast('未获取到可播放的音频');
           return;
         }
-        position.value = 0;
-        final audio = audios.findTargetMedia((e) => e.id, cacheAudioQa);
-        onOpenMedia(VideoUtils.getCdnUrl(audio.playUrls));
-      } else if (playInfo.hasPlayUrl()) {
-        final playUrl = playInfo.playUrl;
-        final durls = playUrl.durl;
-        if (durls.isEmpty) {
+        if (target == null) {
+          _querySponsorBlock();
+          await onOpenMedia(url, current: () => _current(request));
           return;
         }
-        final durl = durls.first;
-        position.value = 0;
-        onOpenMedia(VideoUtils.getCdnUrl(durl.playUrls));
+        int selectedIndex() => playlist?.indexOf(target.entry) ?? -1;
+        await onOpenMedia(
+          url,
+          current: () => _current(request) && selectedIndex() >= 0,
+          commitSelection: () {
+            // Prepending a page may have moved the selection during open.
+            final selected = selectedIndex();
+            if (selected < 0) return false;
+            index = selected;
+            itemType = target.entry.item.itemType;
+            oid = target.oid;
+            subId = target.parts;
+            videoDetailController = null;
+            position.value = 0;
+            updateCurrItem(target.entry);
+            _querySponsorBlock();
+            return true;
+          },
+        );
+      } else {
+        res.toast();
       }
+    } finally {
+      if (request == _playRequest) hasPendingSelection = false;
     }
   }
 
@@ -443,19 +486,19 @@ class OnlineAudioController extends GetxController
 
   @override
   bool playNext() {
-    if (audioItem.rawValue case DetailItem(:final parts)) {
+    final entry = audioItem.rawValue;
+    if (entry != null) {
+      final parts = entry.parts;
       if (parts.length > 1) {
         final subId = this.subId.firstOrNull;
         final nextIndex = parts.indexWhere((e) => e.subId == subId) + 1;
         if (nextIndex != 0 && nextIndex < parts.length) {
           final nextPart = parts[nextIndex];
-          oid = nextPart.oid;
-          this.subId = [nextPart.subId];
-          _queryPlayUrl().then((res) {
-            if (res) {
-              videoDetailController = null;
-            }
-          });
+          _queryPlayUrl((
+            entry: entry,
+            oid: nextPart.oid,
+            parts: [nextPart.subId],
+          ));
           return true;
         }
       }
@@ -476,20 +519,15 @@ class OnlineAudioController extends GetxController
   @override
   void playIndex(int index, {List<Int64>? subId}) {
     if (index == this.index && subId == null) return;
-    this.index = index;
-    final audioItem = playlist![index];
-    final item = audioItem.item;
-    oid = item.oid;
-    this.subId =
-        subId ??
-        (item.subId.isNotEmpty ? item.subId : [audioItem.parts.first.subId]);
-    itemType = item.itemType;
-    _queryPlayUrl().then((res) {
-      if (res) {
-        videoDetailController = null;
-        updateCurrItem(audioItem);
-      }
-    });
+    final target = playlist![index];
+    final item = target.item;
+    _queryPlayUrl((
+      entry: target,
+      oid: item.oid,
+      parts:
+          subId ??
+          (item.subId.isNotEmpty ? item.subId : [target.parts.first.subId]),
+    ));
   }
 
   @override

@@ -12,6 +12,7 @@ import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite/sqflite.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:synchronized/synchronized.dart';
 import 'package:uuid/uuid.dart';
 
 enum SbDataChange {
@@ -35,7 +36,7 @@ class SbDatabase {
   Stream<SbDataChange> get changes => _changes.stream;
   void notifyImport() => _changes.add(SbDataChange.imported);
 
-  SbPolicy Function() policy = () => const SbPolicy(0.85, 0.65);
+  SbPolicy Function() policy = () => SbPolicy.defaults;
   Future<String> Function()? activeModelKey;
   bool Function() databaseOnly = () => false;
   void notifyRecognitionMode() =>
@@ -679,12 +680,19 @@ class SbDatabase {
     });
   }
 
+  final _policyLock = Lock();
+
   Future<void> changeThresholds(
     SbPolicy next,
-    Future<void> Function() save,
-  ) async {
+    Future<void> Function() save, {
+    bool saveUnchanged = false,
+  }) => _policyLock.synchronized(() async {
     final previous = policy().key;
-    if (next.key == previous) return;
+    if (next.key == previous) {
+      // Restores also contain settings unrelated to detection.
+      if (saveUnchanged) await save();
+      return;
+    }
     final db = await database;
     _changes.add(SbDataChange.clearing);
     try {
@@ -701,12 +709,16 @@ class SbDatabase {
       try {
         await SbScanJournal.syncPolicy(db, policy().key);
       } finally {
-        _changes.add(SbDataChange.clearFailed);
+        _changes.add(
+          policy().key == previous
+              ? SbDataChange.clearFailed
+              : SbDataChange.thresholdsChanged,
+        );
       }
       rethrow;
     }
     _changes.add(SbDataChange.thresholdsChanged);
-  }
+  });
 
   Future<List<SbCore>> evaluatedRanges(
     String bvid,
@@ -802,13 +814,12 @@ class SbDatabase {
 
   Future<void> resetStats() async {
     final db = await database;
-    await db.transaction((txn) async {
-      await txn.update('stats', {'val': 0});
-    });
+    await db.update('stats', {
+      'val': 0,
+    }, where: "key IN ('skip_count','saved_seconds')");
   }
 
-  Future<SbLocalStats> getLocalStats() async {
-    final db = await database;
+  Future<SbLocalStats> counters(DatabaseExecutor db) async {
     final statRows = await db.query('stats');
     int skipCount = 0;
     double savedSeconds = 0;
@@ -826,6 +837,16 @@ class SbDatabase {
       }
     }
 
+    return SbLocalStats(
+      skipCount: skipCount,
+      savedSeconds: savedSeconds,
+      aiScannedVideos: aiScanned,
+    );
+  }
+
+  Future<SbLocalStats> getLocalStats() async {
+    final db = await database;
+    final stats = await counters(db);
     final hasPartial = (await db.query(
       'segments',
       columns: ['uuid'],
@@ -856,23 +877,16 @@ class SbDatabase {
       }
     }
 
-    final uvRows = await db.rawQuery(
-      'SELECT COUNT(DISTINCT bvid) as cnt FROM segments WHERE $activeWhere',
-      args,
-    );
-    final uniqueVideos = (uvRows.firstOrNull?['cnt'] as int?) ?? 0;
-
     final file = File(dbPath);
     final fileSize = await file.exists() ? await file.length() : 0;
 
     return SbLocalStats(
-      skipCount: skipCount,
-      savedSeconds: savedSeconds,
-      aiScannedVideos: aiScanned,
+      skipCount: stats.skipCount,
+      savedSeconds: stats.savedSeconds,
+      aiScannedVideos: stats.aiScannedVideos,
       legacySegmentCount: legacyCnt,
       aiSavedSegmentCount: aiCnt,
       manualSegmentCount: manualCnt,
-      uniqueVideoCount: uniqueVideos,
       dbFileSizeBytes: fileSize,
     );
   }

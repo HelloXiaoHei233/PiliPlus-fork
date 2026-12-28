@@ -1,5 +1,5 @@
+import 'dart:async' show unawaited;
 import 'dart:io';
-import 'dart:typed_data' show Uint8List;
 
 import 'package:PiliPlus/common/widgets/dialog/dialog.dart';
 import 'package:PiliPlus/common/widgets/pair.dart';
@@ -12,6 +12,7 @@ import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
 import 'package:PiliPlus/pages/setting/widgets/slider_dialog.dart';
 import 'package:PiliPlus/pages/sponsor_block/status_card.dart';
 import 'package:PiliPlus/pages/sponsor_block/model_dialog.dart';
+import 'package:PiliPlus/pages/sponsor_block/model_export.dart' show saveSbZip;
 import 'package:PiliPlus/services/logger.dart' show logger;
 import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_archive_codec.dart';
@@ -19,7 +20,7 @@ import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
-import 'package:PiliPlus/utils/extension/file_ext.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_cleanup.dart';
 import 'package:PiliPlus/utils/filtering_text.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
@@ -35,7 +36,6 @@ import 'package:get/get.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:material_design_icons_flutter/material_design_icons_flutter.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:path/path.dart' as path;
 import 'package:share_plus/share_plus.dart';
 
 class SponsorBlockPage extends StatefulWidget {
@@ -71,13 +71,21 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   final Rx<SbLocalStats> _stats = const SbLocalStats().obs;
   final _selectedInfo = Rxn<SbModelInfo>();
   int _loadId = 0;
-  final RxBool _busy = false.obs;
-  final RxString _busyStage = ''.obs;
+  // The file picker and database task outlive the page that started them.
+  static final _busy = false.obs;
+  static final _busyStage = ''.obs;
+  static final _importing = false.obs;
+  static bool _cancelImport = false;
   late final Worker _modelWatcher;
+  late final Worker _taskWatcher;
 
   @override
   void initState() {
     super.initState();
+    _taskWatcher = ever(_busy, (busy) {
+      if (!busy && mounted) _refreshState();
+    });
+    if (!_busy.value) unawaited(_pruneShares());
     final manager = SbModelManager.instance;
     _modelWatcher = ever(manager.selectionRevision, (_) {
       if (mounted) _refreshState();
@@ -87,6 +95,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
 
   @override
   void dispose() {
+    _taskWatcher.dispose();
     _modelWatcher.dispose();
     _textController.dispose();
     super.dispose();
@@ -102,6 +111,11 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
 
   Future<void> _loadState() async {
     final id = ++_loadId;
+    if (!Platform.isAndroid) {
+      final stats = await SbDatabase.instance.getLocalStats();
+      if (mounted && id == _loadId) _stats.value = stats;
+      return;
+    }
     final state = await SbModelManager.instance.models();
     final localStats = await SbDatabase.instance.getLocalStats();
     if (!mounted || id != _loadId) return;
@@ -111,8 +125,14 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
       SbModelTier.lite => state.lite,
       SbModelTier.database => null,
     };
-    if (_modelTier != state.tier) {
-      setState(() => _modelTier = state.tier);
+    if (_modelTier != state.tier ||
+        _sponsorThreshold != Pref.sbSponsorThreshold ||
+        _otherThreshold != Pref.sbOtherThreshold) {
+      setState(() {
+        _modelTier = state.tier;
+        _sponsorThreshold = Pref.sbSponsorThreshold;
+        _otherThreshold = Pref.sbOtherThreshold;
+      });
     }
     _stats.value = localStats;
   }
@@ -125,40 +145,66 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
   }
 
-  Future<void> _onImportArchive() async {
-    if (_busy.value) return;
-    final picked = await FilePicker.pickFile(
-      type: .custom,
-      allowedExtensions: const ['zip', 'csv', 'db', 'sqlite'],
-    );
-    if (picked == null) return;
-    final filePath = picked.xFile.path;
-    if (filePath.isEmpty) {
-      SmartDialog.showToast('无法读取所选文件');
+  static Future<void> _pruneShares() async {
+    try {
+      await SbArchiveCodec.pruneSharedArchives();
+    } on FileSystemException catch (e, stack) {
+      logger.w('清理历史分享文件失败', error: e, stackTrace: stack);
+    }
+  }
+
+  static Future<void> _runTask(
+    String label,
+    Future<void> Function() task,
+  ) async {
+    if (_busy.value) {
+      SmartDialog.showToast('请等待当前操作完成');
       return;
     }
-
+    _busyStage.value = label;
     _busy.value = true;
-    _busyStage.value = '正在准备导入数据...';
+    try {
+      await task();
+    } finally {
+      _importing.value = false;
+      _busyStage.value = '';
+      _busy.value = false;
+    }
+  }
+
+  Future<void> _onImportArchive() => _runTask('选择标记文件', () async {
     String message;
     try {
+      final picked = await FilePicker.pickFile(
+        type: .custom,
+        allowedExtensions: const ['zip', 'csv', 'db', 'sqlite'],
+      );
+      if (picked == null) return;
+      final filePath = picked.xFile.path;
+      if (filePath.isEmpty) throw const FormatException('无法读取所选文件');
+      _cancelImport = false;
+      _importing.value = true;
+      _busyStage.value = '正在准备导入数据...';
       final summary = await SbArchiveCodec.importArchiveFile(
         filePath,
-        onProgress: (processed, stage) {
-          _busyStage.value = stage;
+        cancelled: () => _cancelImport,
+        onProgress: (_, stage) {
+          if (!_cancelImport) _busyStage.value = stage;
         },
       );
       message = _importMessage(summary);
+    } on SbImportCancelled {
+      message = '已取消导入';
     } on SbPartialImport catch (e) {
-      message = '部分导入：${_importMessage(e.summary)}。中断原因：${_errorText(e.cause)}';
+      final summary = _importMessage(e.summary);
+      message = e.cause is SbImportCancelled
+          ? '已停止导入：$summary'
+          : '部分导入：$summary。中断原因：${_errorText(e.cause)}';
     } catch (e) {
       message = '导入失败：${_errorText(e)}';
-    } finally {
-      _busy.value = false;
-      _busyStage.value = '';
     }
-    await _showDataResult(message);
-  }
+    SmartDialog.showToast(message);
+  });
 
   String _importMessage(SbImportSummary summary) {
     final parts = [
@@ -170,42 +216,21 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
     return parts.isEmpty ? '没有可合并的标记或扫描记录' : parts.join('，');
   }
 
-  Future<void> _showDataResult(String message) async {
-    try {
-      final stats = await SbDatabase.instance.getLocalStats();
-      if (mounted) _stats.value = stats;
-    } catch (error, stack) {
-      logger.w('刷新标记统计失败', error: error, stackTrace: stack);
-      message += '。统计刷新失败';
-    }
-    SmartDialog.showToast(message);
-  }
-
-  Future<void> _clearData(int? source) async {
-    if (_busy.value) return;
-    _busy.value = true;
-    _busyStage.value = '正在清理标记数据...';
-    String message;
+  Future<void> _clearData(int? source) => _runTask('正在清理标记数据...', () async {
     try {
       await SbDatabase.instance.clearSegmentsBySource(source);
-      message = source == null ? '已清空全部标记数据' : '已清除识别缓存';
+      SmartDialog.showToast(source == null ? '已清空全部标记数据' : '已清除识别缓存');
     } catch (error) {
-      message = '清理失败：${_errorText(error)}';
-    } finally {
-      _busy.value = false;
-      _busyStage.value = '';
+      SmartDialog.showToast('清理失败：${_errorText(error)}');
     }
-    await _showDataResult(message);
-  }
+  });
 
   Future<void> _onExportArchive({
     required bool includeLegacy,
     required bool useShare,
-  }) async {
-    if (_busy.value) return;
-    _busy.value = true;
-    _busyStage.value = '正在导出本地标记...';
+  }) => _runTask('正在导出本地标记...', () async {
     File? zipFile;
+    var handedOff = false;
     try {
       zipFile = await SbArchiveCodec.exportHybridZip(
         includeLegacy: includeLegacy,
@@ -215,7 +240,6 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           _busyStage.value = stage;
         },
       );
-      final fileName = path.basename(zipFile.path);
       if (useShare && !PlatformUtils.isDesktop) {
         await SharePlus.instance.share(
           ShareParams(
@@ -223,39 +247,17 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
             sharePositionOrigin: await ShareUtils.sharePositionOrigin,
           ),
         );
-      } else if (PlatformUtils.isDesktop) {
-        final dst = await FilePicker.saveFile(
-          fileName: fileName,
-          bytes: Uint8List(0),
-        );
-        if (dst == null) {
-          SmartDialog.showToast('已取消保存');
-          return;
-        }
-        await zipFile.copy(dst.toFilePath());
-        SmartDialog.showToast('导出完成');
+        handedOff = true;
       } else {
-        final bytes = await zipFile.readAsBytes();
-        final dst = await FilePicker.saveFile(
-          fileName: fileName,
-          bytes: bytes,
-        );
-        if (dst == null) {
-          SmartDialog.showToast('已取消保存');
-          return;
-        }
-        SmartDialog.showToast('导出完成');
+        final saved = await saveSbZip(zipFile);
+        SmartDialog.showToast(saved ? '导出完成' : '已取消保存');
       }
     } catch (e) {
       SmartDialog.showToast('导出失败：${_errorText(e)}');
     } finally {
-      _busy.value = false;
-      _busyStage.value = '';
-      if (!useShare) {
-        zipFile?.tryDel();
-      }
+      if (!handedOff && zipFile != null) await removeSbTemporary(zipFile);
     }
-  }
+  });
 
   Widget _buildStatusAndStatsCard(ThemeData theme) {
     final cs = theme.colorScheme;
@@ -270,7 +272,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              if (_modelTier == SbModelTier.database)
+              if (!Platform.isAndroid || _modelTier == SbModelTier.database)
                 ListTile(
                   contentPadding: EdgeInsets.zero,
                   dense: true,
@@ -311,7 +313,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                       children: [
                         _statCell('节省时间', s.formattedSavedTime, cs),
                         _statCell('跳过次数', '${s.skipCount} 次', cs),
-                        _statCell('已识别视频', '${s.aiScannedVideos} 个', cs),
+                        _statCell('识别次数', '${s.aiScannedVideos} 次', cs),
                       ],
                     ),
                     const SizedBox(height: 12),
@@ -329,7 +331,8 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                   ],
                 );
               }),
-              const SbDownloadIndicator(includeModelUpdate: true),
+              if (Platform.isAndroid)
+                const SbDownloadIndicator(includeModelUpdate: true),
               Obx(() {
                 if (!_busy.value) return const SizedBox.shrink();
                 return Padding(
@@ -345,6 +348,15 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                               style: TextStyle(fontSize: 12, color: cs.primary),
                             ),
                           ),
+                          if (_importing.value)
+                            TextButton(
+                              onPressed: () {
+                                _cancelImport = true;
+                                _importing.value = false;
+                                _busyStage.value = '正在停止导入...';
+                              },
+                              child: const Text('停止'),
+                            ),
                         ],
                       ),
                       const SizedBox(height: 4),
@@ -608,31 +620,27 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
       sponsor ? _otherThreshold : value,
     );
     final db = SbDatabase.instance;
-    if (_busy.value || next.key == db.policy().key) return;
-    _busy.value = true;
-    _busyStage.value = '正在应用识别阈值';
-    try {
-      await db.changeThresholds(
-        next,
-        () => _setting.put(
-          sponsor
-              ? SettingBoxKey.sbSponsorThreshold
-              : SettingBoxKey.sbOtherThreshold,
-          value,
-        ),
-      );
-      if (!mounted) return;
-      setState(() {
-        _sponsorThreshold = next.sponsor;
-        _otherThreshold = next.other;
-      });
-      await _refreshState();
-    } catch (e) {
-      if (mounted) SmartDialog.showToast('更新阈值失败，请重试');
-    } finally {
-      _busy.value = false;
-      _busyStage.value = '';
-    }
+    if (next.key == db.policy().key) return;
+    await _runTask('正在应用识别阈值', () async {
+      try {
+        await db.changeThresholds(
+          next,
+          () => _setting.put(
+            sponsor
+                ? SettingBoxKey.sbSponsorThreshold
+                : SettingBoxKey.sbOtherThreshold,
+            value,
+          ),
+        );
+        if (!mounted) return;
+        setState(() {
+          _sponsorThreshold = next.sponsor;
+          _otherThreshold = next.other;
+        });
+      } catch (e) {
+        if (mounted) SmartDialog.showToast('更新阈值失败，请重试');
+      }
+    });
   }
 
   Future<void> _showOtherThresholdDialog() async {
@@ -748,10 +756,15 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
           ListTile(
             title: const Text('重置跳过统计'),
             onTap: () async {
-              Get.back();
-              await SbDatabase.instance.resetStats();
-              await _refreshState();
-              SmartDialog.showToast('已重置跳过统计');
+              Navigator.pop(dialogContext);
+              await _runTask('正在重置跳过统计', () async {
+                try {
+                  await SbDatabase.instance.resetStats();
+                  SmartDialog.showToast('已重置跳过统计');
+                } catch (_) {
+                  SmartDialog.showToast('重置失败，请重试');
+                }
+              });
             },
           ),
           ListTile(
@@ -960,10 +973,12 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
       body: CustomScrollView(
         slivers: [
           SliverToBoxAdapter(child: _buildStatusAndStatsCard(theme)),
-          SliverToBoxAdapter(
-            child: _buildAiSettingsSection(theme, titleStyle, subTitleStyle),
-          ),
-          dividerL,
+          if (Platform.isAndroid) ...[
+            SliverToBoxAdapter(
+              child: _buildAiSettingsSection(theme, titleStyle, subTitleStyle),
+            ),
+            dividerL,
+          ],
           SliverToBoxAdapter(
             child: _buildOfflineArchiveSection(
               theme,
@@ -987,7 +1002,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                 _buildCategoryItem(theme, index, _blockSettings[index]),
             separatorBuilder: (context, index) => divider,
           ),
-          if (_modelTier != SbModelTier.database) ...[
+          if (Platform.isAndroid && _modelTier != SbModelTier.database) ...[
             dividerL,
             SliverToBoxAdapter(child: _aboutItem(titleStyle, subTitleStyle)),
           ],

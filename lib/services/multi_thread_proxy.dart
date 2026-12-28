@@ -6,6 +6,7 @@ import 'dart:typed_data';
 
 import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/services/logger.dart' show logger;
+import 'package:PiliPlus/services/multi_thread/activity.dart';
 import 'package:PiliPlus/services/multi_thread/cdn_resolver.dart';
 import 'package:PiliPlus/services/multi_thread/range_downloader.dart';
 import 'package:PiliPlus/services/multi_thread/sidx.dart';
@@ -19,8 +20,8 @@ import 'package:flutter/foundation.dart' show kDebugMode, debugPrint;
 /// 按分段把字节范围切成子块，从多个 CDN 节点并发下载，校验后按序放入缓冲，
 /// 并在播放器读取位置之前预读「缓冲时长」的内容；播放器从缓冲中读取。
 abstract final class MultiThreadProxy {
-  static bool enable = Pref.enableMultiThread;
-  static int threads = Pref.multiThreadCount;
+  static bool get enable => Pref.enableMultiThread;
+  static int get threads => Pref.multiThreadCount;
 
   static const _maxEntries = 16;
   static const _lingerTimeout = Duration(seconds: 30);
@@ -43,6 +44,16 @@ abstract final class MultiThreadProxy {
 
   static Future<void> start() => _starting ??= _bind();
 
+  static Future<void> stop() async {
+    await _starting;
+    cancelAll();
+    _entries.clear();
+    final server = _server;
+    _server = null;
+    _starting = null;
+    await server?.close(force: true);
+  }
+
   static Future<void> _bind() async {
     try {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
@@ -58,54 +69,121 @@ abstract final class MultiThreadProxy {
   }
 
   /// 取消所有下载、释放缓冲并作废已发出的地址（切换/退出视频时调用）
-  static void cancelAll() {
+  static void cancelAll({String? keepAudio}) {
+    final retained = openAudioTap(keepAudio)?._track;
     for (final track in _entries.values) {
-      track.dispose();
+      if (track != retained) track.dispose();
     }
     _bans.reset();
   }
 
   /// 旧路由晚于新视频销毁时，只释放自己仍持有的地址。
   static void release(String? url) {
-    if (url == null || !url.startsWith('http://127.0.0.1:')) return;
-    _entries[url.split('/').last]?.dispose();
+    _trackFor(url)?.dispose();
   }
 
+  static _Track? _trackFor(String? url) {
+    final server = _server;
+    if (server == null || url == null) return null;
+    final uri = Uri.tryParse(url);
+    if (uri == null ||
+        uri.host != server.address.address ||
+        uri.port != server.port ||
+        uri.pathSegments.length != 1) {
+      return null;
+    }
+    final track = _entries[uri.pathSegments.single];
+    return track == null || track.disposed ? null : track;
+  }
+
+  static TrackStatus? status(String? url) => _trackFor(url)?.status;
+
+  static bool invalidated(String? url) {
+    final server = _server;
+    return server != null &&
+        url != null &&
+        url.startsWith('http://${server.address.address}:${server.port}/') &&
+        _trackFor(url) == null;
+  }
+
+  // A loopback URL hides the original media expiry from the player.
+  static bool expired(String? url) {
+    if (url == null || url.isEmpty) return false;
+    final original = _trackFor(url)?.selected ?? url;
+    final uri = Uri.tryParse(original);
+    if (uri == null || !uri.hasAuthority) return false;
+    final query = uri.queryParameters;
+    final deadline = int.tryParse(
+      query['deadline'] ??
+          RegExp(r'(?:^|~)exp=(\d+)')
+              .firstMatch(query['hdnts'] ?? '')
+              ?.group(1) ??
+          '',
+    );
+    return deadline != null &&
+        deadline > 0 &&
+        DateTime.now().millisecondsSinceEpoch ~/ 1000 >= deadline;
+  }
+
+  static bool usableAudio(String? url) =>
+      url != null &&
+      url.trim().isNotEmpty &&
+      !invalidated(url) &&
+      !expired(url);
+
   /// 返回本地代理地址；未开启或服务未就绪时原样返回 [url]
-  static String wrap(String url, BaseItem item, {
-    bool isAudio = false, bool forAnalysis = false, String? previousAudioUrl,
+  static String wrap(
+    String url,
+    BaseItem item, {
+    bool isAudio = false,
+    bool forAnalysis = false,
+    String? previousAudioUrl,
   }) {
     final server = _server;
     if (server == null) return url;
-    if (!enable) {
-      if (!isAudio) return url;
-      final previous = openAudioTap(previousAudioUrl);
-      if (previous != null) {
-        if (forAnalysis && shareAudio && previous.isSerial &&
-            identical(previous._track.item, item)) {
-          return previousAudioUrl!;
-        }
-        previous._track.dispose();
+    final parallel = enable;
+    final originalsOnly = isAudio && VideoUtils.disableAudioCDN;
+    final overseas = isOverseasService(VideoUtils.cdnService);
+    final count = parallel ? threads : 1;
+    if (isAudio) {
+      final previous = openAudioTap(previousAudioUrl)?._track;
+      final needed = parallel || (forAnalysis && shareAudio);
+      if (previous != null &&
+          needed &&
+          previous.serial == !parallel &&
+          previous.concurrency == count &&
+          identical(previous.item, item) &&
+          previous.resolver.originalsOnly == originalsOnly &&
+          previous.resolver.overseas == overseas &&
+          previous.selected == url &&
+          !expired(previousAudioUrl)) {
+        return previousAudioUrl!;
       }
-      if (!forAnalysis || !shareAudio) return url;
-    } else if (!isAudio) {
-      cancelAll();
+      previous?.dispose();
+      if (!needed) return url;
+    } else {
+      if (!parallel) return url;
+      cancelAll(keepAudio: previousAudioUrl);
     }
-    final selected = isAudio && VideoUtils.disableAudioCDN
-        ? item.playUrls.first
-        : url;
+    if (parallel) _semaphore.limit = count;
     final resolver = CdnResolver(
-      selected: selected,
+      selected: url,
+      originalsOnly: originalsOnly,
       playUrls: item.playUrls,
       bans: _bans,
-      overseas: isOverseasService(VideoUtils.cdnService),
+      overseas: overseas,
     );
     final token = base64Url.encode(
       List.generate(16, (_) => _random.nextInt(256)),
     );
-    _entries[token] = _Track(item, resolver, isAudio, enable ? threads : 1, !enable)..preload();
+    _entries[token] = _Track(item, resolver, isAudio, count, !parallel, url)
+      ..preload();
     while (_entries.length > _maxEntries) {
-      _entries.remove(_entries.keys.first)?.dispose();
+      final key = _entries.keys.firstWhere(
+        (k) => _entries[k]!.disposed,
+        orElse: () => _entries.keys.first,
+      );
+      _entries.remove(key)?.dispose();
     }
     return 'http://${server.address.address}:${server.port}/$token';
   }
@@ -134,20 +212,10 @@ abstract final class MultiThreadProxy {
     }
   }
 
-  /// 通过代理 URL 获取旁路只读句柄（供端侧 AI 零重复流量共享音轨缓冲池）
+  /// 通过当前代理地址获取同轨旁路句柄。
   static AudioSidecarTap? openAudioTap(String? maybeProxyUrl) {
-    if (maybeProxyUrl == null || maybeProxyUrl.isEmpty) return null;
-    final server = _server;
-    if (server == null) return null;
-    final uri = Uri.tryParse(maybeProxyUrl);
-    if (uri == null ||
-        uri.host != server.address.address ||
-        uri.port != server.port ||
-        uri.pathSegments.isEmpty) {
-      return null;
-    }
-    final track = _entries[uri.pathSegments.first];
-    if (track == null || track.disposed || !track.isAudio) return null;
+    final track = _trackFor(maybeProxyUrl);
+    if (track == null || !track.isAudio) return null;
     return AudioSidecarTap._(track);
   }
 
@@ -168,23 +236,14 @@ abstract final class MultiThreadProxy {
       if (match[2]!.isNotEmpty) reqEnd = int.parse(match[2]!);
     }
 
-    final CancelToken reader;
-    if (isSidecar) {
-      reader = CancelToken();
-      track.sidecarReaders.add(reader);
-    } else {
-      track.reader?.cancel();
-      reader = track.reader = CancelToken();
-    }
     final int total;
     try {
       total = await track.load();
+      if (track.disposed) throw const CancelledException();
     } on CancelledException {
-      track.sidecarReaders.remove(reader);
       _linger(await response.detachSocket(writeHeaders: false));
       return;
     } catch (e) {
-      track.sidecarReaders.remove(reader);
       if (kDebugMode) debugPrint('MultiThreadProxy load error: $e');
       response.statusCode = HttpStatus.badGateway;
       await response.close();
@@ -192,7 +251,6 @@ abstract final class MultiThreadProxy {
     }
     final end = reqEnd == null ? total - 1 : min(reqEnd, total - 1);
     if (start > end) {
-      track.sidecarReaders.remove(reader);
       response.statusCode = HttpStatus.requestedRangeNotSatisfiable;
       await response.close();
       return;
@@ -209,34 +267,45 @@ abstract final class MultiThreadProxy {
       ..persistentConnection = false
       ..contentLength = end - start + 1;
     if (request.method == 'HEAD') {
-      track.sidecarReaders.remove(reader);
       await response.close();
       return;
+    }
+
+    // Only a valid GET may replace the current player. HEAD is observational.
+    final reader = CancelToken();
+    if (isSidecar) {
+      track.sidecarReaders.add(reader);
+    } else {
+      track.reader?.cancel();
+      track.reader = reader;
     }
 
     // 接管 socket，读端关闭即视为播放器断开
     final socket = await response.detachSocket();
     var closedByPeer = false;
+    Timer? linger;
+    void disconnected() {
+      closedByPeer = true;
+      reader.cancel();
+      linger?.cancel();
+      socket.destroy();
+    }
+
     socket.listen(
       (_) {},
-      onDone: () {
-        closedByPeer = true;
-        reader.cancel();
-      },
-      onError: (_) {
-        closedByPeer = true;
-        reader.cancel();
-      },
+      onDone: disconnected,
+      onError: (_) => disconnected(),
       cancelOnError: true,
     );
     Object? error;
     try {
+      reader.throwIfCancelled();
       if (isSidecar) {
         final slice = await track.readSidecarBytes(start, end, reader);
         socket.add(slice);
         await Future.any<void>([socket.flush(), reader.whenCancelled]);
       } else {
-        track.seek(start);
+        track.seek(start, end);
         var position = start;
         while (position <= end) {
           reader.throwIfCancelled();
@@ -262,8 +331,10 @@ abstract final class MultiThreadProxy {
       reader.cancel();
       track.sidecarReaders.remove(reader);
       if (!isSidecar && track.reader == reader) track.reader = null;
-      if (error is CancelledException && !closedByPeer) {
-        Future.delayed(_lingerTimeout, socket.destroy);
+      // close() half-closes the sender. An immediate destroy() can discard
+      // the tail while a slow client is still draining the response.
+      if (!closedByPeer && (error == null || error is CancelledException)) {
+        linger = Timer(_lingerTimeout, socket.destroy);
       } else {
         socket.destroy();
       }
@@ -282,7 +353,7 @@ abstract final class MultiThreadProxy {
   }
 }
 
-/// 音频轨旁路只读句柄：供端侧 AI 零重复流量共享音轨初始化段、sidx 索引与已缓冲字节
+/// 音频轨旁路只读句柄：供端侧 AI 共享音轨初始化段、sidx 索引与已缓冲字节
 class AudioSidecarTap {
   final _Track _track;
   AudioSidecarTap._(this._track);
@@ -338,6 +409,8 @@ class _Track {
   int _generation = 0;
   CancelToken _fill = CancelToken();
   final _prefetches = <int, Future<void>>{};
+  // Only the sidecar waits for playback. Playback never waits on analysis.
+  final _playerGaps = <int, ({int end, Future<void> ready})>{};
   int _nextIndex = 0;
   int _startupIndex = 0;
   bool _started = false;
@@ -346,7 +419,36 @@ class _Track {
   Object? _error;
   final _waiters = <Completer<void>>[];
 
-  _Track(this.item, this.resolver, this.isAudio, this.concurrency, this.serial);
+  final String selected;
+  int _readerEnd = 0;
+
+  _Track(
+    this.item,
+    this.resolver,
+    this.isAudio,
+    this.concurrency,
+    this.serial,
+    this.selected,
+  );
+
+  TrackStatus get status {
+    final activity = resolver.activity;
+    final timed = _ranges.isNotEmpty && _ranges.last.endTime > 0;
+    return TrackStatus(
+      serial: serial,
+      concurrency: concurrency,
+      aheadSeconds: timed
+          ? max(
+              0.0,
+              _secondsAt(buffer.bufferedEnd(_cursor) + 1) - _secondsAt(_cursor),
+            )
+          : null,
+      nodes: activity.snapshot(),
+      rescues: activity.rescues,
+      rescueWins: activity.rescueWins,
+      lastWinner: activity.lastWinner,
+    );
+  }
 
   int get _bandwidth => max(0, item.bandWidth ?? 0);
 
@@ -393,6 +495,7 @@ class _Track {
         _downloader.downloadStartupRange(init, resolver, _playUrls, _session),
         _downloader.downloadStartupRange(index, resolver, _playUrls, _session),
       ], eagerError: true);
+      _session.throwIfCancelled();
       final segments = parseSidx(results[1].bytes!, index.start);
       final total = RangeDownloader.checkTotal(results[0].total, results[1].total);
       if (segments != null && total != null) {
@@ -417,6 +520,7 @@ class _Track {
     );
     final total = head.total;
     if (total == null) throw const HttpException('CDN 未返回文件长度');
+    _session.throwIfCancelled();
     buffer.add(0, head.bytes!);
     _ranges = _buildFixedRanges(total);
     _total = total;
@@ -503,7 +607,8 @@ class _Track {
 
   /// 播放器开始从 [position] 读取：位置已缓冲且之后没有空洞就继续预读，
   /// 否则从缺数据的位置重新开始
-  void seek(int position) {
+  void seek(int position, int end) {
+    _readerEnd = end;
     _error = null;
     _cursor = position;
     if (!buffer.contains(position)) {
@@ -585,6 +690,9 @@ class _Track {
     }
     sidecarReaders.clear();
     _prefetches.clear();
+    initBytes = null;
+    sidxSegments = null;
+    _ranges = const [];
     buffer.clear();
     _fail(const CancelledException());
   }
@@ -612,7 +720,7 @@ class _Track {
     }
   }
 
-  /// 旁路只读读取 [start..end]（含）：优先零拷贝命中 MediaBuffer，缺失段以低优先级拉取并写回共享缓冲池
+  /// 旁路只读读取 [start..end]（含）：优先复用 MediaBuffer，缺失段以低优先级拉取并写回共享缓冲池
   Future<Uint8List> readSidecarBytes(
     int start,
     int end,
@@ -645,9 +753,21 @@ class _Track {
           continue;
         }
         final nextCachedStart = buffer.nextChunkStartAfter(pos);
-        final holeEnd = nextCachedStart == null
+        var holeEnd = nextCachedStart == null
             ? clampedEnd
             : min(clampedEnd, nextCachedStart - 1);
+        Future<void>? covered;
+        for (final gap in _playerGaps.entries) {
+          if (gap.key <= pos && gap.value.end >= pos) {
+            covered = gap.value.ready;
+            break;
+          }
+          if (gap.key > pos) holeEnd = min(holeEnd, gap.key - 1);
+        }
+        if (covered != null) {
+          await Future.any([covered, token.whenCancelled]);
+          continue; // Completion, failure or seek: recheck cache and ownership.
+        }
 
         var writeCursor = pos;
         await _downloader.downloadRange(
@@ -657,8 +777,8 @@ class _Track {
           concurrency: max(1, min(4, concurrency ~/ 2)),
           isAudio: isAudio,
           startup: false,
-          priority: 18, // 低于正常播放缓冲优先级(30~120)，绝不抢占起播带宽
-          updateSemaphoreLimit: false,
+          priority: 18,
+          background: true,
           expectedTotal: _total,
           onOrderedChunk: (bytes) async {
             if (token.isCancelled) return;
@@ -703,8 +823,17 @@ class _Track {
     unawaited(() async {
       try {
         while (!fill.isCancelled && generation == _generation) {
-          if (_nextIndex >= _ranges.length) break;
           final ahead = _aheadSeconds;
+          final demand =
+              _cursor <= _readerEnd &&
+              reader?.isCancelled == false &&
+              !buffer.contains(_cursor);
+          // A previously prefetched block may have been evicted before use.
+          if (demand && _rangeIndexAt(_cursor) < _nextIndex) {
+            _restart(_cursor);
+            break;
+          }
+          if (_nextIndex >= _ranges.length) break;
           final current = _secondsAt(_cursor);
           if (_bandwidth <= 0 && _ranges.last.endTime == 0) {
             final limit = isAudio
@@ -712,14 +841,15 @@ class _Track {
                 : MultiThreadProxy._maxVideoBufferBytes;
             if (_ranges[_nextIndex].start - _cursor >= limit ~/ 2) break;
           }
-          if (_secondsAt(buffer.bufferedEnd(_cursor) + 1) - current >= ahead) {
-            break;
-          }
-          final windowSize = _started && !serial ? (isAudio ? 4 : 3) : 1;
           var projectedEnd = _secondsAt(buffer.bufferedEnd(_cursor) + 1);
+          if (!demand && projectedEnd - current >= ahead) break;
+          final windowSize = _started && !serial && ahead > 0
+              ? (isAudio ? 4 : 3)
+              : 1;
           for (var offset = 0; offset < windowSize; offset++) {
             final index = _nextIndex + offset;
-            if (index >= _ranges.length || projectedEnd - current >= ahead) {
+            if (index >= _ranges.length ||
+                ((offset > 0 || !demand) && projectedEnd - current >= ahead)) {
               break;
             }
             final range = _ranges[index];
@@ -731,6 +861,8 @@ class _Track {
               fill,
               startup: startup,
               priority: startup ? 120 : max(30, 55 - offset * 5),
+              index: index,
+              demandOnly: ahead <= 0,
             )..ignore();
           }
           final pending = _prefetches[_nextIndex];
@@ -740,14 +872,6 @@ class _Track {
           _prefetches.remove(_nextIndex);
           if (!_startupComplete && _nextIndex == _startupIndex) {
             _startupComplete = true;
-            final next = _nextIndex + 1;
-            if (next < _ranges.length && !_prefetches.containsKey(next)) {
-              _prefetches[next] = _downloadRange(
-                _ranges[next],
-                fill,
-                priority: 70,
-              )..ignore();
-            }
           }
           _nextIndex++;
           _started = true;
@@ -767,38 +891,58 @@ class _Track {
   Future<void> _downloadRange(
     _Range range,
     CancelToken cancel, {
-    bool startup = false,
-    int priority = 50,
+    required bool startup,
+    required int priority,
+    required int index,
+    required bool demandOnly,
   }) async {
-    // 起播段从播放器读取位置开始
     final start = startup ? max(range.start, _resumeFrom) : range.start;
-    var position = start;
-    if (serial) {
-      while (position <= range.end) {
-        final bytes = await _readSerial(position, range.end, cancel, priority);
-        position += bytes.length;
-      }
-      return;
-    }
+    var position = demandOnly ? max(_cursor, start) : start;
+    final end = demandOnly ? min(_readerEnd, range.end) : range.end;
     final token = cancel.child();
     try {
-      await _downloader.downloadRange(
-        ByteRange(start, range.end),
-        resolver,
-        token,
-        concurrency: concurrency,
-        expectedTotal: _total,
-        isAudio: isAudio,
-        startup: startup,
-        priority: priority,
-        onOrderedChunk: (bytes) async {
-          if (token.isCancelled) return;
-          buffer.add(position, bytes);
+      while (position <= end) {
+        token.throwIfCancelled();
+        // The AI tap or another reader may already have filled all or part
+        // of this range. Re-check after every gap, including the startup tail.
+        position = buffer.bufferedEnd(position) + 1;
+        if (position > end) break;
+        if (serial) {
+          final bytes = await _readSerial(position, end, token, priority);
           position += bytes.length;
-          _trim();
-          _notify();
-        },
-      );
+          continue;
+        }
+        final next = buffer.nextChunkStartAfter(position);
+        final last = next == null ? end : min(end, next - 1);
+        final from = position;
+        final ready = isAudio ? Completer<void>() : null;
+        if (ready != null) _playerGaps[from] = (end: last, ready: ready.future);
+        try {
+          await _downloader.downloadRange(
+            ByteRange(position, last),
+            resolver,
+            token,
+            concurrency: concurrency,
+            expectedTotal: _total,
+            isAudio: isAudio,
+            startup: startup && position == start,
+            priority: priority,
+            isCurrentRange: () => index == _nextIndex,
+            onOrderedChunk: (bytes) async {
+              token.throwIfCancelled();
+              buffer.add(position, bytes);
+              position += bytes.length;
+              _trim();
+              _notify();
+            },
+          );
+        } finally {
+          if (ready != null) {
+            _playerGaps.remove(from);
+            ready.complete();
+          }
+        }
+      }
     } on CancelledException {
       rethrow;
     } catch (e) {

@@ -67,7 +67,8 @@ mixin BlockMixin on GetxController {
   final _resetting = false.obs;
   final RxBool _manualScanPaused = false.obs;
   final _databaseOnly = Pref.sbDatabaseOnly.obs;
-  bool get sbDatabaseOnly => _databaseOnly.value;
+  // UI capability, not a persisted change to the model selected on Android.
+  bool get sbDatabaseOnly => _databaseOnly.value || !Platform.isAndroid;
   bool _pausedRescan = false;
   bool get sbScanManuallyPaused => _manualScanPaused.value;
   bool get canPauseSbScan =>

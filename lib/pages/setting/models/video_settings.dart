@@ -89,15 +89,13 @@ List<SettingsModel> get videoSettings => [
     setKey: SettingBoxKey.enableMultiThread,
     defaultVal: false,
     onChanged: (value) {
-      MultiThreadProxy.enable = value;
       if (value) MultiThreadProxy.start();
     },
   ),
   NormalModel(
     title: '多线程加速线程数',
     leading: const Icon(Icons.stacked_line_chart_outlined),
-    getSubtitle: () =>
-        '当前：${Pref.multiThreadCount}，线程越多连接与调度开销越大',
+    getSubtitle: () => '当前：${Pref.multiThreadCount}，新播放源生效，线程越多连接与调度开销越大',
     onTap: _showMultiThreadCountDialog,
   ),
   NormalModel(
@@ -235,7 +233,6 @@ Future<void> _showMultiThreadCountDialog(
     ),
   );
   if (res != null) {
-    MultiThreadProxy.threads = res;
     await GStorage.setting.put(SettingBoxKey.multiThreadCount, res);
     setState();
   }

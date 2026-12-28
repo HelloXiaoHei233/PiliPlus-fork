@@ -27,9 +27,9 @@ object SbOrtChannel {
         }
     }
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val runLock = Any()
-    private var generation = 0
-    private var activeRun: OrtSession.RunOptions? = null
+    private val runs = SbNativeJobs()
+    // Seeking cancels inference, never an independent installation probe.
+    private val creates = SbNativeJobs()
     private val sessions = ConcurrentHashMap<String, OrtSession>()
 
     @Volatile
@@ -54,46 +54,47 @@ object SbOrtChannel {
                             result.error("INVALID_ARGS", "Missing modelPath", null)
                             return@setMethodCallHandler
                         }
+                        val job = creates.register(call.argument<Number>("requestId")?.toLong())
                         executor.execute {
                             try {
-                                val resp = createSession(modelPath, threads, role, verify)
+                                job.checkActive()
+                                val resp = createSession(modelPath, threads, role, verify, job)
                                 mainHandler.post { result.success(resp) }
                             } catch (t: Throwable) {
                                 mainHandler.post {
                                     val code = if (verify && t is IllegalArgumentException) "ORT_INCOMPATIBLE" else "ORT_CREATE_FAILED"
                                     result.error(code, t.message ?: t.toString(), null)
                                 }
+                            } finally {
+                                creates.finish(job)
                             }
                         }
                     }
 
+                    "cancelCreate" -> {
+                        call.argument<Number>("requestId")?.let { creates.cancel(it.toLong()) }
+                        result.success(null)
+                    }
+
                     "cancelRun" -> {
-                        synchronized(runLock) {
-                            generation++
-                            activeRun?.setTerminate(true)
-                        }
+                        runs.cancel(call.argument<Number>("requestId")?.toLong())
                         result.success(null)
                     }
 
                     "run" -> {
-                        val requestedGeneration = generation
                         val sessionId = call.argument<String>("sessionId")
                         val inputs = call.argument<List<Map<String, Any?>>>("inputs")
                         if (sessionId.isNullOrEmpty() || inputs == null) {
                             result.error("INVALID_ARGS", "Missing sessionId or inputs", null)
                             return@setMethodCallHandler
                         }
+                        val job = runs.register(call.argument<Number>("requestId")?.toLong())
                         executor.execute {
                             try {
+                                job.checkActive()
                                 val resp = OrtSession.RunOptions().use { options ->
-                                    synchronized(runLock) {
-                                        check(requestedGeneration == generation) { "Inference cancelled" }
-                                        activeRun = options
-                                    }
-                                    try {
+                                    job.interruptible({ options.setTerminate(true) }) {
                                         runInference(sessionId, inputs, options)
-                                    } finally {
-                                        synchronized(runLock) { activeRun = null }
                                     }
                                 }
                                 mainHandler.post { result.success(resp) }
@@ -101,6 +102,8 @@ object SbOrtChannel {
                                 mainHandler.post {
                                     result.error("ORT_RUN_FAILED", t.message ?: t.toString(), null)
                                 }
+                            } finally {
+                                runs.finish(job)
                             }
                         }
                     }
@@ -138,6 +141,7 @@ object SbOrtChannel {
         threads: Int,
         role: String?,
         verify: Boolean,
+        job: SbNativeJobs.Job,
     ): Map<String, Any> {
         val file = File(modelPath)
         require(file.isFile && file.length() > 0L) { "Model file missing or empty: $modelPath" }
@@ -154,6 +158,7 @@ object SbOrtChannel {
         }
 
         try {
+            job.checkActive()
             val inputNames = session.inputNames
             val outputNames = session.outputNames
             if (role == "encoder") {
@@ -171,7 +176,8 @@ object SbOrtChannel {
                 ) { "Head model signature mismatch" }
             }
 
-            if (verify) checkSbModel(env(), session, requireNotNull(role))
+            if (verify) checkSbModel(env(), session, requireNotNull(role), job)
+            job.checkActive()
 
             val id = UUID.randomUUID().toString()
             sessions[id] = session
