@@ -4,6 +4,7 @@ import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
 import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
 import 'package:PiliPlus/pages/sponsor_block/block_mixin.dart';
 import 'package:PiliPlus/pages/sponsor_block/status_card.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_device.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
@@ -19,13 +20,17 @@ class SbResults extends StatelessWidget {
       return st.running ? '本次音频识别' : '';
     }
     if (!controller.isBlock) return '番剧片段';
+    if (items.every((item) => item.fromCommunity)) return '';
     return items
         .map(
-          (item) => switch (SbSegmentSource.fromCode(item.source)) {
-            SbSegmentSource.legacy => '导入标记数据',
-            SbSegmentSource.aiLive => '本次音频识别',
-            _ => '本地已保存记录',
-          },
+          (item) => item.fromCommunity
+              ? '社区'
+              : switch (SbSegmentSource.fromCode(item.source)) {
+                  SbSegmentSource.legacy => '导入标记数据',
+                  SbSegmentSource.manual => '手动标记',
+                  SbSegmentSource.aiLive => '本次音频识别',
+                  _ => '本地已保存记录',
+                },
         )
         .toSet()
         .join('、');
@@ -40,6 +45,9 @@ class SbResults extends StatelessWidget {
       final identity = controller.sbListIdentity;
       final resetting = controller.sbResetting;
       final scanning = st.running;
+      final notice = controller.sbCommunityStatus.value;
+      final creator = controller.sbCreator.value;
+      final chapters = controller.sbChapterHints.toList();
       return ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: EdgeInsets.fromLTRB(
@@ -50,6 +58,73 @@ class SbResults extends StatelessWidget {
         ),
         children: [
           SbStatusCard(status: st, source: _source(items, st)),
+          if (notice.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 12, 4, 4),
+              child: Row(
+                children: [
+                  Icon(
+                    Icons.public,
+                    size: 17,
+                    color: theme.colorScheme.primary,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(notice, style: theme.textTheme.bodyMedium),
+                  ),
+                ],
+              ),
+            ),
+          if (creator != null && creator > 0)
+            SwitchListTile(
+              dense: true,
+              contentPadding: const EdgeInsets.only(left: 4),
+              title: const Text('对此 UP 主仅提示'),
+              value: controller.sbManualOnly.value,
+              onChanged: (v) {
+                if (controller.sbCreator.value != creator) return;
+                final ids = {...controller.sbDevice.manualUps};
+                if (v) {
+                  ids.add(creator);
+                } else {
+                  ids.remove(creator);
+                }
+                controller.sbDevice.save(manualUps: ids);
+              },
+            ),
+          if (SbDevice.dev && chapters.isNotEmpty)
+            ListenableBuilder(
+              listenable: controller.sbDevice,
+              builder: (_, _) => !controller.sbDevice.chapterHints
+                  ? const SizedBox.shrink()
+                  : Column(
+                      children: [
+                        for (final c in chapters)
+                          ListTile(
+                            contentPadding: EdgeInsets.zero,
+                            leading: const Icon(Icons.bookmark_outline),
+                            title: Text(
+                              c.title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text(
+                              '章节提示 · ${DurationUtils.formatDuration(c.start)} · 不自动跳过',
+                            ),
+                            onTap: () {
+                              if (!controller.sbChapterHints.contains(c) ||
+                                  !controller.ownsSkipPlayer) {
+                                return;
+                              }
+                              Get.back();
+                              controller.onChapterSeek(
+                                Duration(seconds: c.start),
+                              );
+                            },
+                          ),
+                      ],
+                    ),
+            ),
           if (items.isEmpty)
             Padding(
               padding: const EdgeInsets.symmetric(vertical: 36, horizontal: 18),
@@ -120,10 +195,14 @@ class SbResults extends StatelessWidget {
   ) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
-    final source = SbSegmentSource.fromCode(item.source);
+    final source = item.fromCommunity
+        ? null
+        : SbSegmentSource.fromCode(item.source);
     final confidence = item.confidence;
     final badge = !controller.isBlock
         ? '番剧'
+        : source == null
+        ? '社区'
         : confidence != null &&
               (source == SbSegmentSource.aiLive ||
                   source == SbSegmentSource.aiCache ||
@@ -208,6 +287,15 @@ class SbResults extends StatelessWidget {
                       child: const Text('跳过此段'),
                     ),
                   if (controller.isBlock &&
+                      !controller.isFileSource &&
+                      item.fromCommunity)
+                    TextButton(
+                      onPressed: resetting
+                          ? null
+                          : () => controller.ignoreCommunity(item),
+                      child: const Text('本次忽略'),
+                    )
+                  else if (controller.isBlock &&
                       !controller.isFileSource &&
                       item.uuid.isNotEmpty) ...[
                     IconButton(

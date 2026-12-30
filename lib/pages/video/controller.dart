@@ -533,6 +533,24 @@ class VideoDetailController extends GetxController
   @override
   BlockConfigMixin get blockConfig => plPlayerController;
   @override
+  bool get sbCanQuery => isUgc && !isFileSource && _canPresent;
+
+  VideoDetailData? _currentUgc(String bv) {
+    if (!isUgc || !Get.isRegistered<UgcIntroController>(tag: heroTag)) return null;
+    final detail = ugcIntroCtr.videoDetail.value;
+    return detail.bvid == bv ? detail : null;
+  }
+
+  @override
+  int? sbCreatorFor(String bv) => _currentUgc(bv)?.owner?.mid;
+
+  @override
+  bool sbIsRecent(String bv) {
+    final published = _currentUgc(bv)?.pubdate;
+    return published != null && DateTime.now().millisecondsSinceEpoch ~/ 1000 - published < 86400;
+  }
+
+  @override
   bool confirmedSinglePart(String bvid, int cid) {
     if (!isUgc || !Get.isRegistered<UgcIntroController>(tag: heroTag)) return false;
     final detail = ugcIntroCtr.videoDetail.value;
@@ -560,7 +578,10 @@ class VideoDetailController extends GetxController
       defaultST?.inMilliseconds ?? plPlayerController.positionInMilliseconds;
   @override
   Future<void> onSeek(Duration duration) =>
-      plPlayerController.seekTo(duration, requireCommit: true);
+      plPlayerController.seekTo(duration, requireCommit: true, userInitiated: false);
+
+  @override
+  Future<void> onChapterSeek(Duration duration) => plPlayerController.seekTo(duration);
 
   @override
   Widget buildItem(Object item, Animation<double> animation) {
@@ -784,6 +805,7 @@ class VideoDetailController extends GetxController
   }
 
   void coverPage(PlPlayerController? attached) {
+    suspendSbLookup();
     sources.cover(
       loadedSource: videoState.value ? attached?.loadedSourceFor(heroTag) : null,
       pendingPosition: attached?.pendingPositionFor(heroTag),
@@ -803,6 +825,7 @@ class VideoDetailController extends GetxController
   void resumePage() {
     sources.showing = true;
     if (!_ownsPlayer) return;
+    resumeSbLookup();
     final action = sources.onReturn(
       loadedSource: () => plPlayerController.loadedSourceFor(heroTag),
       isFile: isFileSource,
@@ -1061,6 +1084,7 @@ class VideoDetailController extends GetxController
         !sources.showing && resume?.playing == true && _ownsPlayer;
     bool current() => _accept(generation, background: background);
     Future<void>? open() {
+      if (isUgc && !background) onSbManifest(bvid, cid.value, data.timeLength);
       sources.finish(generation);
       if (resume == null) {
         return initPlayerIfNeeded(
@@ -1078,7 +1102,7 @@ class VideoDetailController extends GetxController
     if (!current()) return;
 
     if (plPlayerController.enableSponsorBlock && isBlock && !fromReset) {
-      querySponsorBlock(bvid: bvid, cid: cid.value);
+      querySponsorBlock(bvid: bvid, cid: cid.value, onlineVideo: isUgc);
     }
     if (PlatformUtils.isMobile || Platform.isLinux) {
       final isWiFi = await ConnectivityUtils.isWiFi;
@@ -1400,6 +1424,7 @@ class VideoDetailController extends GetxController
   late bool continuePlayingPart = Pref.continuePlayingPart;
 
   Future<void> _queryPlayInfo() async {
+    final requested = (bvid, cid.value);
     vttSubtitles.clear();
     vttSubtitlesIndex.value = 0;
     if (plPlayerController.showViewPoints) {
@@ -1411,7 +1436,9 @@ class VideoDetailController extends GetxController
       seasonId: seasonId,
       epId: epId,
     );
+    if (isClosed || sbPageClosed || requested != (bvid, cid.value)) return;
     if (res case Success(:final response)) {
+      if (isUgc && !isFileSource) setSbChapters(response.viewPoints);
       // interactive video
       if (isUgc && graphVersion == null) {
         try {

@@ -14,6 +14,7 @@ import 'package:PiliPlus/services/sponsor_block/sb_audio_fetcher.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_audio_timeline.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_decoder.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_device.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_fbank.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_features.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
@@ -221,6 +222,8 @@ class SbAiEngine with WidgetsBindingObserver {
 
   final Rx<SbEngineStatus> status = const SbEngineStatus().obs;
   final RxBool modelLoadedRx = false.obs;
+  final acceleration = ''.obs;
+  bool _triedNnapi = false;
 
   final SbOrtClient _ort = const SbOrtClient();
   final Battery _battery = Battery();
@@ -349,7 +352,11 @@ class SbAiEngine with WidgetsBindingObserver {
   ) async {
     _idleTimer?.cancel();
     cancel.throwIfCancelled();
+    final nnapi = SbDevice.dev && SbDevice.instance.nnapi &&
+        paths.tier == SbModelTier.lite && modelKey.startsWith('lite:') &&
+        !modelKey.startsWith('lite:r');
     if (_encoderSession != null &&
+        _triedNnapi == nnapi &&
         _headSession != null &&
         _cmvn != null &&
         _loadedTier == paths.tier &&
@@ -381,6 +388,8 @@ class SbAiEngine with WidgetsBindingObserver {
       paths.encoderPath,
       threads: throttle.intraThreads,
       role: 'encoder',
+      nnapi: nnapi,
+      trialCancel: nnapi ? cancel : null,
     );
     SbOrtSession? head;
     try {
@@ -403,6 +412,8 @@ class SbAiEngine with WidgetsBindingObserver {
     }
     _cmvn = cmvn;
     _encoderSession = enc;
+    _triedNnapi = nnapi;
+    acceleration.value = nnapi ? enc.backend : '';
     _headSession = head;
     _headHasAcoustic = head.inputNames.contains('acoustic_feats');
     _loadedTier = paths.tier;
@@ -776,7 +787,11 @@ class SbAiEngine with WidgetsBindingObserver {
       Int32List.fromList([numFrames]),
       [1],
     );
-    final outputs = await _runVerified(_encoderSession!, [speech, lengths]);
+    final session = _encoderSession!;
+    final outputs = await _runVerified(session, [speech, lengths]);
+    if (_triedNnapi && identical(session, _encoderSession)) {
+      acceleration.value = session.backend;
+    }
     final encVal = outputs['encoder_out'];
     if (encVal == null ||
         encVal.shape.length != 3 ||

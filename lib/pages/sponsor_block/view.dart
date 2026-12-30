@@ -10,6 +10,7 @@ import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
 import 'package:PiliPlus/pages/setting/slide_color_picker.dart';
 import 'package:PiliPlus/pages/setting/widgets/select_dialog.dart';
 import 'package:PiliPlus/pages/setting/widgets/slider_dialog.dart';
+import 'package:PiliPlus/pages/sponsor_block/community_settings.dart';
 import 'package:PiliPlus/pages/sponsor_block/status_card.dart';
 import 'package:PiliPlus/pages/sponsor_block/model_dialog.dart';
 import 'package:PiliPlus/pages/sponsor_block/model_export.dart' show saveSbZip;
@@ -17,6 +18,7 @@ import 'package:PiliPlus/services/logger.dart' show logger;
 import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_archive_codec.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_device.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
@@ -277,7 +279,7 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
                   contentPadding: EdgeInsets.zero,
                   dense: true,
                   leading: const Icon(Icons.storage_outlined),
-                  title: Text(SbModelTier.database.subtitle),
+                  title: Text(SbDevice.instance.databaseSubtitle),
                   subtitle: const Text('将按已有标记继续跳过'),
                 )
               else
@@ -438,7 +440,10 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
             dense: true,
             title: Text('识别模型', style: titleStyle),
             subtitle: Text(
-              selected?.version ?? _modelTier.subtitle,
+              selected?.version ??
+                  (_modelTier == SbModelTier.database
+                      ? SbDevice.instance.databaseSubtitle
+                      : _modelTier.subtitle),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
               style: subTitleStyle,
@@ -525,6 +530,46 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
             },
           ),
         ],
+      ],
+    );
+  }
+
+  Widget _experiments(ThemeData theme) {
+    final device = SbDevice.instance;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _sectionHeader(theme, '实验功能'),
+        if (Platform.isAndroid) ...[
+          Obx(() {
+            final detail = SbAiEngine.instance.acceleration.value;
+            return SwitchListTile(
+              dense: true,
+              title: const Text('尝试硬件加速（NNAPI）'),
+              subtitle: Text(
+                device.nnapi && detail.isNotEmpty
+                    ? '上次自检：$detail'
+                    : '仅用于内置模型。下次识别时比较速度与结果，合适才启用',
+              ),
+              value: device.nnapi,
+              onChanged: (v) => device.save(nnapi: v),
+            );
+          }),
+          SwitchListTile(
+            dense: true,
+            title: const Text('设备繁忙时暂停识别'),
+            subtitle: const Text('过热或内存不足时暂停自动扫描，恢复后继续'),
+            value: device.protectDevice,
+            onChanged: (v) => device.save(protectDevice: v),
+          ),
+        ],
+        SwitchListTile(
+          dense: true,
+          title: const Text('章节提示'),
+          subtitle: const Text('在片段列表提示可能含广告的章节，不自动跳过'),
+          value: device.chapterHints,
+          onChanged: (v) => device.save(chapterHints: v),
+        ),
       ],
     );
   }
@@ -941,7 +986,12 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: SbDevice.instance,
+    builder: (context, _) => _settings(context),
+  );
+
+  Widget _settings(BuildContext context) {
     final theme = Theme.of(context);
     const titleStyle = TextStyle(fontSize: 15);
     final subTitleStyle = TextStyle(
@@ -973,10 +1023,17 @@ class _SponsorBlockPageState extends State<SponsorBlockPage> {
       body: CustomScrollView(
         slivers: [
           SliverToBoxAdapter(child: _buildStatusAndStatsCard(theme)),
+          SliverToBoxAdapter(
+            child: CommunitySettings(device: SbDevice.instance),
+          ),
           if (Platform.isAndroid) ...[
             SliverToBoxAdapter(
               child: _buildAiSettingsSection(theme, titleStyle, subTitleStyle),
             ),
+            dividerL,
+          ],
+          if (SbDevice.dev) ...[
+            SliverToBoxAdapter(child: _experiments(theme)),
             dividerL,
           ],
           SliverToBoxAdapter(

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:PiliPlus/services/logger.dart' show logger;
+import 'package:PiliPlus/services/multi_thread/range_downloader.dart'
+    show CancelToken;
 import 'package:PiliPlus/services/sponsor_block/sb_native_deadline.dart';
 import 'package:flutter/services.dart';
 
@@ -43,7 +45,10 @@ class SbOrtSession {
   final List<String> inputNames;
   final List<String> outputNames;
 
-  const SbOrtSession({
+  String backend;
+
+  SbOrtSession({
+    this.backend = 'CPU',
     required this.id,
     required this.inputNames,
     required this.outputNames,
@@ -61,32 +66,61 @@ class SbOrtClient {
     'com.example.piliplus/sb_ort',
   );
 
+  Future<String> devicePressure() async {
+    try {
+      return await _channel
+              .invokeMethod<String>('devicePressure')
+              .timeout(const Duration(seconds: 1)) ??
+          'ok';
+    } on Exception {
+      return 'unavailable';
+    }
+  }
+
   Future<SbOrtSession> createSession(
     String modelPath, {
     required int threads,
     String? role,
     bool verify = false,
+    bool nnapi = false,
+    CancelToken? trialCancel,
   }) async {
-    final result = await _deadline.run(
-      '模型加载',
-      (id) => _channel.invokeMapMethod<String, dynamic>('createSession', {
-        'requestId': id,
-        'modelPath': modelPath,
-        'threads': threads,
-        if (role != null) 'role': role,
-        if (verify) 'verify': true,
-      }),
-      timeout: const Duration(seconds: 90),
-      cancel: (id) =>
-          _channel.invokeMethod<void>('cancelCreate', {'requestId': id}),
-      disposeLate: (lateResult) async {
-        if (lateResult?['sessionId'] case final String id) await _close(id);
-      },
-    );
+    int? trialId;
+    void stopTrial() {
+      if (trialId case final id?) {
+        _channel.invokeMethod<void>('cancelCreate', {'requestId': id}).ignore();
+      }
+    }
+
+    trialCancel?.throwIfCancelled();
+    trialCancel?.add(stopTrial);
+    final result = await _deadline
+        .run(
+          '模型加载',
+          (id) {
+            trialId = id;
+            return _channel.invokeMapMethod<String, dynamic>('createSession', {
+              'requestId': id,
+              'modelPath': modelPath,
+              'threads': threads,
+              if (role != null) 'role': role,
+              if (verify) 'verify': true,
+              if (nnapi && role == 'encoder' && !verify) 'nnapi': true,
+            });
+          },
+          timeout: const Duration(seconds: 90),
+          cancel: (id) =>
+              _channel.invokeMethod<void>('cancelCreate', {'requestId': id}),
+          disposeLate: (lateResult) async {
+            if (lateResult?['sessionId'] case final String id) await _close(id);
+          },
+        )
+        .whenComplete(() => trialCancel?.remove(stopTrial));
     if (result == null) {
       throw StateError('ONNX Runtime returned an empty session');
     }
     return SbOrtSession(
+      backend: result['backend'] as String? ?? 'CPU',
       id: result['sessionId'] as String,
       inputNames: List<String>.from(result['inputNames'] as List? ?? const []),
       outputNames: List<String>.from(
@@ -121,6 +155,7 @@ class SbOrtClient {
     if (result == null) {
       throw StateError('ONNX Runtime returned no outputs');
     }
+    if (result['_cpuFallback'] == true) session.backend = '硬件推理中断，已切换到 CPU';
     final outputs = <String, SbOrtTensorValue>{};
     for (final entry in result.entries) {
       final raw = entry.value;

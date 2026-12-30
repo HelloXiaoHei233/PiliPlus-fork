@@ -229,6 +229,35 @@ class PostPanel extends CommonSlidePage {
 class _PostPanelState extends State<PostPanel>
     with SingleTickerProviderStateMixin, CommonSlideMixin {
   late final controller = widget.videoDetailController;
+  bool _inSettings = false;
+
+  Future<void> _openSettings() async {
+    if (_inSettings) return;
+    _inSettings = true;
+    // A fullscreen sheet is a PopupRoute, so the video's GetPageRoute observer
+    // cannot see the settings page pushed on top of it. Cover only for the gear.
+    final modal =
+        ModalRoute.of(context) is PopupRoute &&
+        controller.sources.showing &&
+        controller.ownsSkipPlayer;
+    try {
+      if (modal) {
+        final player = controller.plPlayerController;
+        controller
+          ..coverPage(player)
+          ..cancelBlockListener();
+        player.pause();
+      }
+      await Get.toNamed('/sponsorBlock');
+    } finally {
+      _inSettings = false;
+      if (!controller.isClosed && !controller.sbPageClosed) {
+        controller.refreshSbRules();
+        if (modal) controller.resumePage();
+        if (mounted) setState(() {});
+      }
+    }
+  }
 
   @override
   Widget buildPage() => SimpleScaffold(
@@ -265,12 +294,7 @@ class _PostPanelState extends State<PostPanel>
           IconButton(
             tooltip: '设置',
             icon: const Icon(Icons.settings_outlined),
-            onPressed: () async {
-              await Get.toNamed('/sponsorBlock');
-              if (!mounted) return;
-              controller.refreshSbRules();
-              setState(() {});
-            },
+            onPressed: _openSettings,
           ),
           IconButton(
             tooltip: '关闭',

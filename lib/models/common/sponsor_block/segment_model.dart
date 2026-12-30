@@ -13,6 +13,7 @@ class SegmentModel implements Comparable<SegmentModel> {
     required this.skipType,
     this.source = 0,
     this.confidence,
+    this.communityHost,
   });
   final String uuid;
   final SegmentType segmentType;
@@ -20,6 +21,11 @@ class SegmentModel implements Comparable<SegmentModel> {
   SkipType skipType;
   final int source;
   final double? confidence;
+  // A display-only overlay. It has no corresponding row in the local store.
+  final String? communityHost;
+  bool get fromCommunity => communityHost != null;
+  bool get automatic =>
+      skipType == SkipType.skipOnce || skipType == SkipType.alwaysSkip;
   bool hasSkipped = false;
 
   static const minGuardDurationMs = 30000;

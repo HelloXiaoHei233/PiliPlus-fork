@@ -271,7 +271,8 @@ abstract final class SettingBoxKey {
 }
 
 abstract final class LocalCacheKey {
-  static const String historyPause = 'historyPause',
+  static const String sbDevice = 'sbDevice',
+      historyPause = 'historyPause',
       blackMids = 'blackMids',
       danmakuFilterRules = 'danmakuFilterRules',
       mixinKey = 'mixinKey',
