@@ -849,6 +849,21 @@ class VideoDetailController extends GetxController
     return null;
   }
 
+  bool get _tracksExpired =>
+      MultiThreadProxy.expired(videoUrl) || MultiThreadProxy.expired(audioUrl);
+  bool get _tracksInvalid =>
+      MultiThreadProxy.invalidated(videoUrl) ||
+      MultiThreadProxy.invalidated(audioUrl);
+
+  // A failed renewal superseded the old player's onExpired callback. Keep
+  // the next explicit play on the page, not on that obsolete generation.
+  bool _keepRetry(PlaybackResume? resume) {
+    if (sources.failedStart.value != null) return true;
+    if (resume == null || (!_tracksExpired && !_tracksInvalid)) return false;
+    sources.fail(resume.position ?? defaultST ?? playedTime ?? Duration.zero);
+    return true;
+  }
+
   Future<void> playerInit({
     bool? autoplay,
     bool autoFullScreenFlag = false,
@@ -861,14 +876,8 @@ class VideoDetailController extends GetxController
         (sources.showing || background) &&
         generation == sources.generation;
     if (!current() || (!isFileSource && videoUrl == null)) return;
-    final expired =
-        !isFileSource &&
-        (MultiThreadProxy.expired(videoUrl) ||
-            MultiThreadProxy.expired(audioUrl));
-    final invalid =
-        MultiThreadProxy.invalidated(videoUrl) ||
-        MultiThreadProxy.invalidated(audioUrl);
-    if (!isFileSource && (invalid || (expired && !fresh))) {
+    final expired = !isFileSource && _tracksExpired;
+    if (!isFileSource && (_tracksInvalid || (expired && !fresh))) {
       // The shared player may still belong to the page we just left.
       return reloadPlayback(
         defaultST ?? playedTime ?? Duration.zero,
@@ -1167,7 +1176,7 @@ class VideoDetailController extends GetxController
           return;
         } else {
           SmartDialog.showToast('视频资源不存在');
-          if (sources.failedStart.value != null) return;
+          if (_keepRetry(resume)) return;
           _autoPlay.value = false;
           videoState.value = false;
           if (plPlayerController.isFullScreen.value) {
@@ -1179,9 +1188,9 @@ class VideoDetailController extends GetxController
 
       final video = dash.video;
       if (video == null || video.isEmpty) {
-        if (videoUrl == null || sources.failedStart.value != null) {
+        if (videoUrl == null) {
           sources.failedStart.value = resume?.position ?? defaultST ?? Duration.zero;
-        } else {
+        } else if (!_keepRetry(resume)) {
           SmartDialog.showToast('视频资源不存在');
         }
         Utils.reportError(
@@ -1244,7 +1253,7 @@ class VideoDetailController extends GetxController
       }
       await open();
     } else {
-      if (sources.failedStart.value != null) {
+      if (_keepRetry(resume)) {
         result.toast();
         return;
       }

@@ -11,9 +11,11 @@ import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:dio/dio.dart';
+import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart' show RxBool, RxInt;
 import 'package:hive_ce/hive.dart';
+import 'package:material_ui/material_ui.dart' show MaterialApp, Scaffold;
 
 import 'accounts/stub_device.dart';
 
@@ -24,6 +26,9 @@ class _Player extends Fake implements PlPlayerController {
   int pauseRevision = 0;
   final autoplay = <bool>[];
   final opened = Completer<void>();
+  Future<void> Function(Duration?, bool?)? renew;
+  @override
+  final isFullScreen = RxBool(false);
   int? loadedSource = 1;
   int resumed = 0;
   @override
@@ -62,6 +67,7 @@ class _Player extends Fake implements PlPlayerController {
   @override
   dynamic noSuchMethod(Invocation invocation) {
     if (invocation.memberName == #setDataSource) {
+      renew = invocation.namedArguments[#onExpired] as Future<void> Function(Duration?, bool?)?;
       autoplay.add(invocation.namedArguments[#autoplay] as bool);
       failures.add(
         invocation.namedArguments[#onStartupFailure] as void Function(Duration),
@@ -298,6 +304,39 @@ void main() {
       }
     });
   }
+
+  testWidgets('a failed expiry renewal is retryable from the media key', (tester) async {
+    await tester.pumpWidget(MaterialApp(builder: FlutterSmartDialog.init(), home: const Scaffold()));
+    final player = page.plPlayerController;
+    const start = Duration(seconds: 92);
+    await tester.runAsync(() => page.reloadPlayback(start, true));
+    final expired = player.renew!;
+    page.videoUrl = 'https://example.invalid/previous?deadline=1';
+    final outage = InterceptorsWrapper(onRequest: (options, handler) {
+      handler.resolve(Response(
+        requestOptions: options,
+        statusCode: 200,
+        data: {'code': -500, 'message': 'offline'},
+      ));
+    });
+    Request.dio.interceptors.insert(0, outage);
+    try {
+      await tester.runAsync(() => expired(null, true));
+    } finally {
+      Request.dio.interceptors.remove(outage);
+    }
+    await tester.pumpAndSettle();
+    PlPlayerController.setPlayCallBack(
+      () => page.sources.failedStart.value != null ? page.retryStartup() : expired(null, true),
+      playOwner: (tag: 'A', type: null),
+    );
+    await tester.runAsync(() async => await PlPlayerController.playIfExists());
+    expect(player.autoplay, [true, true]);
+    expect(page.playedTime, start);
+    expect(page.sources.failedStart.value, isNull);
+    await expired(Duration.zero, true);
+    expect(player.autoplay, hasLength(2));
+  });
 
   test('terminal failure releases only its own tracks, not a newer open', () async {
     const target = Duration(seconds: 74);
