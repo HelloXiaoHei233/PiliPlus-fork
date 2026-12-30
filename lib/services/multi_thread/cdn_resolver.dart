@@ -2,6 +2,7 @@ import 'dart:io';
 import 'dart:math' show min;
 
 import 'package:PiliPlus/models/common/video/cdn_type.dart';
+import 'package:PiliPlus/services/multi_thread/activity.dart';
 import 'package:PiliPlus/utils/video_utils.dart';
 
 const _mainlandServices = [
@@ -132,6 +133,8 @@ class CdnResolver {
   final List<String> _urls;
   final CdnBanList bans;
   final bool overseas;
+  final bool originalsOnly;
+  final activity = CdnActivity();
   final _health = <String, _Health>{};
   int _cursor = 0;
   int _mediaRangeCount = 0;
@@ -142,7 +145,10 @@ class CdnResolver {
     required Iterable<String> playUrls,
     required this.bans,
     required this.overseas,
-  }) : _urls = _buildUrls(selected, playUrls, overseas);
+    this.originalsOnly = false,
+  }) : _urls = originalsOnly
+           ? {if (playUrls.contains(selected)) selected, ...playUrls}.toList()
+           : _buildUrls(selected, playUrls, overseas);
 
   /// 用户选择的 CDN 优先，其次是清单里符合当前区域的原始地址，
   /// 最后是把原始地址换到各镜像节点得到的地址
@@ -184,7 +190,22 @@ class CdnResolver {
     final ah = _healthOf(a);
     final bh = _healthOf(b);
     final cmp = (bh.lastSuccessAt > 0 ? 1 : 0) - (ah.lastSuccessAt > 0 ? 1 : 0);
-    return cmp != 0 ? cmp : bh.bps.compareTo(ah.bps);
+    if (cmp != 0) return cmp;
+    return _score(b, bh).compareTo(_score(a, ah));
+  }
+
+  double _score(String url, _Health h) =>
+      h.bps / (1 + activity.load(_hostOf(url)));
+
+  /// Avoid assigning all simultaneous ranges to the same fast but busy host.
+  /// Keep the caller's rotation while no useful speed samples exist.
+  void preferAvailable(List<String> candidates) {
+    if (candidates.length < 2) return;
+    var best = 0;
+    for (var i = 1; i < candidates.length; i++) {
+      if (_bySpeed(candidates[i], candidates[best]) < 0) best = i;
+    }
+    if (best > 0) candidates.insert(0, candidates.removeAt(best));
   }
 
   /// 轮转后的全部候选，第 [pieceIndex] 块从不同节点开始
@@ -198,9 +219,18 @@ class CdnResolver {
     return [...pool.skip(offset), ...pool.take(offset)];
   }
 
+  List<String> _rankedUrls() {
+    final pool = _unblocked(urls());
+    // List.sort is not stable. Preserve the selected original on cold start.
+    if (!originalsOnly || pool.any((url) => _healthOf(url).lastSuccessAt > 0)) {
+      pool.sort(_bySpeed);
+    }
+    return pool;
+  }
+
   /// 一个分段优先使用的节点：首段用全部节点摸底，之后按速度取前三并轮转
   List<String> rangeCandidates() {
-    final pool = _unblocked(urls())..sort(_bySpeed);
+    final pool = _rankedUrls();
     if (pool.isEmpty) return urls();
     final width = min(_mediaRangeCount == 0 ? pool.length : 3, pool.length);
     final List<String> selected;
@@ -222,13 +252,13 @@ class CdnResolver {
 
   /// 元数据（初始化段、索引）的候选：清单原始地址优先，最多 8 个
   List<String> startupCandidates(Iterable<String> playUrls) {
-    final all = {...playUrls, ..._urls}.toList();
+    final all = originalsOnly ? _urls : {...playUrls, ..._urls}.toList();
     final allowed = all.where(bans.allows).toList();
     return _unblocked(allowed.isEmpty ? all : allowed).take(8).toList();
   }
 
   /// 救援候选：按成功记录与速度排序的全部可用节点
-  List<String> rescueCandidates() => _unblocked(urls())..sort(_bySpeed);
+  List<String> rescueCandidates() => _rankedUrls();
 
   void success(String url, double bps) {
     bans.success(url);

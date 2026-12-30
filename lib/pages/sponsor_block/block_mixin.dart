@@ -13,6 +13,7 @@ import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
 import 'package:PiliPlus/pages/sponsor_block/results.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_playback_binding.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_scan_scheduler.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
@@ -54,8 +55,11 @@ mixin BlockConfigMixin {
 mixin BlockMixin on GetxController {
   int? _lastBlockPos;
   BlockConfigMixin get blockConfig;
-  StreamSubscription<Duration>? _blockListener;
-  StreamSubscription<Duration>? get blockListener => _blockListener;
+  final _playback = SbPlaybackBinding();
+  StreamSubscription<Duration>? get blockListener => _playback.listener;
+  bool get ownsSkipPlayer => true;
+  bool get canSkipPosition => true;
+  bool get _canListen => !isClosed && !sbPageClosed && ownsSkipPlayer;
   late final List<SegmentModel> _segmentList = <SegmentModel>[];
   late final List<SegmentItemModel> _rawItems = <SegmentItemModel>[];
   late final RxList<Segment> segmentProgressList = <Segment>[].obs;
@@ -67,7 +71,8 @@ mixin BlockMixin on GetxController {
   final _resetting = false.obs;
   final RxBool _manualScanPaused = false.obs;
   final _databaseOnly = Pref.sbDatabaseOnly.obs;
-  bool get sbDatabaseOnly => _databaseOnly.value;
+  // UI capability, not a persisted change to the model selected on Android.
+  bool get sbDatabaseOnly => _databaseOnly.value || !Platform.isAndroid;
   bool _pausedRescan = false;
   bool get sbScanManuallyPaused => _manualScanPaused.value;
   bool get canPauseSbScan =>
@@ -126,6 +131,7 @@ mixin BlockMixin on GetxController {
 
   void cancelActiveSbScanIfOwned() {
     sbPageClosed = true;
+    cancelBlockListener();
     if (_sbBvid != null) SbAiEngine.instance.cancelForVideo(_sbOwner);
   }
 
@@ -803,17 +809,21 @@ mixin BlockMixin on GetxController {
     }
   }
 
-  Future<void> initSkip() async {
-    if (isClosed) return;
-    if (_segmentList.isNotEmpty) {
-      _blockListener?.cancel();
-      await player?.stream.buffer.first;
-      if (isClosed) return;
-      _blockListener = player?.stream.position.listen(_onPosChanged);
-    }
+  void initSkip() {
+    if (!_canListen || _segmentList.isEmpty) return;
+    final bound = player;
+    if (bound == null) return;
+    _playback.bind(
+      buffer: bound.stream.buffer,
+      position: bound.stream.position,
+      buffered: bound.state.buffer > Duration.zero,
+      current: () => _canListen && identical(bound, player),
+      onPosition: _onPosChanged,
+    );
   }
 
   void _onPosChanged(Duration position) {
+    if (!canSkipPosition) return;
     if (isUgc && !blockConfig.enableSponsorBlock) return;
     final currentPos = position.inSeconds;
     if (currentPos != _lastBlockPos) {
@@ -859,11 +869,13 @@ mixin BlockMixin on GetxController {
     List<SegmentItemModel> list, {
     bool refreshingRules = false,
   }) async {
-    if (isClosed) return;
+    if (isClosed || sbPageClosed) return;
 
     if (list.isNotEmpty) {
       try {
         _rawItems.addAll(list);
+        final generation = _playback.generation;
+        final bound = player;
         Future<void>? future;
         final duration = list.first.videoDuration ?? timeLength ?? 0;
         final durationMs = duration.round();
@@ -945,34 +957,32 @@ mixin BlockMixin on GetxController {
           }
 
           if (!refreshingRules &&
-              _blockListener == null &&
+              _canListen &&
+              canSkipPosition &&
+              blockListener == null &&
               autoPlay &&
-              player != null) {
+              bound != null) {
             final currPos = currPosInMilliseconds;
             if (segmentModel.segment.contains(currPos)) {
               _lastBlockPos = currPos;
               switch (segmentModel.skipType) {
                 case SkipType.alwaysSkip:
                 case SkipType.skipOnce:
-                  if (!isFileSource && player!.state.playing) {
+                  if (!isFileSource && bound.state.playing) {
                     segmentModel.hasSkipped = true;
                     future = onSkip(segmentModel);
                   } else {
-                    player!.stream.playing.firstWhere((e) {
-                      if (e) {
-                        // Settings or a replacement scan may have retired this rule.
-                        if (_segmentList.contains(segmentModel) &&
-                            !segmentModel.hasSkipped &&
-                            segmentModel.segment.contains(
-                              currPosInMilliseconds,
-                            )) {
-                          segmentModel.hasSkipped = true;
-                          future = onSkip(segmentModel);
-                        }
-                        return true;
+                    _playback.whenPlaying(bound.stream.playing, () {
+                      if (_canListen &&
+                          canSkipPosition &&
+                          identical(bound, player) &&
+                          _segmentList.contains(segmentModel) &&
+                          !segmentModel.hasSkipped &&
+                          segmentModel.segment.contains(currPosInMilliseconds)) {
+                        segmentModel.hasSkipped = true;
+                        unawaited(onSkip(segmentModel));
                       }
-                      return false;
-                    }, orElse: () => false);
+                    });
                   }
                   break;
                 case SkipType.skipManually:
@@ -999,9 +1009,11 @@ mixin BlockMixin on GetxController {
             }),
           );
 
-        if (_blockListener == null && (autoPlay || preInitPlayer)) {
+        if (blockListener == null && (autoPlay || preInitPlayer)) {
           await future;
-          initSkip();
+          if (_playback.generation == generation && identical(bound, player)) {
+            initSkip();
+          }
         }
       } catch (e) {
         if (kDebugMode) debugPrint('failed to parse sponsorblock: $e');
@@ -1276,10 +1288,18 @@ mixin BlockMixin on GetxController {
   }
 
   void cancelBlockListener() {
-    if (_blockListener != null) {
-      _blockListener!.cancel();
-      _blockListener = null;
-    }
+    _playback.cancel();
+  }
+
+  // A failed open is not a page reset. Keep markers, edits and the user's
+  // manual pause; a later manifest will attach a fresh audio binding.
+  void detachFailedPlayback() {
+    cancelBlockListener();
+    _binding++;
+    _sbResolvedAudioUrl = null;
+    _sbAudioItem = null;
+    sbHasAudioStream.value = false;
+    if (_sbBvid != null) SbAiEngine.instance.pauseForVideo(_sbOwner);
   }
 
   void resetBlock() {
@@ -1343,6 +1363,7 @@ mixin BlockMixin on GetxController {
   @override
   void onClose() {
     _stopSkipTimer();
+    cancelBlockListener();
     if (blockConfig.enableBlock || _dataSubscription != null) {
       resetBlock();
     }

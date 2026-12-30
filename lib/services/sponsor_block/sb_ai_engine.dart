@@ -18,6 +18,7 @@ import 'package:PiliPlus/services/sponsor_block/sb_fbank.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_features.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_native_deadline.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ort_client.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_scan_scheduler.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
@@ -335,13 +336,7 @@ class SbAiEngine with WidgetsBindingObserver {
     _loadedModelKey = null;
     _confirmedKey = null;
     modelLoadedRx.value = false;
-    for (final session in [enc, head]) {
-      try {
-        await session?.close();
-      } on PlatformException catch (error, stack) {
-        logger.w('释放识别会话失败', error: error, stackTrace: stack);
-      }
-    }
+    await _ort.closeSessions(enc, head);
   }
 
   // Called under SbModelManager.withActiveModel, including both ORT opens.
@@ -397,9 +392,13 @@ class SbAiEngine with WidgetsBindingObserver {
       );
 
       cancel.throwIfCancelled();
-    } catch (_) {
-      await enc.close();
-      await head?.close();
+    } catch (error) {
+      final cleanup = _ort.closeSessions(enc, head);
+      if (error is SbNativeTimeout) {
+        unawaited(cleanup);
+      } else {
+        await cleanup;
+      }
       rethrow;
     }
     _cmvn = cmvn;
@@ -515,6 +514,14 @@ class SbAiEngine with WidgetsBindingObserver {
     final seeks = seekEvents.listen(job.seek);
     try {
       await job.run();
+    } on SbNativeTimeout catch (error) {
+      if (!cancel.isCancelled && gen == _jobGeneration && !isPlayerDisposed()) {
+        status.value = status.value.copyWith(
+          phase: SbEnginePhase.error,
+          detail: error.toString(),
+        );
+      }
+      return;
     } on SbWriteSuperseded {
       if (!cancel.isCancelled && gen == _jobGeneration && !isPlayerDisposed()) {
         status.value = status.value.copyWith(

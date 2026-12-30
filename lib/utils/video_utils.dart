@@ -24,7 +24,7 @@ abstract final class VideoUtils {
   static const _proxyTf = 'proxy-tf-all-ws.bilivideo.com';
 
   static final _mirrorRegex = RegExp(
-    r'^https?://(?:upos-\w+-(?!302)\w+|(?:upos|proxy)-tf-[^/]+)\.(?:bilivideo|akamaized)\.(?:com|net)/upgcxcode',
+    r'^https?://(?:upos-\w+-(?!302)\w+|(?:upos|proxy)-tf-[^/]+)\.(?:bilivideo|akamaized)\.(?:com|net)(?::\d{1,5})?/upgcxcode',
   );
 
   static final _mCdnTfRegex = RegExp(
@@ -42,8 +42,16 @@ abstract final class VideoUtils {
       return urls.first;
     }
 
-    if (defaultCDNService == CDNService.akamai &&
-        !(isAudio && disableAudioCDN)) {
+    if (isAudio && disableAudioCDN) {
+      return urls.firstWhere(
+        (url) =>
+            _mirrorRegex.hasMatch(url) &&
+            Uri.parse(url).queryParameters['os'] != 'mcdn',
+        orElse: () => urls.first,
+      );
+    }
+
+    if (defaultCDNService == CDNService.akamai) {
       // Akamai URLs have their own signature (e.g. hdnts). Replacing another
       // CDN's host preserves the wrong signature and results in HTTP 403.
       // Keep the API-provided URL intact, including its encoded query string.
@@ -55,21 +63,28 @@ abstract final class VideoUtils {
 
     String? mcdnTf;
     String? mcdnUpgcxcode;
+    String? signedOriginal;
 
     String last = '';
     for (final url in urls) {
       last = url;
+      // Akamai's token belongs to that host. Never transplant it while
+      // generating fallback mirrors for the multi-thread proxy.
+      if (defaultCDNService != CDNService.backupUrl &&
+          Uri.tryParse(url)?.host == CDNService.akamai.host) {
+        signedOriginal ??= url;
+        continue;
+      }
       if (_mirrorRegex.hasMatch(url)) {
         final uri = Uri.parse(url);
         if (uri.queryParameters['os'] == 'mcdn') {
           // upos-sz-mirrorcoso1.bilivideo.com os=mcdn
           mcdnUpgcxcode = url;
         } else {
-          if (defaultCDNService == CDNService.backupUrl ||
-              (isAudio && disableAudioCDN)) {
+          if (defaultCDNService == CDNService.backupUrl) {
             return url;
           }
-          return uri.replace(host: defaultCDNService.host).toString();
+          return _mirrorUrl(url, defaultCDNService.host!);
         }
       }
 
@@ -101,15 +116,23 @@ abstract final class VideoUtils {
 
     return mcdnUpgcxcode == null
         ? mcdnTf == null
-              ? last
+              ? signedOriginal ?? last
               : Uri(
                   scheme: 'https',
                   host: _proxyTf,
                   queryParameters: {'url': mcdnTf},
                 ).toString()
-        : Uri.parse(mcdnUpgcxcode)
-              .replace(host: defaultCDNService.host ?? CDNService.ali.host)
-              .toString();
+        : _mirrorUrl(
+            mcdnUpgcxcode,
+            defaultCDNService.host ?? CDNService.ali.host!,
+          );
+  }
+
+  static String _mirrorUrl(String url, String host) {
+    final uri = Uri.parse(url);
+    return uri
+        .replace(host: host, port: uri.isScheme('https') ? 443 : 80)
+        .toString();
   }
 
   static String getLiveCdnUrl(CodecItem e, {int index = 0}) {

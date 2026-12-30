@@ -15,6 +15,13 @@ import 'package:flutter_test/flutter_test.dart';
 class _Rules with BlockConfigMixin {}
 
 void main() {
+  test('ahead display uses complete seconds of audio, not decimal minutes', () {
+    expect(SbEngineStatus.aheadDetail(5.8), '已读取前方 0分5秒音频，随播放继续');
+    expect(SbEngineStatus.aheadDetail(59.99), '已读取前方 0分59秒音频，随播放继续');
+    expect(SbEngineStatus.aheadDetail(60), '已读取前方 1分0秒音频，随播放继续');
+    expect(SbEngineStatus.aheadDetail(210), '已读取前方 3分30秒音频，随播放继续');
+  });
+
   test('only a valid low reading while discharging pauses automatic scans', () {
     for (final state in BatteryState.values) {
       for (final level in [-1, 0, 15, 19, 20, 100]) {
@@ -24,6 +31,29 @@ void main() {
         );
       }
     }
+  });
+
+  test('malformed release responses cannot reach unchecked casts', () {
+    for (final value in [
+      null,
+      'html',
+      42,
+      {},
+      [],
+      [null, 1],
+      [
+        {'tag_name': 3},
+      ],
+    ]) {
+      expect(() => Update.releaseList(value), throwsFormatException);
+    }
+    expect(
+      Update.releaseList([
+        null,
+        {'tag_name': 'android-5721'},
+      ]),
+      hasLength(1),
+    );
   });
 
   test('fork updates select the highest stable numeric tag', () {

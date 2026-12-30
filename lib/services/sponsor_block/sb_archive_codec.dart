@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:PiliPlus/models/common/sponsor_block/action_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
@@ -38,7 +39,17 @@ class SbPartialImport implements Exception {
   const SbPartialImport(this.summary, this.cause);
 }
 
+class SbImportCancelled implements Exception {
+  const SbImportCancelled();
+}
+
 class _ImportProgress {
+  _ImportProgress(this.cancelled);
+  final bool Function()? cancelled;
+  void check() {
+    if (cancelled?.call() == true) throw const SbImportCancelled();
+  }
+
   final counts = [0, 0, 0];
   void add(int source, int n) {
     counts[source == 4 ? 1 : source] += n;
@@ -90,9 +101,10 @@ abstract final class SbArchiveCodec {
     return SbSegmentSource.legacy.code;
   }
 
-  static const _baseColumns =
-      'uuid,bvid,cid,start_ms,end_ms,category,action_type,duration_ms,'
+  static const _fields =
+      'cid,start_ms,end_ms,category,action_type,duration_ms,'
       'votes,source,confidence,created_at';
+  static const _baseColumns = 'uuid,bvid,$_fields';
   static const _columns = '$_baseColumns,origin_cid,policy_key';
   // Persistent precedence is independent of enum codes and display order.
   static String _rank(String field) =>
@@ -110,10 +122,37 @@ abstract final class SbArchiveCodec {
     )
   ''';
 
+  // Match Dart String.trim (Unicode White_Space plus BOM), not SQLite's
+  // default space-only trim. BV suffixes are case-sensitive.
+  static String _trim(String column) =>
+      'trim($column,char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,'
+      '8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288,65279))';
+
+  static String _normalizedBv(String column) {
+    final bv = _trim(column);
+    return "CASE WHEN substr($bv,1,2)='bv' THEN 'BV'||substr($bv,3) ELSE $bv END";
+  }
+
+  // Filter before ranking duplicates. INTEGER affinity alone accepts REALs.
+  static final _validSnapshotRow =
+      """
+    typeof(source)='integer' AND typeof(uuid)='text' AND length(${_trim('uuid')})>0
+    AND typeof(bvid)='text' AND length(${_trim('bvid')})>0
+    AND typeof(cid)='integer' AND cid>=0
+    AND typeof(start_ms)='integer' AND start_ms>=0
+    AND typeof(end_ms)='integer' AND end_ms>=start_ms
+    AND typeof(category)='integer' AND category>=0 AND category<${SegmentType.values.length}
+    AND typeof(action_type)='integer' AND action_type>=0 AND action_type<${ActionType.values.length}
+    AND typeof(duration_ms) IN ('integer','null')
+    AND typeof(votes) IN ('integer','null')
+    AND typeof(confidence) IN ('integer','real','null')
+    AND typeof(created_at) IN ('integer','null')
+  """;
+
   // A manual edit keeps its UUID and created_at, so timestamps cannot
   // resolve two different edits. Only enrich a matching row, never replace
   // its local metadata with an older or rounded copy from the backup.
-  static const _mergeManual =
+  static final _mergeManual =
       '''
     INSERT OR REPLACE INTO segments ($_columns)
     SELECT i.uuid,i.bvid,i.cid,i.start_ms,i.end_ms,i.category,i.action_type,
@@ -126,8 +165,7 @@ abstract final class SbArchiveCodec {
       ? AS confidence,? AS created_at,? AS origin_cid) AS i
     LEFT JOIN segments AS m ON m.uuid=i.uuid AND m.source=2
     WHERE m.uuid IS NULL OR (
-      (CASE WHEN substr(trim(m.bvid),1,2)='bv' THEN 'BV'||substr(trim(m.bvid),3)
-        ELSE trim(m.bvid) END)=i.bvid AND m.cid=i.cid AND m.start_ms=i.start_ms AND
+      (${_normalizedBv('m.bvid')})=i.bvid AND m.cid=i.cid AND m.start_ms=i.start_ms AND
       m.end_ms=i.end_ms AND m.category=i.category AND m.action_type=i.action_type
     )
   ''';
@@ -152,17 +190,38 @@ abstract final class SbArchiveCodec {
   }
 
   // Keep the existing set-based path for the large community/AI tables.
-  static String _mergeTable(bool hasPolicy) {
+  static String _mergeTable(
+    bool hasPolicy, {
+    required bool uniqueUuid,
+    required bool hasKey,
+  }) {
     final partial = hasPolicy ? 'incoming.policy_key' : 'NULL';
     final inactive =
         'incoming.source=1 AND origin_key IS NOT NULL '
         "AND NULLIF($partial,'') IS NOT NULL AND $partial != origin_key";
+    // A table without a primary key always has a rowid. Composite-key
+    // snapshots need not have one. SQLite's single MIN selects the source
+    // row: prefer an active formal marker, then the first legacy row.
+    final order = hasKey ? "''" : "printf('%020d', incoming.rowid)";
+    final valid = hasPolicy
+        ? "$_validSnapshotRow AND typeof(policy_key) IN ('text','null')"
+        : _validSnapshotRow;
+    final rows = uniqueUuid
+        ? '(SELECT * FROM ext_db.segments WHERE $valid)'
+        : '''
+      (SELECT $_baseColumns, $partial AS policy_key,
+          MIN((CASE WHEN $inactive THEN '1' ELSE '0' END) || $order) AS winner
+       FROM ext_db.segments AS incoming
+       CROSS JOIN (SELECT ? AS origin_key)
+       WHERE incoming.source=? AND $valid
+       GROUP BY uuid)
+    ''';
     return '''
     INSERT OR REPLACE INTO segments ($_columns)
-    SELECT $_baseColumns, NULL, CASE WHEN $inactive THEN $partial
+    SELECT uuid,${_normalizedBv('incoming.bvid')},$_fields, NULL, CASE WHEN $inactive THEN $partial
              WHEN incoming.source=1 THEN receiver_key
              WHEN incoming.source=4 THEN $partial END
-    FROM ext_db.segments AS incoming
+    FROM $rows AS incoming
     CROSS JOIN (SELECT ? AS origin_key, ? AS receiver_key)
     WHERE incoming.source = ? AND NOT EXISTS (
       SELECT 1 FROM segments AS local WHERE local.uuid = incoming.uuid
@@ -208,12 +267,13 @@ abstract final class SbArchiveCodec {
     }
   }
 
-  static Future<int> _importScans(File file) async {
+  static Future<int> _importScans(File file, _ImportProgress progress) async {
     final db = await SbDatabase.instance.database;
     return db.transaction((txn) async {
       var count = 0;
       var batch = txn.batch();
       Future<void> flush() async {
+        progress.check();
         if (batch.length == 0) return;
         final writes = await batch.commit();
         count += writes.where((n) => n == 1).length;
@@ -269,9 +329,11 @@ abstract final class SbArchiveCodec {
   static Future<SbImportSummary> importArchiveFile(
     String filePath, {
     void Function(int processed, String stage)? onProgress,
+    bool Function()? cancelled,
   }) async {
-    final progress = _ImportProgress();
+    final progress = _ImportProgress(cancelled);
     try {
+      progress.check();
       await _importFile(File(filePath), progress, onProgress);
       return progress.summary;
     } catch (error, stack) {
@@ -280,7 +342,56 @@ abstract final class SbArchiveCodec {
         SbPartialImport(progress.summary, error),
         stack,
       );
+    } finally {
+      if (progress.imported > 0 || progress.scans > 0) {
+        SbDatabase.instance.notifyImport();
+      }
     }
+  }
+
+  // Keep archive handles and synchronous inflation off the UI isolate.
+  static Future<(File?, File?, List<(File, int?)>)> _unpack(
+    String filePath,
+    Directory tempDir,
+  ) async {
+    final inputStream = InputFileStream(filePath);
+    File? extractedSqlite;
+    File? scans;
+    final extractedCsvs = <(File, int?)>[];
+    try {
+      final archive = ZipDecoder().decodeStream(inputStream);
+      for (final entry in archive) {
+        if (!entry.isFile) continue;
+        final baseName = path.basename(entry.name).toLowerCase();
+        if (baseName.endsWith('.db') || baseName.endsWith('.sqlite')) {
+          extractedSqlite = File(path.join(tempDir.path, 'snapshot.db'));
+          _extract(entry, extractedSqlite.path);
+          break;
+        }
+        if (baseName == _scanFile) {
+          scans = File(path.join(tempDir.path, _scanFile));
+          _extract(entry, scans.path);
+          continue;
+        }
+        if (!baseName.endsWith('.csv') ||
+            ['vote', 'lock', 'warn', 'vip'].any(baseName.contains)) {
+          continue;
+        }
+        final file = File(
+          path.join(tempDir.path, 'part-${extractedCsvs.length}.csv'),
+        );
+        _extract(entry, file.path);
+        final forcedSource = switch (baseName) {
+          'ai_segments.csv' => SbSegmentSource.aiCache.code,
+          'manual_segments.csv' => SbSegmentSource.manual.code,
+          _ => null,
+        };
+        extractedCsvs.add((file, forcedSource));
+      }
+    } finally {
+      await inputStream.close();
+    }
+    return (extractedSqlite, scans, extractedCsvs);
   }
 
   static Future<void> _importFile(
@@ -302,51 +413,13 @@ abstract final class SbArchiveCodec {
     }
 
     // 解压 zip 中的目标数据表到临时目录流式读取，避免 170MB CSV 一次性撑爆手机内存
-    final tempDir = Directory(
-      path.join(
-        tmpDirPath,
-        'sb_import_${DateTime.now().millisecondsSinceEpoch}',
-      ),
-    );
-    await tempDir.create(recursive: true);
+    final tempDir = await Directory(tmpDirPath).createTemp('sb_import_');
     try {
       onProgress?.call(0, '正在解析压缩包...');
-      final inputStream = InputFileStream(filePath);
-      File? extractedSqlite;
-      File? scans;
-      final extractedCsvs = <(File, int?)>[];
-      try {
-        final archive = ZipDecoder().decodeStream(inputStream);
-        for (final entry in archive) {
-          if (!entry.isFile) continue;
-          final baseName = path.basename(entry.name).toLowerCase();
-          if (baseName.endsWith('.db') || baseName.endsWith('.sqlite')) {
-            extractedSqlite = File(path.join(tempDir.path, 'snapshot.db'));
-            _extract(entry, extractedSqlite.path);
-            break;
-          }
-          if (baseName == _scanFile) {
-            scans = File(path.join(tempDir.path, _scanFile));
-            _extract(entry, scans.path);
-            continue;
-          }
-          if (!baseName.endsWith('.csv') ||
-              ['vote', 'lock', 'warn', 'vip'].any(baseName.contains))
-            continue;
-          final file = File(
-            path.join(tempDir.path, 'part-${extractedCsvs.length}.csv'),
-          );
-          _extract(entry, file.path);
-          final forcedSource = switch (baseName) {
-            'ai_segments.csv' => SbSegmentSource.aiCache.code,
-            'manual_segments.csv' => SbSegmentSource.manual.code,
-            _ => null,
-          };
-          extractedCsvs.add((file, forcedSource));
-        }
-      } finally {
-        await inputStream.close();
-      }
+      final (extractedSqlite, scans, extractedCsvs) = await Isolate.run(
+        () => _unpack(filePath, tempDir),
+      );
+      progress.check();
 
       if (extractedSqlite != null) {
         await _importSqliteFile(
@@ -373,8 +446,8 @@ abstract final class SbArchiveCodec {
         );
       }
       if (scans != null) {
-        progress.scans = await _importScans(scans);
-        if (progress.scans > 0) SbDatabase.instance.notifyImport();
+        progress.check();
+        progress.scans = await _importScans(scans, progress);
       }
     } finally {
       await removeSbTemporary(tempDir);
@@ -390,7 +463,7 @@ abstract final class SbArchiveCodec {
   }) async {
     final columns = hasOrigin ? '$_baseColumns,origin_cid' : _baseColumns;
     final cursor = await txn.rawQueryCursor(
-      'SELECT $columns FROM ext_db.segments WHERE source=2',
+      'SELECT $columns FROM ext_db.segments WHERE source=2 AND $_validSnapshotRow',
       null,
       bufferSize: _batchSize,
     );
@@ -411,29 +484,8 @@ abstract final class SbArchiveCodec {
 
     try {
       while (await cursor.moveNext()) {
-        final row = cursor.current;
-        if (row
-            case {
-              'uuid': String id,
-              'bvid': String bv,
-              'cid': int cid,
-              'start_ms': int start,
-              'end_ms': int end,
-              'category': int cat,
-              'action_type': int action,
-            }
-            when id.trim().isNotEmpty &&
-                bv.trim().isNotEmpty &&
-                cid >= 0 &&
-                start >= 0 &&
-                end >= start &&
-                cat >= 0 &&
-                cat < SegmentType.values.length &&
-                action >= 0 &&
-                action < ActionType.values.length) {
-          _queueManual(batch, row);
-          if (batch.length >= _batchSize) await flush();
-        }
+        _queueManual(batch, cursor.current);
+        if (batch.length >= _batchSize) await flush();
       }
       await flush();
       return (merged, conflicts);
@@ -459,7 +511,18 @@ abstract final class SbArchiveCodec {
             0;
         final schema = await txn.rawQuery('PRAGMA ext_db.table_info(segments)');
         bool has(String col) => schema.any((r) => r['name'] == col);
-        final merge = _mergeTable(has('policy_key'));
+        final pk = schema
+            .where((c) => (c['pk'] as int) > 0)
+            .map((c) => c['name'])
+            .toSet();
+        final uniqueUuid =
+            pk.contains('uuid') &&
+            pk.every((key) => key == 'uuid' || key == 'source');
+        final merge = _mergeTable(
+          has('policy_key'),
+          uniqueUuid: uniqueUuid,
+          hasKey: pk.isNotEmpty,
+        );
         String? originKey;
         if (has('policy_key') &&
             (await txn.rawQuery(
@@ -477,7 +540,9 @@ abstract final class SbArchiveCodec {
         final current = SbDatabase.instance.policy().key;
         final counts = <int, int>{};
         for (final source in [4, 0, 1]) {
+          progress.check();
           counts[source] = await txn.rawUpdate(merge, [
+            if (!uniqueUuid) ...[originKey, source],
             originKey,
             current,
             source,
@@ -495,22 +560,29 @@ abstract final class SbArchiveCodec {
         if (scanSchema.isNotEmpty) {
           scans = await txn.rawUpdate("""
             INSERT OR REPLACE INTO scan_state (bvid,cid,model_key,completed_at)
-            SELECT x.bvid,x.cid,x.model_key,x.completed_at FROM ext_db.scan_state x
-            WHERE length(trim(x.bvid))>0 AND x.cid>=0 AND length(trim(x.model_key))>0
-              AND x.completed_at>0 AND NOT EXISTS (
-                SELECT 1 FROM scan_state s WHERE s.bvid=x.bvid AND s.cid=x.cid
+            SELECT x.normalized_bv,x.cid,x.model_key,x.completed_at FROM (
+              SELECT ${_normalizedBv('bvid')} AS normalized_bv,
+                     cid,model_key,MAX(completed_at) AS completed_at
+              FROM ext_db.scan_state
+              WHERE typeof(bvid)='text' AND length(${_trim('bvid')})>0
+                AND typeof(cid)='integer' AND cid>=0
+                AND typeof(model_key)='text' AND length(${_trim('model_key')})>0
+                AND typeof(completed_at)='integer' AND completed_at>0
+              GROUP BY normalized_bv,cid,model_key
+            ) x
+            WHERE NOT EXISTS (
+                SELECT 1 FROM scan_state s WHERE s.bvid=x.normalized_bv AND s.cid=x.cid
                   AND s.model_key=x.model_key AND s.completed_at>=x.completed_at
               )
           """);
         }
+        progress.check();
         return (counts, total, scans, conflicts);
       });
       result.$1.forEach(progress.add);
       progress.keptLocal = result.$4;
       progress.skipped = result.$2 - progress.imported - progress.keptLocal;
       progress.scans = result.$3;
-      if (progress.imported > 0 || progress.scans > 0)
-        SbDatabase.instance.notifyImport();
     } finally {
       await db.execute('DETACH DATABASE ext_db');
     }
@@ -536,6 +608,7 @@ abstract final class SbArchiveCodec {
     var pending = <Map<String, Object?>>[];
 
     Future<void> flushPending() async {
+      progress.check();
       if (pending.isEmpty) return;
       final toCommit = pending;
       pending = <Map<String, Object?>>[];
@@ -559,8 +632,7 @@ abstract final class SbArchiveCodec {
         }
         return batch.commit();
       });
-      // Only count and publish writes after the outer transaction commits.
-      var changed = false;
+      // Only count committed writes. Publish once when the import finishes.
       for (var i = 0; i < writes.length; i++) {
         if (writes[i] == 0) {
           if (toCommit[i]['source'] == SbSegmentSource.manual.code) {
@@ -570,10 +642,8 @@ abstract final class SbArchiveCodec {
           }
         } else {
           progress.add(toCommit[i]['source'] as int, 1);
-          changed = true;
         }
       }
-      if (changed) SbDatabase.instance.notifyImport();
       onProgress?.call(progress.imported, '已合并 ${progress.imported} 条标记...');
       // 让出事件循环保持 UI 帧率流畅
       await Future<void>.delayed(Duration.zero);
@@ -724,28 +794,28 @@ abstract final class SbArchiveCodec {
     final db = await SbDatabase.instance.database;
     final stamp = DateTime.now()
         .toIso8601String()
-        .replaceAll(':', '-')
         .split('.')
-        .first;
-    final modeTag = includeLegacy ? 'hybrid_full' : 'ai_and_manual';
-    final workDir = Directory(
-      path.join(
-        tmpDirPath,
-        'sb_export_${DateTime.now().millisecondsSinceEpoch}',
-      ),
-    );
-    await workDir.create(recursive: true);
+        .first
+        .replaceAll(':', '-');
+    final modeTag = share
+        ? 'share'
+        : includeLegacy
+        ? 'hybrid_full'
+        : 'ai_and_manual';
+    final workDir = await Directory(tmpDirPath).createTemp('sb_export_');
+    final id = path.basename(workDir.path).substring('sb_export_'.length);
     final csvPath = path.join(workDir.path, 'sponsorTimes.csv');
     final zipPath = path.join(
       tmpDirPath,
-      'piliplus_sponsorblock_${modeTag}_$stamp.zip',
+      'piliplus_sponsorblock_${modeTag}_${stamp}_$id.zip',
     );
 
     try {
       final scans = File(path.join(workDir.path, _scanFile));
       // The completion rows must describe exactly the same database snapshot
       // as the markers. Do not retain a read lock while compressing the ZIP.
-      final (scanCount, exported) = await db.transaction((txn) async {
+      final (scanCount, exported, stats) = await db.transaction((txn) async {
+        final counters = share ? null : await SbDatabase.instance.counters(txn);
         final current = SbDatabase.instance.policy().key;
         final scanCount = includeScans && !share
             ? await _exportScans(txn, scans)
@@ -761,7 +831,7 @@ abstract final class SbArchiveCodec {
           );
 
           const pageSize = 10000;
-          int offset = 0;
+          int? lastRow;
           int exported = 0;
           final whereClause = [
             'source IN (0,1,2,4)',
@@ -773,14 +843,16 @@ abstract final class SbArchiveCodec {
           while (true) {
             final rows = await txn.query(
               'segments',
-              where: whereClause,
-              whereArgs: share ? [current] : null,
+              columns: ['rowid', ..._rowColumns, 'origin_cid', 'policy_key'],
+              where: lastRow == null
+                  ? whereClause
+                  : 'rowid > ? AND ($whereClause)',
+              whereArgs: [?lastRow, if (share) current],
               orderBy: 'rowid ASC',
               limit: pageSize,
-              offset: offset,
             );
             if (rows.isEmpty) break;
-            offset += rows.length;
+            lastRow = rows.last['rowid'] as int;
 
             final sb = StringBuffer();
             for (final r in rows) {
@@ -833,14 +905,13 @@ abstract final class SbArchiveCodec {
             await Future<void>.delayed(Duration.zero);
           }
 
-          return (scanCount, exported);
+          return (scanCount, exported, counters);
         } finally {
           await sink.close();
         }
       });
       onProgress?.call(exported, '正在生成备份压缩包...');
 
-      final stats = await SbDatabase.instance.getLocalStats();
       final metaPath = path.join(workDir.path, 'metadata.json');
       await File(metaPath).writeAsString(
         const JsonEncoder.withIndent('  ').convert({
@@ -849,26 +920,56 @@ abstract final class SbArchiveCodec {
           'includeLegacy': includeLegacy,
           'exportedSegments': exported,
           'exportedScans': scanCount,
-          'stats': {
-            'skipCount': stats.skipCount,
-            'savedSeconds': stats.savedSeconds,
-            'aiScannedVideos': stats.aiScannedVideos,
-          },
+          if (stats != null)
+            'stats': {
+              'skipCount': stats.skipCount,
+              'savedSeconds': stats.savedSeconds,
+              'aiScannedVideos': stats.aiScannedVideos,
+            },
         }),
       );
 
-      final encoder = ZipFileEncoder()..create(zipPath);
-      try {
-        await encoder.addFile(File(csvPath), 'sponsorTimes.csv');
-        if (scanCount > 0) await encoder.addFile(scans, _scanFile);
-        await encoder.addFile(File(metaPath), 'metadata.json');
-      } finally {
-        await encoder.close();
-      }
-
+      await Isolate.run(
+        () => _compress(zipPath, csvPath, scans.path, scanCount, metaPath),
+      );
       return File(zipPath);
+    } catch (_) {
+      await removeSbTemporary(File(zipPath));
+      rethrow;
     } finally {
       await removeSbTemporary(workDir);
+    }
+  }
+
+  static Future<void> _compress(
+    String zipPath,
+    String csvPath,
+    String scanPath,
+    int scanCount,
+    String metaPath,
+  ) async {
+    final encoder = ZipFileEncoder()..create(zipPath);
+    try {
+      await encoder.addFile(File(csvPath), 'sponsorTimes.csv');
+      if (scanCount > 0) await encoder.addFile(File(scanPath), _scanFile);
+      await encoder.addFile(File(metaPath), 'metadata.json');
+    } finally {
+      await encoder.close();
+    }
+  }
+
+  // The receiving app can open the URI after the share sheet has closed.
+  static Future<void> pruneSharedArchives() async {
+    final cutoff = DateTime.now().subtract(const Duration(days: 1));
+    final owned = RegExp(
+      r'^piliplus_sponsorblock_share_[0-9T-]+_[a-zA-Z0-9_-]+\.zip$',
+    );
+    await for (final file in Directory(tmpDirPath).list(followLinks: false)) {
+      if (file is File &&
+          owned.hasMatch(path.basename(file.path)) &&
+          (await file.lastModified()).isBefore(cutoff)) {
+        await removeSbTemporary(file);
+      }
     }
   }
 

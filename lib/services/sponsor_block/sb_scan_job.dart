@@ -521,7 +521,7 @@ class _SbScanJob {
                 ? '部分音频读取失败，随播放继续'
                 : lead <= 0
                 ? '已扫描到片尾，随播放继续'
-                : '已读取前方 ${(lead / 60).toStringAsFixed(1)} 分钟音频，随播放继续',
+                : SbEngineStatus.aheadDetail(lead),
           );
           await SbAiEngine._interruptibleSleep(
             const Duration(seconds: 1),

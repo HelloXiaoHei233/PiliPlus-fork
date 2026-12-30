@@ -23,7 +23,11 @@ typedef _Selection = ({
 /// the last model that actually completed a Head run.
 class SbLiteStore {
   final String root;
-  SbLiteStore(this.root);
+  // Highest published hot-update revision already included in this APK.
+  // This is not the APK versionCode or the display version of the weights.
+  final int bundledThrough;
+  SbLiteStore(this.root, {this.bundledThrough = 0})
+    : assert(bundledThrough >= 0);
   static const _empty = (current: 0, previous: 0, confirmed: true, rejected: 0);
   static const files = [
     'sensevoice_encoder.onnx',
@@ -87,7 +91,7 @@ class SbLiteStore {
   }
 
   Future<SbLiteRelease?> _load(int revision) async {
-    if (revision <= 0) return null;
+    if (revision <= bundledThrough) return null;
     final dir = _dir(revision);
     final marker = File(path.join(dir, 'release.json'));
     if (await FileSystemEntity.isLink(dir) || !await marker.exists())
@@ -119,7 +123,9 @@ class SbLiteStore {
 
   Future<SbLiteRelease?> active() async {
     final s = await _state();
-    if (s.current == 0) return null;
+    // Do not reset the index or delete files on an APK upgrade. A newer
+    // candidate, its rejection history and manual recovery remain independent.
+    if (s.current <= bundledThrough) return null;
     final c = await _load(s.current);
     if (c != null) return c;
     return _rollback(s);
@@ -158,13 +164,16 @@ class SbLiteStore {
   Future<bool> newer(int revision) async {
     await active();
     final s = await _state();
-    return revision > s.current && revision > s.rejected;
+    return revision > bundledThrough &&
+        revision > s.current &&
+        revision > s.rejected;
   }
 
   Future<void> publish(Directory stage, int rev, String digest) async {
     if (!await newer(rev)) throw const FormatException('该模型版本已安装或不可用');
     final old = await _state();
-    final previous = old.confirmed ? old.current : old.previous;
+    final prior = old.confirmed ? old.current : old.previous;
+    final previous = prior > bundledThrough ? prior : 0;
     final lengths = <String, int>{};
     for (final name in files) {
       lengths[name] = await File(path.join(stage.path, name)).length();

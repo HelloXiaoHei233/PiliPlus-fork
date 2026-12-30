@@ -16,6 +16,7 @@ internal class SbModelExport(private val activity: Activity) {
     private val requestCode = 0x5312
     private var pending: Pair<File, MethodChannel.Result>? = null
     private var channel: MethodChannel? = null
+    private var copying = false
 
     fun register(engine: FlutterEngine) {
         channel = MethodChannel(engine.dartExecutor.binaryMessenger, "com.example.piliplus/sb_model_export")
@@ -24,13 +25,16 @@ internal class SbModelExport(private val activity: Activity) {
                 result.notImplemented()
                 return@setMethodCallHandler
             }
-            if (pending != null) {
+            if (pending != null || copying) {
                 result.error("BUSY", "An export is in progress", null)
                 return@setMethodCallHandler
             }
             try {
                 val name = requireNotNull(call.argument<String>("name"))
-                require(Regex("""piliplus-custom-[0-9]+\.zip""").matches(name))
+                require(
+                    Regex("""piliplus-custom-[0-9]+\.zip""").matches(name) ||
+                        Regex("""piliplus_sponsorblock_(ai_and_manual|hybrid_full)_[0-9T-]+_[A-Za-z0-9_-]+\.zip""").matches(name)
+                )
                 val cache = activity.cacheDir.canonicalFile
                 val file = File(cache, name).canonicalFile
                 require(file.parentFile == cache && file.isFile)
@@ -59,15 +63,18 @@ internal class SbModelExport(private val activity: Activity) {
         }
         val resolver = activity.applicationContext.contentResolver
         val main = Handler(Looper.getMainLooper())
-        thread(name = "sb-export-model") {
-            try {
+        copying = true
+        thread(name = "sb-export-zip") {
+            val error = runCatching {
                 require(uri.scheme == "content")
                 checkNotNull(resolver.openOutputStream(uri, "wt")).use { output ->
                     file.inputStream().use { input -> input.copyTo(output, 65536) }
                 }
-                main.post { result.success(true) }
-            } catch (e: Exception) {
-                main.post { result.error("EXPORT_FAILED", "Cannot save model ZIP", null) }
+            }.exceptionOrNull()
+            main.post {
+                copying = false
+                if (error == null) result.success(true)
+                else result.error("EXPORT_FAILED", "Cannot save ZIP", null)
             }
         }
         return true

@@ -122,7 +122,9 @@ class LiveRoomController extends GetxController
     bool autoplay = true,
     bool autoFullScreenFlag = false,
   }) {
-    if (videoUrl == null) {
+    if (isClosed ||
+        videoUrl == null ||
+        PlPlayerController.playOwner != (tag: heroTag, type: null)) {
       return null;
     }
     return plPlayerController.setDataSource(

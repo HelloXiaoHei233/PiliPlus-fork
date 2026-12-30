@@ -19,11 +19,12 @@ import 'package:PiliPlus/services/multi_thread/range_downloader.dart'
 import 'package:PiliPlus/services/multi_thread/sidx.dart';
 import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_audio_timeline.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_native_deadline.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_scan_scheduler.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_cleanup.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:flutter/foundation.dart' show kDebugMode, debugPrint;
-import 'package:flutter/services.dart' show MethodChannel;
+import 'package:flutter/services.dart' show MethodChannel, PlatformException;
 import 'package:media_kit/ffi/src/allocation.dart';
 import 'package:media_kit/ffi/src/utf8.dart';
 import 'package:media_kit/generated/libmpv/bindings.dart' as generated;
@@ -93,6 +94,7 @@ class SbAudioStreamFetcher {
     required this.cancelToken,
   });
 
+  static final _deadline = SbNativeDeadline();
   static const _androidChannel = MethodChannel(
     'com.example.piliplus/sb_audio_decoder',
   );
@@ -321,14 +323,28 @@ class SbAudioStreamFetcher {
     onDecoding();
     Uint8List? pcmBytes;
     if (Platform.isAndroid) {
-      final response = await _androidChannel.invokeMapMethod<String, dynamic>(
-        'decodeBytesTo16kMonoPcm',
-        {
-          'initBytes': initBytes,
-          'mediaBytes': mediaBytes,
-          'includeTiming': true,
-        },
-      );
+      final Map<String, dynamic>? response;
+      try {
+        response = await _deadline.run(
+          '音频解码',
+          (id) => _androidChannel.invokeMapMethod<String, dynamic>(
+            'decodeBytesTo16kMonoPcm',
+            {
+              'requestId': id,
+              'initBytes': initBytes,
+              'mediaBytes': mediaBytes,
+              'includeTiming': true,
+            },
+          ),
+          timeout: const Duration(seconds: 30),
+          cancel: (id) => _androidChannel.invokeMethod<void>('cancelDecode', {
+            'requestId': id,
+          }),
+        );
+      } on PlatformException catch (e) {
+        if (e.code == 'DECODE_TIMEOUT') throw const SbNativeTimeout('音频解码');
+        rethrow;
+      }
       cancelToken.throwIfCancelled();
       if (response case {
         'pcm': Uint8List data,

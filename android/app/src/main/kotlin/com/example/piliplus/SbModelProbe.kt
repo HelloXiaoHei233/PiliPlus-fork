@@ -8,7 +8,12 @@ import java.nio.FloatBuffer
 import java.nio.IntBuffer
 
 /** Only run on installation. Use the same input layout as the playback pipeline. */
-internal fun checkSbModel(env: OrtEnvironment, session: OrtSession, role: String) {
+internal fun checkSbModel(
+    env: OrtEnvironment,
+    session: OrtSession,
+    role: String,
+    job: SbNativeJobs.Job,
+) {
     val inputs = mutableMapOf<String, OnnxTensor>()
     fun floats(name: String, data: FloatArray, vararg shape: Long) {
         inputs[name] = OnnxTensor.createTensor(env, FloatBuffer.wrap(data), shape)
@@ -30,7 +35,7 @@ internal fun checkSbModel(env: OrtEnvironment, session: OrtSession, role: String
                 floats("acoustic_feats", FloatArray(steps * 8), 1, steps.toLong(), 8)
             }
         }
-        session.run(inputs).use { result ->
+        fun validate(result: OrtSession.Result) {
             fun checkOutput(name: String, vararg shape: Long) {
                 val tensor = result.get(name).orElse(null) as? OnnxTensor
                 require(tensor != null && tensor.info.type == OnnxJavaType.FLOAT &&
@@ -46,6 +51,11 @@ internal fun checkSbModel(env: OrtEnvironment, session: OrtSession, role: String
                     if (name in session.outputNames) checkOutput(name, 1, steps.toLong(), 5, 2)
                 }
                 if ("video_probs" in session.outputNames) checkOutput("video_probs", 1, 5)
+            }
+        }
+        OrtSession.RunOptions().use { options ->
+            job.interruptible({ options.setTerminate(true) }) {
+                session.run(inputs, options).use(::validate)
             }
         }
     } finally {

@@ -32,7 +32,8 @@ import 'package:PiliPlus/plugin/pl_player/models/bottom_progress_behavior.dart';
 import 'package:PiliPlus/plugin/pl_player/models/fullscreen_mode.dart';
 import 'package:PiliPlus/plugin/pl_player/models/hwdec_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
-import 'package:PiliPlus/services/sponsor_block/sb_types.dart' show SbModelTier;
+import 'package:PiliPlus/services/sponsor_block/sb_types.dart'
+    show SbModelTier, SbPolicy;
 import 'package:PiliPlus/utils/device_utils.dart';
 import 'package:PiliPlus/utils/extension/iterable_ext.dart';
 import 'package:PiliPlus/utils/global_data.dart';
@@ -40,10 +41,7 @@ import 'package:PiliPlus/utils/login_utils.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
-import 'package:PiliPlus/utils/utils.dart';
-import 'package:crypto/crypto.dart';
 import 'package:flex_seed_scheme/flex_seed_scheme.dart' show FlexSchemeVariant;
-import 'package:flutter/foundation.dart';
 import 'package:get/get.dart';
 import 'package:hive_ce/hive.dart';
 import 'package:material_ui/material_ui.dart';
@@ -345,11 +343,15 @@ abstract final class Pref {
   static int get sbThrottleMode =>
       _setting.get(SettingBoxKey.sbThrottleMode, defaultValue: 3);
 
-  static double get sbSponsorThreshold =>
-      _setting.get(SettingBoxKey.sbSponsorThreshold, defaultValue: 0.85);
+  static double get sbSponsorThreshold => _setting.get(
+    SettingBoxKey.sbSponsorThreshold,
+    defaultValue: SbPolicy.defaults.sponsor,
+  );
 
-  static double get sbOtherThreshold =>
-      _setting.get(SettingBoxKey.sbOtherThreshold, defaultValue: 0.65);
+  static double get sbOtherThreshold => _setting.get(
+    SettingBoxKey.sbOtherThreshold,
+    defaultValue: SbPolicy.defaults.other,
+  );
 
   static int get sbLookaheadMinutes =>
       _setting.get(SettingBoxKey.sbLookaheadMinutes, defaultValue: 5);
@@ -1049,6 +1051,11 @@ abstract final class Pref {
   static bool get enableTapDm =>
       _setting.get(SettingBoxKey.enableTapDm, defaultValue: true);
 
+  static bool get enableTwoFingerDoubleTapDm => _setting.get(
+    SettingBoxKey.enableTwoFingerDoubleTapDm,
+    defaultValue: true,
+  );
+
   static bool get showTrayIcon =>
       _setting.get(SettingBoxKey.showTrayIcon, defaultValue: true);
 
@@ -1135,4 +1142,7 @@ abstract final class Pref {
 
   static bool get autoWearMedal =>
       _setting.get(SettingBoxKey.autoWearMedal, defaultValue: false);
+
+  static bool get showImageViewProgress =>
+      _setting.get(SettingBoxKey.showImageViewProgress, defaultValue: true);
 }

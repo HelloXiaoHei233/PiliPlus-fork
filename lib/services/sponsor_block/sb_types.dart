@@ -102,6 +102,8 @@ enum SbThrottleMode {
 }
 
 class SbPolicy {
+  static const defaults = SbPolicy(0.85, 0.65);
+
   final double sponsor;
   final double other;
   const SbPolicy(this.sponsor, this.other);
@@ -160,6 +162,11 @@ enum SbEnginePhase {
 }
 
 class SbEngineStatus {
+  static String aheadDetail(double leadSec) {
+    final seconds = leadSec.floor();
+    return '已读取前方 ${seconds ~/ 60}分${seconds % 60}秒音频，随播放继续';
+  }
+
   final SbEnginePhase phase;
   final String? bvid;
   final int? cid;
@@ -237,7 +244,6 @@ class SbLocalStats {
   final int legacySegmentCount;
   final int aiSavedSegmentCount;
   final int manualSegmentCount;
-  final int uniqueVideoCount;
   final int dbFileSizeBytes;
 
   const SbLocalStats({
@@ -247,7 +253,6 @@ class SbLocalStats {
     this.legacySegmentCount = 0,
     this.aiSavedSegmentCount = 0,
     this.manualSegmentCount = 0,
-    this.uniqueVideoCount = 0,
     this.dbFileSizeBytes = 0,
   });
 

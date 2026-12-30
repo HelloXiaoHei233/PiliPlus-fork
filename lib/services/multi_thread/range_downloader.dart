@@ -94,6 +94,28 @@ class RangeResult {
   const RangeResult(this.bytes, this.total);
 }
 
+/// A queued request has not yet tested its CDN. Start the rescue clock
+/// only after admission, and never race a progressing, almost complete block.
+class _AttemptProgress {
+  final started = Completer<void>();
+  final clock = Stopwatch();
+  int bytes = 0;
+  int _previous = 0;
+
+  void admit() {
+    clock.start();
+    started.complete();
+  }
+
+  bool needsRescue(int length, Duration interval) {
+    final stalled = bytes == _previous;
+    _previous = bytes;
+    return stalled ||
+        (length - bytes) * clock.elapsedMilliseconds >
+            bytes * interval.inMilliseconds;
+  }
+}
+
 class _Waiter {
   final Completer<void> completer = Completer();
   final CancelToken? cancel;
@@ -179,14 +201,28 @@ class RangeDownloader {
     String url,
     CancelToken cancel,
     CdnResolver resolver,
-    int priority,
-  ) async {
-    await semaphore.acquire(cancel, priority);
+    int priority, {
+    _AttemptProgress? progress,
+    bool rescue = false,
+  }) async {
+    final uri = Uri.parse(url);
+    final host = uri.host;
+    final activity = resolver.activity..enqueue(host);
+    try {
+      await semaphore.acquire(cancel, priority);
+    } finally {
+      activity.dequeue(host);
+    }
+    if (cancel.isCancelled) {
+      semaphore.release();
+      throw const CancelledException();
+    }
+    activity.start(host, rescue: rescue);
     var received = 0;
     final stopwatch = Stopwatch()..start();
     try {
-      cancel.throwIfCancelled();
-      final request = await _client.getUrl(Uri.parse(url));
+      progress?.admit();
+      final request = await _client.getUrl(uri);
       if (cancel.isCancelled) {
         request.abort();
         throw const CancelledException();
@@ -225,7 +261,11 @@ class RangeDownloader {
         contentRange.$1,
         cancel,
         stopwatch,
-        (n) => received += n,
+        (n) {
+          received += n;
+          progress?.bytes = received;
+          activity.received(host, n);
+        },
       );
       final seconds = max(0.001, stopwatch.elapsedMicroseconds / 1e6);
       resolver.success(url, bytes.length / seconds);
@@ -235,6 +275,7 @@ class RangeDownloader {
       if (e is IOException || e is TimeoutException) resolver.failure(url, e, received);
       rethrow;
     } finally {
+      activity.finish(host);
       semaphore.release();
     }
   }
@@ -328,6 +369,7 @@ class RangeDownloader {
         ? 0
         : (piece.index + round) % preferred.length;
     final rotated = [...preferred.skip(offset), ...preferred.take(offset)];
+    if (round == 0) resolver.preferAvailable(rotated);
     final rescue = resolver
         .rescueCandidates()
         .where((url) => !rotated.contains(url))
@@ -354,6 +396,7 @@ class RangeDownloader {
     bool startup = false,
     bool probe = false,
     bool serial = false,
+    bool Function()? isHead,
     int priority = 0,
   }) async {
     final stopwatch = Stopwatch()..start();
@@ -378,7 +421,18 @@ class RangeDownloader {
             .where((url) => !tried.contains(url))
             .toList();
         final open = untried.where(resolver.allows).toList();
-        final batch = (open.isEmpty ? untried : open).take(batchWidth).toList();
+        final available = open.isEmpty ? untried : open;
+        final batch = available.take(batchWidth).toList();
+        if (!probe && batch.length > 1) {
+          final host = Uri.parse(batch.first).host;
+          batch.removeLast();
+          for (final url in available.skip(1)) {
+            if (Uri.parse(url).host != host) {
+              batch.add(url);
+              break;
+            }
+          }
+        }
         if (batch.isEmpty) break;
         tried.addAll(batch);
         final hedgeDelay = probe
@@ -387,18 +441,26 @@ class RangeDownloader {
             ? _startupHedgeDelay
             : _hedgeDelay;
         try {
-          return await _hedged(
+          final first = _AttemptProgress();
+          final result = await _hedged(
             batch,
             hedgeDelay,
             cancel,
-            (url, token, i) => _attempt(
+            first,
+            piece.length,
+            isHead,
+            (url, token, i, rescue) => _attempt(
               piece,
               url,
               token,
               resolver,
-              priority + (i > 0 ? 20 : 0),
+              priority + (rescue ? 20 : 0),
+              progress: i == 0 ? first : null,
+              rescue: rescue,
             ),
           );
+          resolver.activity.won(result.piece.url, rescue: result.rescue);
+          return result.piece;
         } on Exception catch (e, stack) {
           if (e is! IOException && e is! TimeoutException) rethrow;
           lastStack = stack;
@@ -410,47 +472,71 @@ class RangeDownloader {
     throw const HttpException('没有可用 CDN');
   }
 
-  /// 对冲：第一路立即发出，后续各路等待 [delay] 或第一路失败后发出，
-  /// 任一成功即取消其余；全部失败抛出最后一个错误
-  Future<PieceResult> _hedged(
+  /// Probe races start together. For media, only the head of ordered
+  /// delivery may start a speculative second request. Errors fail over now.
+  Future<({PieceResult piece, bool rescue})> _hedged(
     List<String> urls,
     Duration delay,
     CancelToken cancel,
-    Future<PieceResult> Function(String url, CancelToken token, int index) run,
+    _AttemptProgress first,
+    int length,
+    bool Function()? isHead,
+    Future<PieceResult> Function(String, CancelToken, int, bool) run,
   ) async {
     final tokens = [for (final _ in urls) cancel.child()];
-    final completer = Completer<PieceResult>();
-    final firstFailed = Completer<void>();
-    var failures = 0;
-    for (var i = 0; i < urls.length; i++) {
-      final token = tokens[i];
-      Future(() async {
-        if (i > 0) {
-          await Future.any<void>([
-            Future.delayed(delay * i),
-            firstFailed.future,
-            token.whenCancelled,
-          ]);
-        }
-        token.throwIfCancelled();
-        return run(urls[i], token, i);
-      }).then(
+    final winner = Completer<({PieceResult piece, bool rescue})>();
+    Timer? timer;
+    var launched = 0, failed = 0;
+    void launch({bool rescue = false}) {
+      final i = launched++;
+      run(urls[i], tokens[i], i, rescue).then(
         (result) {
-          if (!completer.isCompleted) completer.complete(result);
+          if (!winner.isCompleted) {
+            winner.complete((piece: result, rescue: rescue));
+          }
         },
-        onError: (Object e) {
-          if (i == 0 && !firstFailed.isCompleted) firstFailed.complete();
-          if (++failures == urls.length && !completer.isCompleted) {
-            completer.completeError(
-              cancel.isCancelled ? const CancelledException() : e,
-            );
+        onError: (Object error, StackTrace stack) {
+          if (winner.isCompleted) return;
+          if (cancel.isCancelled) {
+            winner.completeError(const CancelledException());
+            return;
+          }
+          failed++;
+          if (launched < urls.length) {
+            timer?.cancel();
+            launch();
+          } else if (failed == launched) {
+            winner.completeError(error, stack);
           }
         },
       );
     }
+
+    launch();
+    if (delay == Duration.zero) {
+      while (launched < urls.length) {
+        launch();
+      }
+    } else if (urls.length > 1) {
+      unawaited(
+        first.started.future.then((_) {
+          if (launched > 1 || winner.isCompleted) return;
+          timer = Timer.periodic(delay, (t) {
+            if (cancel.isCancelled || winner.isCompleted || launched > 1) {
+              t.cancel();
+            } else if (first.needsRescue(length, delay) &&
+                (isHead?.call() ?? true)) {
+              t.cancel();
+              launch(rescue: true);
+            }
+          });
+        }),
+      );
+    }
     try {
-      return await completer.future;
+      return await winner.future;
     } finally {
+      timer?.cancel();
       for (final token in tokens) {
         token.cancel();
       }
@@ -487,7 +573,7 @@ class RangeDownloader {
         );
       }
       var candidates = resolver.startupCandidates(playUrls).take(3).toList();
-      if (candidates.isEmpty && round > 0) {
+      if (candidates.isEmpty) {
         candidates = resolver.ordered(round).take(3).toList();
       }
       if (candidates.isEmpty) break;
@@ -524,6 +610,7 @@ class RangeDownloader {
             token.cancel();
           }
         });
+        resolver.activity.won(winner.url);
         return RangeResult(winner.bytes, winner.total);
       } on Exception catch (e, stack) {
           if (e is! IOException && e is! TimeoutException) rethrow;
@@ -561,7 +648,6 @@ class RangeDownloader {
     int? expectedTotal,
     Future<void> Function(Uint8List bytes) onOrderedChunk,
   ) async {
-    semaphore.limit = concurrency;
     final candidateUrls = resolver.rangeCandidates();
     final headLength = min(range.length, minChunkBytes);
     final head = _Piece(0, range.start, range.start + headLength - 1);
@@ -605,6 +691,7 @@ class RangeDownloader {
           cancel,
           [headResult.url],
           startup: true,
+          isHead: () => i == next,
           priority: 120 - min(30, pieces[i].index),
         ).then((result) async {
           ordered[i] = result;
@@ -626,7 +713,8 @@ class RangeDownloader {
     bool isAudio = false,
     bool startup = false,
     int priority = 50,
-    bool updateSemaphoreLimit = true,
+    bool background = false,
+    bool Function()? isCurrentRange,
     int? expectedTotal,
     Future<void> Function(Uint8List bytes)? onOrderedChunk,
   }) async {
@@ -642,9 +730,6 @@ class RangeDownloader {
       );
     }
     final preferred = resolver.rangeCandidates();
-    if (updateSemaphoreLimit) {
-      semaphore.limit = concurrency;
-    }
     final rescueReserve = concurrency >= 8
         ? min(8, max(1, (concurrency / 8).ceil()))
         : 0;
@@ -677,6 +762,10 @@ class RangeDownloader {
           cancel,
           preferred,
           startup: startup,
+          serial: background,
+          isHead: () =>
+              (!progressive || piece.index == next) &&
+              (isCurrentRange?.call() ?? true),
           priority: priority - min(20, piece.index),
         ).then((result) async {
           if (progressive) {
@@ -767,6 +856,21 @@ class MediaBuffer {
   }
 
   bool contains(int position) => bufferedEnd(position) >= position;
+
+  /// A completed range may have been evicted before the player consumed it.
+  /// Don't keep prefetching past such a hole while the downstream is full.
+  ({int gap, bool demand, bool overrun}) window(
+    int cursor, {
+    required int readerEnd,
+    required int scheduledThrough,
+  }) {
+    final gap = bufferedEnd(cursor) + 1;
+    return (
+      gap: gap,
+      demand: gap == cursor && cursor <= readerEnd,
+      overrun: gap <= scheduledThrough,
+    );
+  }
 
   /// 丢弃 [before] 之前的整块数据
   void prune(int before) {

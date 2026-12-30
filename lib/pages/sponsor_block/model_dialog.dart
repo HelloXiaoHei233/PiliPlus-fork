@@ -3,6 +3,7 @@ import 'package:PiliPlus/services/sponsor_block/sb_custom_store.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_native_deadline.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:file_picker/file_picker.dart';
@@ -87,7 +88,11 @@ class _SbModelDialogState extends State<SbModelDialog> {
       if (mounted) _notice = notice;
     } catch (e) {
       _error = true;
-      _notice = e is FormatException ? e.message : '$label失败，请重试';
+      _notice = switch (e) {
+        FormatException() => e.message,
+        SbNativeTimeout() => '模型加载超时，请稍后重试',
+        _ => '$label失败，请重试',
+      };
       if (!_visible) notify(_notice!);
     } finally {
       if (mounted) {
@@ -494,8 +499,8 @@ class _ModelRow extends StatelessWidget {
                   selected == null
                       ? Icons.download_outlined
                       : active
-                      ? Icons.check_box
-                      : Icons.check_box_outline_blank,
+                      ? Icons.radio_button_checked
+                      : Icons.radio_button_unchecked,
                   color: onTap == null
                       ? theme.disabledColor
                       : selected == null || active

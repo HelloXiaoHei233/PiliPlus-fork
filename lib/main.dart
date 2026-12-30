@@ -112,7 +112,7 @@ void main() async {
   final sbDatabase = SbDatabase.instance;
   sbDatabase.policy = () =>
       SbPolicy(Pref.sbSponsorThreshold, Pref.sbOtherThreshold);
-  sbDatabase.databaseOnly = () => Pref.sbDatabaseOnly;
+  sbDatabase.databaseOnly = () => !Platform.isAndroid || Pref.sbDatabaseOnly;
   sbDatabase.activeModelKey = SbModelManager.instance.selectedKey;
   ScaledWidgetsFlutterBinding.instance.scaleFactor = Pref.uiScale;
   await Future.wait([

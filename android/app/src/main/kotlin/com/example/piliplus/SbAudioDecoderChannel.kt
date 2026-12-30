@@ -13,9 +13,8 @@ import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import java.util.concurrent.CancellationException
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.min
 
 /**
@@ -35,22 +34,17 @@ object SbAudioDecoderChannel {
     }
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private val decodeGeneration = AtomicInteger()
-
-    private fun checkActive(generation: Int) {
-        if (generation != decodeGeneration.get()) throw CancellationException("Audio decode cancelled")
-    }
+    private val jobs = SbNativeJobs()
 
     fun register(flutterEngine: FlutterEngine) {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "cancelDecode" -> {
-                        decodeGeneration.incrementAndGet()
+                        jobs.cancel(call.argument<Number>("requestId")?.toLong())
                         result.success(null)
                     }
                     "decodeBytesTo16kMonoPcm" -> {
-                        val generation = decodeGeneration.get()
                         val timed = call.argument<Boolean>("includeTiming") == true
                         val initBytes = call.argument<ByteArray>("initBytes") ?: ByteArray(0)
                         val mediaBytes = call.argument<ByteArray>("mediaBytes")
@@ -58,18 +52,22 @@ object SbAudioDecoderChannel {
                             result.error("INVALID_ARGS", "Missing mediaBytes", null)
                             return@setMethodCallHandler
                         }
+                        val job = jobs.register(call.argument<Number>("requestId")?.toLong())
                         executor.execute {
                             try {
-                                checkActive(generation)
+                                job.checkActive()
                                 val timeline = if (timed) SbPcmTimeline(TARGET_SAMPLE_RATE) else null
-                                val pcm = decodeBytesTo16kMonoS16Le(initBytes, mediaBytes, generation, timeline)
+                                val pcm = decodeBytesTo16kMonoS16Le(initBytes, mediaBytes, job, timeline)
                                 val reply = timeline?.result(pcm) ?: pcm
-                                checkActive(generation)
+                                job.checkActive()
                                 mainHandler.post { result.success(reply) }
                             } catch (t: Throwable) {
                                 mainHandler.post {
-                                    result.error("DECODE_FAILED", t.message ?: t.toString(), null)
+                                    val code = if (t is TimeoutException) "DECODE_TIMEOUT" else "DECODE_FAILED"
+                                    result.error(code, t.message ?: t.toString(), null)
                                 }
+                            } finally {
+                                jobs.finish(job)
                             }
                         }
                     }
@@ -113,7 +111,7 @@ object SbAudioDecoderChannel {
     private fun decodeBytesTo16kMonoS16Le(
         initBytes: ByteArray,
         mediaBytes: ByteArray,
-        generation: Int,
+        job: SbNativeJobs.Job,
         timeline: SbPcmTimeline?,
     ): ByteArray {
         val extractor = MediaExtractor()
@@ -142,7 +140,7 @@ object SbAudioDecoderChannel {
             var srcChannels = trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             var pcmEncoding = AudioFormat.ENCODING_PCM_16BIT
 
-            checkActive(generation)
+            job.checkActive()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 trackFormat.setInteger(MediaFormat.KEY_PCM_ENCODING, AudioFormat.ENCODING_PCM_16BIT)
             }
@@ -170,17 +168,20 @@ object SbAudioDecoderChannel {
             }
 
             fun writeSample(sample: Float) {
-                if ((emittedSamples and 0x0fffL) == 0L) checkActive(generation)
+                if ((emittedSamples and 0x0fffL) == 0L) job.checkActive()
                 if (outByteBuf.remaining() < 2) flushOutBuf()
                 outByteBuf.putShort(floatToS16(sample))
                 emittedSamples++
             }
 
+            val watchdog = SbDecodeProgress()
             while (!sawOutputEOS) {
-                checkActive(generation)
+                job.checkActive()
+                var progressed = false
                 if (!sawInputEOS) {
                     val inIdx = codec.dequeueInputBuffer(10_000)
                     if (inIdx >= 0) {
+                        progressed = true
                         val inBuf = codec.getInputBuffer(inIdx)!!
                         val sampleSize = extractor.readSampleData(inBuf, 0)
                         if (sampleSize < 0) {
@@ -203,6 +204,7 @@ object SbAudioDecoderChannel {
                 val outIdx = codec.dequeueOutputBuffer(bufferInfo, 10_000)
                 when {
                     outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        progressed = true
                         val outFmt = codec.outputFormat
                         if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                             val outputRate = outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
@@ -224,6 +226,7 @@ object SbAudioDecoderChannel {
                         }
                         val outBuf = codec.getOutputBuffer(outIdx)
                         if (outBuf != null && bufferInfo.size > 0) {
+                            progressed = true
                             outBuf.position(bufferInfo.offset)
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
                             outBuf.order(ByteOrder.LITTLE_ENDIAN)
@@ -259,6 +262,7 @@ object SbAudioDecoderChannel {
                         codec.releaseOutputBuffer(outIdx, false)
                     }
                 }
+                watchdog.poll(progressed || sawOutputEOS)
             }
             resampler?.finish(::writeSample)
             flushOutBuf()

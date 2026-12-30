@@ -1,5 +1,8 @@
+import 'dart:async';
 import 'dart:typed_data';
 
+import 'package:PiliPlus/services/logger.dart' show logger;
+import 'package:PiliPlus/services/sponsor_block/sb_native_deadline.dart';
 import 'package:flutter/services.dart';
 
 class SbOrtTensor {
@@ -52,6 +55,8 @@ class SbOrtSession {
 class SbOrtClient {
   const SbOrtClient();
 
+  static final _deadline = SbNativeDeadline();
+
   static const MethodChannel _channel = MethodChannel(
     'com.example.piliplus/sb_ort',
   );
@@ -62,13 +67,20 @@ class SbOrtClient {
     String? role,
     bool verify = false,
   }) async {
-    final result = await _channel.invokeMapMethod<String, dynamic>(
-      'createSession',
-      {
+    final result = await _deadline.run(
+      '模型加载',
+      (id) => _channel.invokeMapMethod<String, dynamic>('createSession', {
+        'requestId': id,
         'modelPath': modelPath,
         'threads': threads,
         if (role != null) 'role': role,
         if (verify) 'verify': true,
+      }),
+      timeout: const Duration(seconds: 90),
+      cancel: (id) =>
+          _channel.invokeMethod<void>('cancelCreate', {'requestId': id}),
+      disposeLate: (lateResult) async {
+        if (lateResult?['sessionId'] case final String id) await _close(id);
       },
     );
     if (result == null) {
@@ -95,10 +107,17 @@ class SbOrtClient {
           'data': t.data,
         },
     ];
-    final result = await _channel.invokeMapMethod<String, dynamic>('run', {
-      'sessionId': session.id,
-      'inputs': payload,
-    });
+    final result = await _deadline.run(
+      '模型推理',
+      (id) => _channel.invokeMapMethod<String, dynamic>('run', {
+        'requestId': id,
+        'sessionId': session.id,
+        'inputs': payload,
+      }),
+      timeout: const Duration(seconds: 60),
+      cancel: (id) =>
+          _channel.invokeMethod<void>('cancelRun', {'requestId': id}),
+    );
     if (result == null) {
       throw StateError('ONNX Runtime returned no outputs');
     }
@@ -121,13 +140,39 @@ class SbOrtClient {
 
   Future<void> cancelRun() => _channel.invokeMethod<void>('cancelRun');
 
-  Future<void> closeSession(SbOrtSession session) async {
-    await _channel.invokeMethod<void>('closeSession', {
-      'sessionId': session.id,
-    });
+  // Enqueue both IDs now: the single native worker may still be stuck in run.
+  // A close failure must not mask the original load or inference error.
+  Future<void> closeSessions(SbOrtSession? enc, SbOrtSession? head) async {
+    Future<void> closeOne(SbOrtSession session) async {
+      try {
+        await session.close();
+      } catch (error, stack) {
+        logger.w('释放识别会话失败', error: error, stackTrace: stack);
+      }
+    }
+
+    final cleanup = Future.wait([
+      if (enc != null) closeOne(enc),
+      if (head != null) closeOne(head),
+    ]);
+    if (_deadline.isDraining) {
+      unawaited(cleanup);
+    } else {
+      await cleanup;
+    }
   }
 
-  Future<void> closeAll() async {
-    await _channel.invokeMethod<void>('closeAll');
-  }
+  Future<void> closeSession(SbOrtSession session) => _close(session.id);
+
+  Future<void> closeAll() => _close(null);
+
+  static Future<void> _close(String? id) => _channel
+      .invokeMethod<void>(
+        id == null ? 'closeAll' : 'closeSession',
+        id == null ? null : {'sessionId': id},
+      )
+      .timeout(
+        const Duration(seconds: 10),
+        onTimeout: () => throw PlatformException(code: 'ORT_CLOSE_TIMEOUT'),
+      );
 }

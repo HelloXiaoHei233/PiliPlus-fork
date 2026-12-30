@@ -4,7 +4,9 @@ import 'dart:typed_data';
 import 'package:PiliPlus/models/model_owner.dart';
 import 'package:PiliPlus/models/user/danmaku_rule_adapter.dart';
 import 'package:PiliPlus/models/user/info.dart';
-import 'package:PiliPlus/services/sponsor_block/sb_types.dart' show SbModelTier;
+import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_types.dart'
+    show SbModelTier, SbPolicy;
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/accounts/account_adapter.dart';
 import 'package:PiliPlus/utils/accounts/account_type_adapter.dart';
@@ -113,25 +115,42 @@ abstract final class GStorage {
     )) {
       incoming[tier] = SbModelTier.database.code;
     }
-    final wasDatabaseOnly = Pref.sbDatabaseOnly;
-    // Restore the whole box, without briefly exposing default settings to
-    // an active player between clear() and putAll().
-    final obsolete = setting.keys
-        .where((key) => !incoming.containsKey(key))
-        .toList();
-    await setting.putAll(incoming);
+    double threshold(String key, double fallback) {
+      if (!incoming.containsKey(key)) return fallback;
+      final raw = incoming[key];
+      if (raw is! num || !raw.isFinite || raw < 0 || raw > 1) {
+        throw const FormatException('备份中的识别阈值无效');
+      }
+      final value = raw.toDouble();
+      incoming[key] = value;
+      return value;
+    }
+
+    final next = SbPolicy(
+      threshold(SettingBoxKey.sbSponsorThreshold, SbPolicy.defaults.sponsor),
+      threshold(SettingBoxKey.sbOtherThreshold, SbPolicy.defaults.other),
+    );
+    var wasDatabaseOnly = Pref.sbDatabaseOnly;
     try {
-      if (obsolete.isNotEmpty) await setting.deleteAll(obsolete);
+      await SbDatabase.instance.changeThresholds(next, () async {
+        wasDatabaseOnly = Pref.sbDatabaseOnly;
+        if (incoming.isEmpty) {
+          await setting.clear();
+          return;
+        }
+        final obsolete = setting.keys
+            .where((key) => !incoming.containsKey(key))
+            .toList();
+        await setting.putAll(incoming);
+        if (obsolete.isNotEmpty) await setting.deleteAll(obsolete);
+      }, saveUnchanged: true);
     } finally {
+      // Mode callbacks can query SQLite: run them outside the policy transaction.
       if (wasDatabaseOnly != Pref.sbDatabaseOnly) await onSbModeChanged?.call();
     }
   }
 
-  static Future<void> resetSettings() async {
-    final wasDatabaseOnly = Pref.sbDatabaseOnly;
-    await setting.clear();
-    if (wasDatabaseOnly != Pref.sbDatabaseOnly) await onSbModeChanged?.call();
-  }
+  static Future<void> resetSettings() => _restoreSettings(const {});
 
   static String exportAllSettings() {
     return Utils.jsonEncoder.convert({
@@ -146,9 +165,19 @@ abstract final class GStorage {
   static Future<List<void>> importAllJsonSettings(
     Map<String, dynamic> map,
   ) {
+    final settings = map[setting.name];
+    final playback = map[video.name];
+    if (settings is! Map || playback is! Map) {
+      return Future.error(const FormatException('设置备份格式无效'));
+    }
+    // A rejected threshold or a failed policy write must not clear playback.
+    final restored = _restoreSettings(settings);
     return Future.wait([
-      _restoreSettings(map[setting.name] as Map),
-      video.clear().then((_) => video.putAll(map[video.name])),
+      restored,
+      restored.then((_) async {
+        await video.clear();
+        await video.putAll(playback);
+      }),
     ]);
   }
 
