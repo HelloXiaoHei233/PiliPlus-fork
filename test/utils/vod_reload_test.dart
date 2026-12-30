@@ -23,8 +23,20 @@ class _Player extends Fake implements PlPlayerController {
   int pauseRevision = 0;
   final autoplay = <bool>[];
   final opened = Completer<void>();
+  int? loadedSource = 1;
+  int resumed = 0;
   @override
-  PlayerStatus get playerStatus => .playing;
+  PlayerStatus playerStatus = .playing;
+  @override
+  bool get pendingAutoPlay => false;
+  @override
+  Duration? pendingPositionFor(String tag) => null;
+  @override
+  int? loadedSourceFor(String tag) => loadedSource;
+  @override
+  Future<void> play({bool repeat = false, bool hideControls = true}) async {
+    resumed++;
+  }
   @override
   Duration get resumePosition => const Duration(seconds: 999);
   @override
@@ -216,6 +228,40 @@ void main() {
     expect(page.plPlayerController.autoplay.single, isFalse);
     expect(page.playedTime, Duration.zero);
   });
+
+  for (final mode in [
+    'playing',
+    'paused',
+    'media pause',
+    'other video',
+    'audio handoff',
+    'source unavailable',
+  ]) {
+    test('return from a covered player: $mode', () async {
+      final player = page.plPlayerController;
+      const start = Duration(seconds: 85);
+      await page.reloadPlayback(start, true);
+      page.videoState.value = true;
+      if (mode == 'paused') player.playerStatus = .paused;
+      page.coverPage(player);
+      player.playerStatus = .paused; // The route pause, not a user gesture.
+      if (mode == 'media pause') await PlPlayerController.pauseIfExists();
+      if (mode == 'other video') player.loadedSource = 2;
+      if (mode == 'source unavailable') player.loadedSource = null;
+      if (mode == 'audio handoff') page.playedTime = const Duration(seconds: 120);
+      page.resumePage();
+      await Future<void>.delayed(Duration.zero);
+      if (mode == 'other video' || mode == 'audio handoff' || mode == 'source unavailable') {
+        expect(player.autoplay, [true, true]);
+        expect(player.resumed, 0);
+      } else {
+        expect(player.autoplay, [true], reason: 'settings must not reopen media');
+        expect(player.resumed, mode == 'playing' ? 1 : 0);
+        expect(page.videoState.value, isTrue);
+        expect(page.playedTime, start);
+      }
+    });
+  }
 
   test('terminal failure releases only its own tracks, not a newer open', () async {
     const target = Duration(seconds: 74);

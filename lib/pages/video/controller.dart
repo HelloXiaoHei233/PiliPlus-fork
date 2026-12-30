@@ -780,6 +780,7 @@ class VideoDetailController extends GetxController
 
   void coverPage(PlPlayerController? attached) {
     sources.cover(
+      loadedSource: videoState.value ? attached?.loadedSourceFor(heroTag) : null,
       pendingPosition: attached?.pendingPositionFor(heroTag),
       attachedStatus: attached?.playerStatus,
       autoPlay: autoPlay,
@@ -798,6 +799,7 @@ class VideoDetailController extends GetxController
     sources.showing = true;
     if (!_ownsPlayer) return;
     final action = sources.onReturn(
+      loadedSource: () => plPlayerController.loadedSourceFor(heroTag),
       isFile: isFileSource,
       hasUrl: videoUrl != null,
       autoPlay: autoPlay,
@@ -813,6 +815,11 @@ class VideoDetailController extends GetxController
           playedTime ?? sources.failedStart.value ?? Duration.zero,
           sources.wasPlaying,
         );
+      case .resume:
+        // Reattach the existing texture and listener without reopening mpv.
+        videoState.value = true;
+        if (plPlayerController.enableBlock) initSkip();
+        if (sources.wasPlaying) plPlayerController.play();
       case .open:
         if (autoPlay || preInitPlayer) {
           playerInit(autoplay: autoPlay && sources.wasPlaying);

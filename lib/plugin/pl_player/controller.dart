@@ -765,6 +765,27 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   bool ownsPlaybackFor(String tag) =>
       _sourceOwner?.tag == tag && _ownsSource(_timeline.source);
 
+  // A settings page only detaches the view. A video/live room can reuse the
+  // same native player for *different* media, so player identity is not enough.
+  int? loadedSourceFor(String tag) {
+    final player = _videoPlayerController;
+    if (isLive ||
+        !dataStatus.loaded ||
+        _processing ||
+        _reopening != null ||
+        _videoController == null ||
+        player == null ||
+        player.disposed ||
+        !ownsPlaybackFor(tag) ||
+        player.current.isEmpty ||
+        _expired ||
+        MultiThreadProxy.invalidated(dataSource.videoSource) ||
+        MultiThreadProxy.invalidated(dataSource.audioSource)) {
+      return null;
+    }
+    return _timeline.source;
+  }
+
   Duration? pendingPositionFor(String tag) {
     if (!ownsPlaybackFor(tag)) return null;
     return _timeline.pending?.position ?? (_startup.pending ? _startup.start : null);

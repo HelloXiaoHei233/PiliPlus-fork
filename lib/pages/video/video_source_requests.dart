@@ -3,7 +3,7 @@ import 'package:get/get.dart';
 
 typedef PlaybackResume = ({Duration? position, bool? playing});
 
-enum PageReturn { wait, query, reload, open }
+enum PageReturn { wait, query, reload, open, resume }
 
 /// One video page can outlive several owners of the shared native player.
 /// Keep its playback snapshot and its pending choice together, not on the player.
@@ -19,6 +19,7 @@ class VideoSourceRequests {
   Duration? position;
   PlayerStatus? status;
   bool get wasPlaying => status == PlayerStatus.playing;
+  ({int source, Duration? position})? _coveredMedia;
 
   PlaybackResume? _pendingResume;
   int? _playRevision;
@@ -48,6 +49,7 @@ class VideoSourceRequests {
     int? pauseRevision,
   }) {
     _pendingResume = fetch ? resume : null;
+    _coveredMedia = null;
     _playRevision = resume?.playing == true ? pauseRevision : null;
     if (!retry) failedStart.value = null;
     _fetching.value = fetch;
@@ -75,6 +77,7 @@ class VideoSourceRequests {
 
   // Capture before the route pauses playback. An explicit zero is a restart.
   void cover({
+    int? loadedSource,
     Duration? pendingPosition,
     PlayerStatus? attachedStatus,
     bool autoPlay = false,
@@ -87,6 +90,9 @@ class VideoSourceRequests {
         failedStart.value ??
         pendingPosition ??
         position;
+    _coveredMedia = loadedSource == null
+        ? null
+        : (source: loadedSource, position: position);
     if (hasIntent) {
       final play = autoPlay &&
           fetching &&
@@ -99,15 +105,18 @@ class VideoSourceRequests {
   }
 
   void pauseWhileCovered() {
-    if (!showing && (fetching || deferred)) status = .paused;
+    if (!showing) status = .paused;
   }
 
   PageReturn onReturn({
+    required int? Function() loadedSource,
     required bool isFile,
     required bool hasUrl,
     required bool autoPlay,
     required int pauseRevision,
   }) {
+    final covered = _coveredMedia;
+    _coveredMedia = null;
     if (fetching) {
       // A media-key renewal started behind the route has a newer intent.
       if (wasCovered && hasIntent) rememberPlay(wasPlaying, pauseRevision);
@@ -117,6 +126,11 @@ class VideoSourceRequests {
     if (failedStart.value != null) return deferred ? .reload : .wait;
     if (!isFile && (deferred || !hasUrl)) {
       return hasUrl && autoPlay ? .reload : .query;
+    }
+    // Listening in the separate audio player may have advanced this page.
+    if (autoPlay && covered != null && covered.position == position &&
+        covered.source == loadedSource()) {
+      return .resume;
     }
     return .open;
   }
