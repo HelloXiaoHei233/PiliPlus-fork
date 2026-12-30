@@ -10,6 +10,7 @@ enum VodEvent {
   renew,
   retry,
   timeout,
+  startupExtended,
   failed,
   pause,
   trackError,

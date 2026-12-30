@@ -272,6 +272,7 @@ abstract final class MultiThreadProxy {
       if (match[2]!.isNotEmpty) reqEnd = int.parse(match[2]!);
     }
 
+    final coverage = track.delivery._coverage;
     final int total;
     try {
       total = await track.load();
@@ -354,7 +355,7 @@ abstract final class MultiThreadProxy {
           await Future.any<void>([socket.flush(), reader.whenCancelled]);
           reader.throwIfCancelled();
           position += data.length;
-          track.advance(position);
+          track.advance(position, coverage);
         }
       }
       await socket.close();
@@ -428,6 +429,42 @@ final class TrackDelivery {
   int _failures = 0;
   int _repairs = 0;
   final _age = Stopwatch();
+
+  // A retry can reuse this URL. Snapshot the window when a GET arrives so
+  // late flushes from an older open never count towards the new deadline.
+  List<(int, int)>? _coverage;
+  int _unique = 0;
+  int get startupBytes => _unique;
+
+  void beginOpen() {
+    _coverage = [];
+    _unique = 0;
+  }
+
+  void finishOpen() => _coverage = null;
+
+  // Merge half-open intervals. mpv may probe the tail and return to the
+  // beginning, so neither a byte sum nor the largest file offset is enough.
+  void _flushed(List<(int, int)>? window, int from, int to) {
+    _bytes += to - from;
+    _age
+      ..reset()
+      ..start();
+    if (window == null || !identical(window, _coverage)) return;
+    for (var i = window.length - 1; i >= 0; i--) {
+      final (a, b) = window[i];
+      if (b < from || a > to) continue;
+      if (a <= from && b >= to) return;
+      window.removeAt(i);
+      _unique -= b - a;
+      from = min(from, a);
+      to = max(to, b);
+    }
+    // Bound work even if a client keeps requesting disjoint probes.
+    if (window.length >= 64) return;
+    window.add((from, to));
+    _unique += to - from;
+  }
 
   int get bytes => _bytes;
   int get failures => _failures;
@@ -693,11 +730,8 @@ class _Track {
     _ensureBuffer();
   }
 
-  void advance(int position) {
-    delivery._bytes += position - _cursor;
-    delivery._age
-      ..reset()
-      ..start();
+  void advance(int position, List<(int, int)>? coverage) {
+    delivery._flushed(coverage, _cursor, position);
     _cursor = position;
     _prune();
     _ensureBuffer();
@@ -739,6 +773,7 @@ class _Track {
   void dispose() {
     if (disposed) return;
     disposed = true;
+    delivery.finishOpen();
     _session.cancel();
     _fill.cancel();
     reader?.cancel();

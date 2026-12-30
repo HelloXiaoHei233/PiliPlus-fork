@@ -244,9 +244,10 @@ void main() {
   test('playback fills only holes around sidecar bytes', () async {
     final local = MultiThreadProxy.wrap(url, audio(), isAudio: true);
     final tap = MultiThreadProxy.openAudioTap(local)!;
-    final delivery = MultiThreadProxy.delivery(local)!;
+    final delivery = MultiThreadProxy.delivery(local)!..beginOpen();
     await tap.readBytes(block + 1000, block + 1999, CancelToken());
     expect(delivery.bytes, 0);
+    expect(delivery.startupBytes, 0);
     requests.clear();
     await read(local, block, block + 2999);
     expect(requests, [(block, block + 999), (block + 2000, block + 2999)]);
@@ -254,7 +255,47 @@ void main() {
     await read(local, block, block + 2999);
     expect(requests, isEmpty);
     expect(delivery.bytes, 6000);
+    expect(delivery.startupBytes, 3000);
     expect(delivery.failures, 0);
+  });
+
+  test(
+    'startup counts unique video bytes even after an mpv tail probe',
+    () async {
+      final local = MultiThreadProxy.wrap(url, audio());
+      final delivery = MultiThreadProxy.delivery(local)!..beginOpen();
+      await read(local, 0, 999);
+      await read(local, media.length - 4, media.length - 1);
+      await read(local, 0, 999);
+      expect(delivery.startupBytes, 1004);
+      await read(local, 500, 1999);
+      await read(local, 3000, 3999);
+      expect(delivery.startupBytes, 3004);
+      await read(local, 1500, 3499); // bridge two ranges, count only the gap
+      expect(delivery.startupBytes, 4004);
+      expect(delivery.bytes, 6504);
+      delivery.finishOpen();
+      await read(local, 4000, 4999);
+      expect(delivery.startupBytes, 4004);
+      expect(delivery.bytes, 7504);
+    },
+  );
+
+  test('a late GET from the previous open cannot extend the retry', () async {
+    final local = MultiThreadProxy.wrap(url, audio());
+    final delivery = MultiThreadProxy.delivery(local)!..beginOpen();
+    hold = Completer<void>();
+    reading = Completer<void>();
+    final old = read(local, block, block + 999);
+    await reading!.future.timeout(const Duration(seconds: 2));
+    delivery.beginOpen();
+    hold!.complete();
+    hold = null;
+    await old;
+    expect(delivery.bytes, 1000);
+    expect(delivery.startupBytes, 0);
+    await read(local, block, block + 999);
+    expect(delivery.startupBytes, 1000);
   });
 
   test('the sliding window skips a whole sidecar-filled audio range', () async {

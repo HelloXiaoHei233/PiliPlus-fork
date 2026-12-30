@@ -773,6 +773,27 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       start,
       enabled: _autoPlay && _networkVideo,
       retry: retry,
+      readVideo: () {
+        final player = _videoPlayerController;
+        if (player == null ||
+            player.disposed ||
+            !_ownsSource(source) ||
+            !_autoPlay ||
+            !_networkVideo ||
+            _processing ||
+            _reopening != null ||
+            isSeeking.value ||
+            _seeking != null) {
+          return null;
+        }
+        final times = readVideoTimes(player);
+        return (
+          reader: times?.reader,
+          end: times?.end,
+          delivered: _delivery?.startupBytes ?? 0,
+        );
+      },
+      onExtended: () => _traceTrack(source, VodEvent.startupExtended),
       onTimeout: () {
         if (!_ownsSource(source) || !_autoPlay || !_networkVideo) return;
         _failStartup(source, _startup.start, VodEvent.timeout);
@@ -833,6 +854,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _seeking = null;
     _reportedMissingClock = false;
     _delivery = _networkVideo ? MultiThreadProxy.delivery(dataSource.videoSource) : null;
+    _delivery?.beginOpen();
     _lastFailures = _delivery?.failures ?? 0;
     _lastRepairs = _delivery?.repairs ?? 0;
   }
@@ -1617,6 +1639,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
               (state.videoParams.dw ?? 0) > 0 &&
               (state.videoParams.dh ?? 0) > 0,
         )) {
+          _delivery?.finishOpen();
           VodTrace.log(source, VodEvent.progress);
         }
       },
@@ -1661,7 +1684,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         if (requireCommit) throw StateError('跳转目标已变更');
         return;
       }
-      _startup.seek(request.$1, position);
+      _startup.seek(
+        request.$1,
+        position,
+        landingPending: () => !target.confirmed && !target.expired,
+      );
       _seeks.add(target);
       _updateIOSPip(position);
     } catch (e) {

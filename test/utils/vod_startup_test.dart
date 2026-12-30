@@ -155,6 +155,225 @@ void main() {
     startup.cancel();
   });
 
+  testWidgets(
+    'slow video input can cross 15s; only playback confirms startup',
+    (tester) async {
+      for (final signal in ['reader', 'cache', 'proxy']) {
+        final startup = VodStartup();
+        var ticks = 0, extended = 0;
+        startup.begin(
+          10,
+          Duration.zero,
+          retry: false,
+          onTimeout: () => fail('video is still loading: $signal'),
+          onExtended: () => extended++,
+          readVideo: () {
+            ticks++;
+            return (
+              reader: signal == 'reader' ? ticks * 0.125 : null,
+              end: signal == 'cache' ? ticks * 0.125 : null,
+              delivered: signal == 'proxy' ? ticks * 16384 : 0,
+            );
+          },
+        );
+        await tester.pump(const Duration(seconds: 2));
+        expect(ticks, 0);
+        await tester.pump(const Duration(seconds: 22));
+        expect(extended, 1);
+        expect(startup.pending, isTrue);
+        expect(startup.confirmed(10), isFalse);
+        expect(startup.observe(10, Duration.zero, hasVideo: true), isFalse);
+        expect(
+          startup.observe(10, const Duration(milliseconds: 40), hasVideo: true),
+          isTrue,
+        );
+        final stopped = ticks;
+        await tester.pump(VodStartup.maxWait);
+        expect(ticks, stopped);
+        expect(startup.pending, isFalse);
+      }
+    },
+  );
+
+  testWidgets(
+    'no growth, audio alone, invalid samples and jitter cannot extend',
+    (tester) async {
+      for (final present in [false, true]) {
+        var tick = 0, timedOut = 0;
+        final startup = VodStartup()
+          ..begin(
+            1,
+            const Duration(seconds: 300),
+            retry: false,
+            onTimeout: () => timedOut++,
+            readVideo: () {
+              tick++;
+              if (!present) return null;
+              return (
+                reader: tick.isOdd ? double.nan : double.infinity,
+                end: tick.isOdd ? 300.0 : 300.1,
+                delivered: 500000 + tick,
+              );
+            },
+          );
+        await tester.pump(const Duration(seconds: 14));
+        expect(
+          startup.observe(1, const Duration(seconds: 301), hasVideo: false),
+          isFalse,
+        );
+        expect(timedOut, 0);
+        await tester.pump(const Duration(seconds: 1));
+        expect(timedOut, 1);
+        expect(startup.pending, isFalse);
+      }
+    },
+  );
+
+  testWidgets(
+    'idle window is measured from last gain, not from the last poll',
+    (tester) async {
+      var end = 2.0, failures = 0;
+      final startup = VodStartup()
+        ..begin(
+          2,
+          Duration.zero,
+          retry: false,
+          readVideo: () => (reader: null, end: end, delivered: 0),
+          onTimeout: () => failures++,
+        );
+      await tester.pump(const Duration(seconds: 9));
+      end = 3;
+      await tester.pump(const Duration(seconds: 1)); // last gain at 10s
+      end = 1;
+      await tester.pump(const Duration(seconds: 6));
+      end = 3; // replaying the same data
+      await tester.pump(const Duration(milliseconds: 8999));
+      expect(startup.pending, isTrue);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(failures, 1);
+      expect(startup.pending, isFalse);
+    },
+  );
+
+  testWidgets(
+    '60s is absolute even on an automatic reopen with a trickling stream',
+    (tester) async {
+      var bytes = 0, failures = 0;
+      final startup = VodStartup()
+        ..begin(
+          2,
+          Duration.zero,
+          retry: true,
+          readVideo: () => (reader: null, end: null, delivered: bytes += 65536),
+          onTimeout: () => failures++,
+        );
+      await tester.pump(const Duration(seconds: 56));
+      startup.scheduleRetry(2, () => fail('retry budget refreshed'));
+      await tester.pump(const Duration(milliseconds: 3999));
+      expect(failures, 0);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect((failures, startup.pending), (1, false));
+      await tester.pump(VodStartup.maxWait);
+      expect(failures, 1);
+    },
+  );
+
+  testWidgets(
+    'seeks rebase measurements, never the deadline or retry allowance',
+    (tester) async {
+      final startup = VodStartup();
+      var pos = 1.0;
+      Duration? failed;
+      startup.begin(
+        4,
+        Duration.zero,
+        retry: false,
+        readVideo: () =>
+            (reader: pos, end: pos, delivered: pos.toInt() * 65536),
+        onTimeout: () => failed = startup.start,
+      );
+      await tester.pump(const Duration(seconds: 8));
+      pos = 402;
+      startup.seek(4, const Duration(seconds: 402));
+      await tester.pump(const Duration(seconds: 7));
+      expect(failed, const Duration(seconds: 402));
+    },
+  );
+
+  testWidgets('a delayed seek landing is not a buffer gain or a first frame', (
+    tester,
+  ) async {
+    var landed = false, failures = 0;
+    final startup = VodStartup()
+      ..begin(
+        1,
+        Duration.zero,
+        retry: false,
+        readVideo: () => (
+          reader: landed ? 402.0 : 2.0,
+          end: landed ? 408.0 : 6.0,
+          delivered: 0,
+        ),
+        onTimeout: () => failures++,
+      );
+    await tester.pump(const Duration(seconds: 12));
+    const target = Duration(seconds: 402);
+    startup.seek(1, target, landingPending: () => !landed);
+    await tester.pump(const Duration(seconds: 1));
+    expect(
+      startup.observe(1, const Duration(seconds: 2), hasVideo: true),
+      isFalse,
+    );
+    landed = true;
+    await tester.pump(const Duration(seconds: 1));
+    expect(startup.observe(1, target, hasVideo: true), isFalse);
+    await tester.pump(const Duration(seconds: 1));
+    expect(failures, 1);
+  });
+
+  testWidgets(
+    'extended open loses its timer and samples on pause or replacement',
+    (tester) async {
+      var reads = 0, timeouts = 0;
+      final startup = VodStartup();
+      for (final source in [1, 2]) {
+        startup.begin(
+          source,
+          Duration.zero,
+          retry: false,
+          readVideo: () =>
+              (reader: null, end: (++reads).toDouble(), delivered: 0),
+          onTimeout: () => fail('superseded'),
+        );
+        await tester.pump(const Duration(seconds: 18));
+        if (source == 1) startup.cancel();
+      }
+      final stopped = reads;
+      startup.begin(
+        3,
+        Duration.zero,
+        retry: false,
+        onTimeout: () => timeouts++,
+      );
+      expect(
+        startup.observe(2, const Duration(seconds: 20), hasVideo: true),
+        isFalse,
+      );
+      await tester.pump(VodStartup.limit);
+      expect((reads, timeouts), (stopped, 1));
+      startup.begin(
+        4,
+        Duration.zero,
+        retry: false,
+        enabled: false,
+        readVideo: () => fail('disabled'),
+        onTimeout: () => fail('disabled'),
+      );
+      await tester.pump(VodStartup.maxWait);
+      expect(startup.pending, isFalse);
+    },
+  );
+
   testWidgets('coalesces errors, and failure of the retry cannot loop', (
     tester,
   ) async {

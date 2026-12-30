@@ -209,9 +209,27 @@ void main() {
           videoReader: 639.0,
           videoEnd: 639.208333,
         ));
-        tracks.u.list.ref.values[1].u.list.ref.values[0].format =
-            mp.mpv_format.MPV_FORMAT_NONE;
+        final video = tracks.u.list.ref.values[1].u.list.ref.values;
+        video[2].format = mp.mpv_format.MPV_FORMAT_NONE;
+        expect(parseVideoTimes(state), (reader: null, end: 639.208333));
         expect(parseVodClocks(644, state), isNull);
+        video[2].format = mp.mpv_format.MPV_FORMAT_INT64;
+        video[0].format = mp.mpv_format.MPV_FORMAT_NONE;
+        expect(parseVideoTimes(state), (reader: 639.0, end: null));
+        expect(parseVodClocks(644, state), isNull);
+        tracks.u.list.ref.num = 1; // only an advancing audio track remains
+        expect(parseVideoTimes(state), isNull);
+        final first = tracks.u.list.ref.values[0].u.list.ref.values;
+        first[1].u.string = 'video'.toNativeUtf8(allocator: arena).cast();
+        first[2].format = mp.mpv_format.MPV_FORMAT_NONE;
+        tracks.u.list.ref.num = 2;
+        expect(parseVodClocks(644, state), isNull); // no cross-track pair
+        video[0].format = mp.mpv_format.MPV_FORMAT_DOUBLE;
+        expect(parseVodClocks(644, state), (
+          audio: 644.0,
+          videoReader: 639.0,
+          videoEnd: 639.208333,
+        ));
       });
     },
   );
