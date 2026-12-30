@@ -7,6 +7,7 @@ import 'package:PiliPlus/models_new/history/list.dart';
 import 'package:PiliPlus/models_new/video/video_detail/dimension.dart';
 import 'package:PiliPlus/pages/article/view.dart';
 import 'package:PiliPlus/pages/common/multi_select/base.dart';
+import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/date_utils.dart';
 import 'package:PiliPlus/utils/id_utils.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
@@ -210,6 +211,9 @@ class HistoryItem extends StatelessWidget {
 
 Future<void> onPushHistory(HistoryItemModel item) async {
   final business = item.history.business;
+  late final progress = item.progressForPlayback(
+    sameAccount: Accounts.history == Accounts.video,
+  );
   if (business?.contains('article') == true) {
     ArticlePage.toArticlePage(
       id: (business == 'article-list' ? item.history.cid : item.history.oid)
@@ -225,7 +229,7 @@ Future<void> onPushHistory(HistoryItemModel item) async {
   } else if (business == 'pgc') {
     PageUtils.viewPgc(
       epId: item.history.epid,
-      progress: item.playbackProgress,
+      progress: progress,
     );
   } else if (business == 'cheese') {
     if (item.uri?.isNotEmpty == true) {
@@ -233,7 +237,7 @@ Future<void> onPushHistory(HistoryItemModel item) async {
         item.uri!,
         isPgc: false,
         aid: item.history.oid,
-        progress: item.playbackProgress,
+        progress: progress,
       );
     }
   } else {
@@ -261,7 +265,7 @@ Future<void> onPushHistory(HistoryItemModel item) async {
         cover: item.cover,
         title: item.title,
         dimension: dimension,
-        progress: item.playbackProgress,
+        progress: progress,
       );
     }
   }

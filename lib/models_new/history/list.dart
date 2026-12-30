@@ -68,15 +68,19 @@ class HistoryItemModel with MultiSelectData {
     }
   }
 
+  bool _isProgressStale = false;
+  int? get playbackProgress => progressForPlayback(sameAccount: true);
+
   /// The history API uses seconds as the progress unit
   /// while the player expects milliseconds.
   ///
   /// The history API uses `-1` to indicate that the video has been fully watched.
   /// When reopened, playback should start from the beginning to avoid resuming from
   /// the last playback position associated with the video streaming account.
-  late bool _isProgressStale = false;
-  int? get playbackProgress {
-    if (_isProgressStale) return null;
+  int? progressForPlayback({required bool sameAccount}) {
+    // A fresh play URL can replace a stale history snapshot only when the
+    // playback account owns that history. Otherwise keep the selected point.
+    if (_isProgressStale && sameAccount) return null;
     _isProgressStale = true;
     final progress = this.progress;
     if (progress == null) return null;

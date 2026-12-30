@@ -22,4 +22,14 @@ void main() {
     expect(item2.playbackProgress, null);
     expect(item2.progress, finish);
   });
+
+  test('another playback account cannot supply the history resume point', () {
+    for (final (seconds, expected) in [(120, 120000), (-1, 0), (null, null)]) {
+      final item = HistoryItemModel(history: .new(), progress: seconds);
+      expect(item.progressForPlayback(sameAccount: false), expected);
+      expect(item.progressForPlayback(sameAccount: false), expected);
+      expect(item.progressForPlayback(sameAccount: true), isNull);
+      expect(item.progress, seconds);
+    }
+  });
 }
