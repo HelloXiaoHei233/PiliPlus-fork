@@ -743,6 +743,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   int? _seeking;
   int _pauseRevision = 0;
   int get pauseRevision => _pauseRevision;
+  // An interruption belongs to one open, not to the shared controller.
+  Object get interruptionKey => (_setup, _timeline.source, _pauseRevision);
   late final _output = PlaybackOutput(hwdec: hwdec);
   ValueChanged<Duration>? _onStartupFailure;
 

@@ -4,7 +4,8 @@ import 'package:audio_session/audio_session.dart';
 
 class AudioSessionHandler {
   late AudioSession _session;
-  bool _shouldResume = false;
+  Object? _pausedVideo;
+  WeakReference<PlayCallback>? _pausedAudio;
 
   Future<bool> setActive(bool active) {
     return _session.setActive(active);
@@ -37,16 +38,21 @@ class AudioSessionHandler {
           }
         case .pause:
         case .unknown:
-          final isAudioPlaying = videoPlayerServiceHandler?.isPlaying;
+          final handler = videoPlayerServiceHandler;
+          final isAudioPlaying = handler?.isPlaying;
           if (isAudioPlaying != null) {
             if (isAudioPlaying()) {
-              _shouldResume = true;
-              videoPlayerServiceHandler?.onPause?.call();
+              _pausedVideo = null;
+              final play = handler?.onPlay;
+              _pausedAudio = play == null ? null : WeakReference(play);
+              handler?.onPause?.call();
             }
           } else if (player != null &&
               (player.playerStatus.isPlaying || player.pendingAutoPlay)) {
-            _shouldResume = true;
+            _pausedAudio = null;
             player.pause(isInterrupt: true);
+            // pause() advances the revision before its first await.
+            _pausedVideo = player.interruptionKey;
           }
       }
     } else {
@@ -55,12 +61,19 @@ class AudioSessionHandler {
           final player = PlPlayerController.instance;
           player?.setVolume(player.volume.value * 2, showIndicator: false);
         case .pause:
-          if (_shouldResume) {
-            _shouldResume = false;
-            videoPlayerServiceHandler?.onPlay?.call() ??
-                PlPlayerController.instance?.play();
-          }
         case .unknown:
+          final video = _pausedVideo;
+          final audio = _pausedAudio?.target;
+          _pausedVideo = null;
+          _pausedAudio = null;
+          if (event.type != .pause) return;
+          final play = videoPlayerServiceHandler?.onPlay;
+          if (play != null) {
+            if (identical(play, audio)) play();
+          } else {
+            final player = PlPlayerController.instance;
+            if (player != null && player.interruptionKey == video) player.play();
+          }
       }
     }
   }
