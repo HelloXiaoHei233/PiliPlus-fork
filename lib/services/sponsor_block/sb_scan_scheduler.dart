@@ -13,10 +13,11 @@ class SbScanWindow {
 /// Shared by the player and a late subscriber. Expiry is measured from the
 /// original commit, never from a resubscription after switching audio.
 class SbSeekTarget {
-  SbSeekTarget(this.position, this.originMs, {this.opening = false})
+  SbSeekTarget(this.position, this.originMs, {this.opening = false, this.userInitiated = false})
     : _armed = !opening;
 
   final bool opening;
+  final bool userInitiated;
   bool _armed;
   void arm() => _armed = true;
   final Duration position;
@@ -130,12 +131,12 @@ class SbSeekTimeline {
   // to that media, not the new open which is about to replace it.
   (int, int) request() => (_beforeOpen ? _source - 1 : _source, ++_issued);
 
-  SbSeekTarget? commit((int, int) request, Duration position, int originMs) {
+  SbSeekTarget? commit((int, int) request, Duration position, int originMs, {bool userInitiated=false}) {
     final (source, sequence) = request;
     if (!current(source) || sequence <= _published) return null;
     _published = sequence;
     _target?.invalid = true;
-    return _target = SbSeekTarget(position, originMs, opening: _opening);
+    return _target = SbSeekTarget(position, originMs, opening: _opening, userInitiated:userInitiated);
   }
 }
 

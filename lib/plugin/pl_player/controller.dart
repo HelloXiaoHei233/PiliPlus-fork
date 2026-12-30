@@ -762,6 +762,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   bool get canSkipPosition =>
       !_processing && _reopening == null && !dataStatus.error &&
+      !isSeeking.value && _seeking == null &&
+      _timeline.pending?.userInitiated != true &&
       !(positionInMilliseconds == 0 && _timeline.suppressOpenReset);
 
   bool ownsPlaybackFor(String tag) =>
@@ -1671,7 +1673,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       _seeks.stream.where((_) => _bvid == bvid && this.cid == cid);
 
   /// 跳转至指定位置。只通知最后一次成功提交的落点，不跟随拖动预览。
-  Future<void> seekTo(Duration position, {bool requireCommit = false}) async {
+  Future<void> seekTo(Duration position, {bool requireCommit = false, bool userInitiated = true}) async {
     final player = _videoPlayerController;
     if (_playerCount == 0 || player == null || player.disposed) {
       if (requireCommit) throw StateError('播放器尚未就绪');
@@ -1689,7 +1691,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     try {
       await player.seek(position);
       final target = player == _videoPlayerController
-          ? _timeline.commit(request, position, origin)
+          ? _timeline.commit(request, position, origin, userInitiated:userInitiated)
           : null;
       if (target == null) {
         if (requireCommit) throw StateError('跳转目标已变更');
@@ -1756,7 +1758,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (player == null || player.disposed) return;
     final source = _timeline.source;
     if (repeat) {
-      await seekTo(Duration.zero);
+      await seekTo(Duration.zero, userInitiated:false);
       // A different episode can reuse the same native player during seek.
       if (!_autoPlay ||
           !_ownsSource(source) ||

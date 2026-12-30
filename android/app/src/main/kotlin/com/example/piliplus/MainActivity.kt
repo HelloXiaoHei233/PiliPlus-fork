@@ -14,7 +14,7 @@ class MainActivity : AudioServiceActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         SbAudioDecoderChannel.register(flutterEngine)
-        SbOrtChannel.register(flutterEngine)
+        SbOrtChannel.register(flutterEngine, applicationContext)
         modelExport.register(flutterEngine)
     }
 

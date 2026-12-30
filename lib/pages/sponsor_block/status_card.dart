@@ -1,6 +1,7 @@
 import 'dart:io' show Platform;
 
 import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_device.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_info.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
@@ -71,7 +72,13 @@ class SbScanProgress extends StatelessWidget {
         Row(
           children: [
             Expanded(
-              child: Text(st.phase.label, style: theme.textTheme.titleSmall),
+              child: Text(
+                st.phase == SbEnginePhase.databaseOnly &&
+                        SbDevice.instance.mixed
+                    ? 'AI 识别已关闭'
+                    : st.phase.label,
+                style: theme.textTheme.titleSmall,
+              ),
             ),
             if (st.speedMultiplier > 0)
               Text(
@@ -195,6 +202,13 @@ class SbStatusCard extends StatelessWidget {
                       FutureBuilder<SbModelInfo>(
                         future: SbModelManager.instance.selectedInfo(),
                         builder: (_, snapshot) => modelLine(snapshot.data),
+                      ),
+                    if (SbDevice.dev &&
+                        engine.acceleration.value.isNotEmpty &&
+                        resident != null)
+                      Text(
+                        engine.acceleration.value,
+                        style: theme.textTheme.bodySmall,
                       ),
                     const SizedBox(height: 5),
                     Text(

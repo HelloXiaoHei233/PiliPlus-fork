@@ -1,5 +1,6 @@
 package com.example.piliplus
 
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import ai.onnxruntime.OnnxJavaType
@@ -31,6 +32,14 @@ object SbOrtChannel {
     // Seeking cancels inference, never an independent installation probe.
     private val creates = SbNativeJobs()
     private val sessions = ConcurrentHashMap<String, OrtSession>()
+    // The CPU session is always valid. A verified experimental encoder is
+    // optional, and can be discarded without reopening the model on disk.
+    private val trials = mutableMapOf<String, OrtSession>()
+    private val trialWorker = SbTrialWorker()
+
+    private fun retireTrial(id: String) {
+        trials.remove(id)?.let { trial -> trialWorker.retire { trial.close() } }
+    }
 
     @Volatile
     private var ortEnvironment: OrtEnvironment? = null
@@ -41,15 +50,22 @@ object SbOrtChannel {
         }
     }
 
-    fun register(flutterEngine: FlutterEngine) {
+    fun register(flutterEngine: FlutterEngine, context: Context) {
+        val dev = context.packageName.endsWith(".dev")
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL)
             .setMethodCallHandler { call, result ->
                 when (call.method) {
+                    "devicePressure" -> {
+                        val pressure = if (dev) runCatching { SbAcceleration.pressure(context) }.getOrDefault("ok") else "ok"
+                        if (pressure == "memory") executor.execute { trials.keys.toList().forEach(::retireTrial) }
+                        result.success(pressure)
+                    }
                     "createSession" -> {
                         val modelPath = call.argument<String>("modelPath")
                         val threads = call.argument<Int>("threads") ?: 1
                         val role = call.argument<String>("role")
                         val verify = call.argument<Boolean>("verify") == true
+                        val trial = dev && !verify && role == "encoder" && call.argument<Boolean>("nnapi") == true
                         if (modelPath.isNullOrEmpty()) {
                             result.error("INVALID_ARGS", "Missing modelPath", null)
                             return@setMethodCallHandler
@@ -58,7 +74,7 @@ object SbOrtChannel {
                         executor.execute {
                             try {
                                 job.checkActive()
-                                val resp = createSession(modelPath, threads, role, verify, job)
+                                val resp = createSession(modelPath, threads, role, verify, job, if (trial) context else null)
                                 mainHandler.post { result.success(resp) }
                             } catch (t: Throwable) {
                                 mainHandler.post {
@@ -94,7 +110,7 @@ object SbOrtChannel {
                                 job.checkActive()
                                 val resp = OrtSession.RunOptions().use { options ->
                                     job.interruptible({ options.setTerminate(true) }) {
-                                        runInference(sessionId, inputs, options)
+                                        runWithFallback(sessionId, inputs, options, job)
                                     }
                                 }
                                 mainHandler.post { result.success(resp) }
@@ -115,6 +131,7 @@ object SbOrtChannel {
                             val ids = if (all) sessions.keys.toList() else listOfNotNull(id)
                             var failure: Exception? = null
                             for (key in ids) {
+                                retireTrial(key)
                                 val session = sessions[key] ?: continue
                                 try {
                                     session.close()
@@ -142,6 +159,7 @@ object SbOrtChannel {
         role: String?,
         verify: Boolean,
         job: SbNativeJobs.Job,
+        trialContext: Context?,
     ): Map<String, Any> {
         val file = File(modelPath)
         require(file.isFile && file.length() > 0L) { "Model file missing or empty: $modelPath" }
@@ -157,6 +175,7 @@ object SbOrtChannel {
             runCatching { options.close() }
         }
 
+        var trial: SbAcceleration.Trial? = null
         try {
             job.checkActive()
             val inputNames = session.inputNames
@@ -177,28 +196,68 @@ object SbOrtChannel {
             }
 
             if (verify) checkSbModel(env(), session, requireNotNull(role), job)
+            if (trialContext != null) {
+                trial = runCatching {
+                    trialWorker.bounded(job, 6000, { value: SbAcceleration.Trial -> value.session?.close() }) {
+                        SbAcceleration.tryEncoder(trialContext, env(), file, threads, job)
+                    }
+                }.getOrElse { error ->
+                    val reason = if (error is java.util.concurrent.TimeoutException) "自检超时" else "自检失败"
+                    SbAcceleration.Trial(null, "NNAPI $reason，使用 CPU")
+                }
+            }
             job.checkActive()
 
             val id = UUID.randomUUID().toString()
             sessions[id] = session
+            trial?.session?.let { trials[id] = it }
             return mapOf(
                 "sessionId" to id,
+                "backend" to (trial?.detail ?: "CPU"),
                 "inputNames" to ArrayList(inputNames),
                 "outputNames" to ArrayList(outputNames),
             )
         } catch (t: Throwable) {
+            runCatching { trial?.session?.close() }
             runCatching { session.close() }
             throw t
         }
     }
 
-    private fun runInference(
+    private fun runWithFallback(
         sessionId: String,
         inputs: List<Map<String, Any?>>,
         options: OrtSession.RunOptions,
-    ): Map<String, Map<String, Any>> {
-        val session = sessions[sessionId]
+        job: SbNativeJobs.Job,
+    ): Map<String, Any> {
+        val cpu = sessions[sessionId]
             ?: throw IllegalStateException("ORT session not found: $sessionId")
+        val trial = trials[sessionId] ?: return runInference(cpu, inputs, options)
+        return try {
+            val result = trialWorker.bounded(job, 2000) {
+                OrtSession.RunOptions().use { trialOptions -> runInference(trial, inputs, trialOptions) }
+            }
+            val frames = (inputs.first { it["name"] == "speech" }["shape"] as IntArray)[1]
+            val encoded = result.getValue("encoder_out")
+            val shape = encoded.getValue("shape") as IntArray
+            val data = encoded.getValue("data") as FloatArray
+            check(shape.size == 3 && shape[0] == 1 && shape[1] == frames && shape[2] == 512 &&
+                data.size == shape[1] * 512 && data.all { it.isFinite() })
+            result
+        } catch (e: Exception) {
+            // Do not convert task cancellation into a second inference.
+            job.checkActive()
+            retireTrial(sessionId)
+            job.checkActive()
+            runInference(cpu, inputs, options) + ("_cpuFallback" to true)
+        }
+    }
+
+    private fun runInference(
+        session: OrtSession,
+        inputs: List<Map<String, Any?>>,
+        options: OrtSession.RunOptions,
+    ): Map<String, Map<String, Any>> {
         val ortEnv = env()
         val tensors = LinkedHashMap<String, OnnxTensor>(inputs.size)
 

@@ -19,6 +19,7 @@ import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/services/service_locator.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_ai_engine.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_device.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_model_manager.dart';
 import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/cache_manager.dart';
@@ -153,6 +154,7 @@ void main() async {
 
   Request();
   Request.setCookie();
+  SbDevice.instance.bind();
   RequestUtils.syncHistoryStatus();
 
   SmartDialog.config.toast = SmartConfigToast(displayType: .onlyRefresh);

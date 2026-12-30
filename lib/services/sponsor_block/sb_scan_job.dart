@@ -88,6 +88,10 @@ class _SbScanJob {
   }
 
   Future<void> run() async {
+    if (SbDevice.dev) {
+      await _yieldIfBusy();
+      if (!current()) return;
+    }
     final profile = await _bindModel();
     if (profile == null || !current()) return;
     modelKey = profile;
@@ -463,12 +467,45 @@ class _SbScanJob {
     batchesSincePredict = 0;
   }
 
+  // Only an active automatic job samples pressure. Page exit cancels the wait;
+  // a seek updates the same cursor without losing partial coverage.
+  final _pressureClock = Stopwatch();
+  Future<void> _yieldIfBusy() async {
+    if (!SbDevice.dev || forceRescan || !SbDevice.instance.protectDevice) return;
+    if (_pressureClock.isRunning && _pressureClock.elapsed < const Duration(seconds: 5)) return;
+    var waiting = false;
+    while (current() && SbDevice.instance.protectDevice) {
+      final pressure = await engine._ort.devicePressure();
+      if (!current()) return;
+      if (pressure != 'thermal' && pressure != 'memory') break;
+      if (pressure == 'memory' && engine._triedNnapi && engine._encoderSession != null) {
+        engine._encoderSession!.backend = '内存不足，已切换到 CPU';
+        engine.acceleration.value = engine._encoderSession!.backend;
+      }
+      waiting = true;
+      elapsed.stop();
+      status.value = status.value.copyWith(
+        phase: SbEnginePhase.paused,
+        detail: pressure == 'thermal' ? '设备温度过高，降温后继续' : '可用内存不足，稍后继续',
+      );
+      await SbAiEngine._interruptibleSleep(const Duration(seconds: 8), cancel);
+    }
+    if (waiting && current()) {
+      status.value = status.value.copyWith(phase:SbEnginePhase.scanning,detail:'正在恢复识别');
+    }
+    _pressureClock..reset()..start();
+  }
+
   Future<void> _scan() async {
     while (remaining.isNotEmpty) {
       if (cancel.isCancelled ||
           gen != engine._jobGeneration ||
           isPlayerDisposed()) {
         return;
+      }
+      if (SbDevice.dev) {
+        await _yieldIfBusy();
+        if (!current()) return;
       }
       final delay = cursor.settleDelay;
       if (delay > Duration.zero) {
