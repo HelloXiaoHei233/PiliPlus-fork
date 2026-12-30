@@ -324,7 +324,8 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
     if (!plPlayerController.continuePlayInBackground.value) {
       if (const <AppLifecycleState>[.paused, .detached].contains(state)) {
         final player = plPlayerController.videoPlayerController;
-        if (player != null && player.state.playing) {
+        if (player != null &&
+            (player.state.playing || plPlayerController.pendingAutoPlay)) {
           _pauseDueToPauseUponEnteringBackgroundMode = true;
           plPlayerController.pause();
         }
@@ -1857,6 +1858,10 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
         ],
 
         Obx(() {
+          if (!isLive &&
+              widget.videoDetailController?.sources.failedStart.value != null) {
+            return const SizedBox.shrink();
+          }
           if (plPlayerController.dataStatus.loading ||
               (plPlayerController.isBuffering.value &&
                   plPlayerController.playerStatus.isPlaying)) {

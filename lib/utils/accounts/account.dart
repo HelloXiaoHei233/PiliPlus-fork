@@ -84,7 +84,7 @@ class LoginAccount extends Account {
     if (_buvid == value) return;
     _buvid = value;
     grpcHeaders.addAll(GrpcHeaders.newHeaders(this));
-    onChange();
+    if (isStored) onChange();
   }
 
   @override
@@ -109,7 +109,7 @@ class LoginAccount extends Account {
 
   @override
   String get csrf =>
-      cookieJar.domainCookies['bilibili.com']!['/']!['bili_jct']!.cookie.value;
+      cookieJar.domainCookies['bilibili.com']?['/']?['bili_jct']?.cookie.value ?? '';
 
   bool _hasDelete = false;
 

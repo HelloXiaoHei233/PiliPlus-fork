@@ -37,6 +37,7 @@ typedef VideoHeaderCallback = void Function(
 class VideoHeader extends SingleChildRenderObjectWidget {
   const VideoHeader({
     super.key,
+    required this.cid,
     required this.ratio,
     required this.isVertical,
     required this.isFullScreen,
@@ -46,6 +47,7 @@ class VideoHeader extends SingleChildRenderObjectWidget {
     required super.child,
   });
 
+  final int cid;
   final double ratio;
   final bool isVertical;
   final bool isFullScreen;
@@ -56,6 +58,7 @@ class VideoHeader extends SingleChildRenderObjectWidget {
   @override
   RenderObject createRenderObject(BuildContext context) {
     return _RenderVideoHeader(
+      cid: cid,
       ratio: ratio,
       isVertical: isVertical,
       isFullScreen: isFullScreen,
@@ -71,6 +74,7 @@ class VideoHeader extends SingleChildRenderObjectWidget {
     _RenderVideoHeader renderObject,
   ) {
     renderObject
+      ..cid = cid
       ..ratio = ratio
       ..padding = padding
       ..isVertical = isVertical
@@ -80,6 +84,7 @@ class VideoHeader extends SingleChildRenderObjectWidget {
 
 class _RenderVideoHeader extends RenderSliverSingleBoxAdapter {
   _RenderVideoHeader({
+    required this.cid,
     required this._ratio,
     required this._isVertical,
     required this._isFullScreen,
@@ -91,6 +96,7 @@ class _RenderVideoHeader extends RenderSliverSingleBoxAdapter {
   final VideoHeaderCallback _callback;
   final ScrollController _controller;
 
+  int cid;
   EdgeInsets padding;
 
   bool _isDirty = false;
@@ -104,15 +110,20 @@ class _RenderVideoHeader extends RenderSliverSingleBoxAdapter {
   }
 
   double _lastOffset = 0.0;
+  int? _savedCid;
 
   bool _isFullScreen;
   bool get isFullScreen => _isFullScreen;
   set isFullScreen(bool value) {
     if (_isFullScreen == value) return;
     if (value) {
+      _savedCid = cid;
       _lastOffset = constraints.scrollOffset;
-    } else {
-      _controller.positions.single.correctPixels(_lastOffset);
+    } else if (_controller.positions.length == 1) {
+      // A different episode can have the same aspect ratio.
+      _controller.positions.single.correctPixels(
+        _savedCid == cid ? _lastOffset : 0.0,
+      );
     }
     _isFullScreen = value;
     markNeedsLayout();

@@ -1,0 +1,404 @@
+import 'dart:typed_data';
+
+import 'package:PiliPlus/pages/video/controller.dart'
+    show VideoDetailController, VideoSourceRequests;
+import 'package:PiliPlus/pages/video/widgets/startup_retry.dart';
+import 'package:PiliPlus/pages/video/widgets/video_header.dart';
+import 'package:PiliPlus/plugin/pl_player/controller.dart'
+    show PlPlayerController;
+import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
+import 'package:PiliPlus/plugin/pl_player/models/playback_output.dart';
+import 'package:PiliPlus/plugin/pl_player/models/vod_startup.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/vod_trace.dart';
+import 'package:PiliPlus/utils/storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart' show Obx;
+import 'package:hive_ce/hive.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:media_kit/media_kit.dart' show Media;
+import 'package:media_kit_video/media_kit_video.dart';
+
+import 'accounts/stub_device.dart';
+
+// Exercise the real page ownership / retry logic without fetching a manifest.
+class _Page extends VideoDetailController {
+  final queries = <({Duration? position, bool? playing})?>[];
+
+  @override
+  Future<void> queryVideoUrl({
+    ({Duration? position, bool? playing})? resume,
+    bool retry = false,
+    bool fromReset = false,
+    bool autoFullScreenFlag = false,
+  }) async {
+    expect(retry && fromReset, isTrue);
+    queries.add(resume);
+    sources.replace(fetch: true, retry: retry);
+  }
+
+  @override
+  Future<void> playerInit({
+    bool? autoplay,
+    bool autoFullScreenFlag = false,
+    bool fresh = false,
+    bool background = false,
+  }) async => fail('must not reopen a failed link');
+}
+
+void main() {
+  testWidgets('a silent open or a single resume offset has a deadline', (
+    tester,
+  ) async {
+    final startup = VodStartup();
+    var failures = 0;
+    const start = Duration(seconds: 146);
+    startup.begin(1, start, retry: false, onTimeout: () => failures++);
+    expect(startup.observe(1, start, hasVideo: true), isFalse);
+    await tester.pump(VodStartup.limit - const Duration(milliseconds: 1));
+    expect(failures, 0);
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(failures, 1);
+    expect(startup.pending, isFalse);
+    await tester.pump(VodStartup.limit);
+    expect(failures, 1);
+  });
+
+  testWidgets('coalesces errors, and failure of the retry cannot loop', (
+    tester,
+  ) async {
+    final startup = VodStartup();
+    var retries = 0;
+    var failures = 0;
+    void retry() {
+      retries++;
+      startup.begin(2, Duration.zero, retry: true, onTimeout: () => failures++);
+    }
+
+    startup
+      ..begin(1, Duration.zero, retry: false, onTimeout: () => failures++)
+      ..scheduleRetry(1, retry)
+      ..scheduleRetry(1, retry);
+    await tester.pump(VodStartup.retryDelay);
+    expect(retries, 1);
+    startup
+      ..scheduleRetry(1, retry)
+      ..scheduleRetry(2, retry);
+    await tester.pump(VodStartup.limit);
+    expect((retries, failures), (1, 1));
+  });
+
+  testWidgets(
+    'playback progress cancels both timers, not old events or audio alone',
+    (
+      tester,
+    ) async {
+      final startup = VodStartup();
+      void unexpected() => fail('obsolete callback');
+      startup
+        ..begin(11, Duration.zero, retry: false, onTimeout: unexpected)
+        ..scheduleRetry(11, unexpected)
+        ..begin(12, Duration.zero, retry: false, onTimeout: unexpected)
+        ..scheduleRetry(12, unexpected);
+      bool sample(int source, int ms, {bool video = true}) =>
+          startup.observe(source, Duration(milliseconds: ms), hasVideo: video);
+      expect(sample(11, 10), isFalse);
+      expect(sample(11, 20), isFalse);
+      expect(sample(12, 30, video: false), isFalse);
+      expect(sample(12, 40), isFalse);
+      expect(sample(12, 40), isFalse);
+      expect(startup.confirmed(12), isFalse);
+      expect(sample(12, 80), isTrue);
+      expect(startup.confirmed(12), isTrue);
+      expect(startup.confirmed(13), isFalse);
+      expect(startup.pending, isFalse);
+      await tester.pump(VodStartup.limit);
+    },
+  );
+
+  testWidgets('pausing or leaving cancels delayed retry and timeout', (
+    tester,
+  ) async {
+    void unexpected() => fail('cancelled callback');
+    final startup = VodStartup()
+      ..begin(3, Duration.zero, retry: false, onTimeout: unexpected)
+      ..scheduleRetry(3, unexpected)
+      ..cancel();
+    expect(startup.pending, isFalse);
+    await tester.pump(VodStartup.limit);
+  });
+
+  test(
+    'failed point belongs to A: cover, early return, and discarded retry',
+    () async {
+      GStorage.setting = await Hive.openBox<dynamic>(
+        'setting',
+        bytes: Uint8List(0),
+      );
+      GStorage.video = await Hive.openBox<dynamic>(
+        'video',
+        bytes: Uint8List(0),
+      );
+      GStorage.localCache = await Hive.openBox<dynamic>(
+        'localCache',
+        bytes: Uint8List(0),
+      );
+      stubAccountNetwork();
+      addTearDown(Hive.close);
+      const target = Duration(seconds: 146);
+      final page = _Page()
+        ..heroTag = 'A'
+        ..autoPlay = true
+        ..isFileSource = false
+        ..videoUrl = 'https://example.invalid/failed';
+      final state = page.sources;
+      PlPlayerController.setPlayCallBack(
+        page.retryStartup,
+        playOwner: (tag: 'A', type: null),
+      );
+      addTearDown(() => PlPlayerController.setPlayCallBack(null));
+      state.failedStart.value = target;
+      page.coverPage(null);
+      expect(page.retryStartup(), isNull);
+      page.resumePage();
+      expect(page.queries, isEmpty);
+      expect(page.playedTime, target);
+      expect(page.playerStatus, PlayerStatus.paused);
+      expect(state.selection(), (position: target, playing: true));
+      expect(state.selection(Duration.zero, false), (
+        position: Duration.zero,
+        playing: false,
+      ));
+      await PlPlayerController.playIfExists();
+      expect(page.queries.single, (position: target, playing: true));
+      expect(page.retryStartup(), isNull);
+      page
+        ..coverPage(null)
+        ..resumePage(); // before the response: keep the one in flight
+      expect(page.playerStatus, PlayerStatus.playing);
+      expect(page.playedTime, target);
+      expect(page.queries, hasLength(1));
+      page.coverPage(null);
+      expect(state.accept(state.generation, ownsPlayer: false), isFalse);
+      state.finish(state.generation);
+      page.resumePage(); // after a discarded response: fetch exactly once
+      expect(page.queries, hasLength(2));
+      expect(page.queries.last, (position: target, playing: true));
+      await PlPlayerController.pauseIfExists();
+      page.coverPage(null);
+      expect(page.playerStatus, PlayerStatus.paused);
+      expect(state.accept(state.generation, ownsPlayer: false), isFalse);
+      state.finish(state.generation);
+      page.resumePage();
+      expect(page.queries.last, (position: target, playing: false));
+      state.replace();
+      expect(state.failedStart.value, isNull);
+    },
+  );
+
+  testWidgets('returning from audio at 14s gets a full video deadline', (
+    tester,
+  ) async {
+    final startup = VodStartup();
+    var timeouts = 0;
+    void arm(bool video) => startup.begin(
+      1,
+      Duration.zero,
+      enabled: video,
+      retry: false,
+      onTimeout: () => timeouts++,
+    );
+    arm(true);
+    startup.scheduleRetry(1, () => fail('retry crossed audio mode'));
+    await tester.pump(const Duration(seconds: 2));
+    startup.cancel();
+    await tester.pump(const Duration(seconds: 12));
+    arm(true);
+    await tester.pump(const Duration(seconds: 1));
+    expect(timeouts, 0);
+    await tester.pump(const Duration(seconds: 14));
+    expect(timeouts, 1);
+    arm(false);
+    expect(startup.pending, isFalse);
+  });
+
+  testWidgets('audio toggle cannot renew a spent retry or a confirmed source', (
+    tester,
+  ) async {
+    void unexpected() => fail('spent retry or stale timeout');
+    final startup = VodStartup()
+      ..begin(5, Duration.zero, retry: true, onTimeout: unexpected)
+      ..cancel()
+      ..begin(5, Duration.zero, retry: false, onTimeout: unexpected)
+      ..scheduleRetry(5, unexpected);
+    await tester.pump(VodStartup.retryDelay);
+    startup
+      ..observe(5, Duration.zero, hasVideo: true)
+      ..observe(5, const Duration(seconds: 1), hasVideo: true)
+      ..begin(5, Duration.zero, retry: false, onTimeout: unexpected);
+    expect(startup.pending, isFalse);
+  });
+
+  testWidgets('a seek updates the retry offset without claiming progress', (
+    tester,
+  ) async {
+    final startup = VodStartup();
+    Duration? failure;
+    const target = Duration(seconds: 30);
+    startup
+      ..begin(
+        4,
+        Duration.zero,
+        retry: false,
+        onTimeout: () => failure = startup.start,
+      )
+      ..observe(4, Duration.zero, hasVideo: true)
+      ..seek(4, target)
+      ..seek(3, Duration.zero);
+    expect(startup.observe(4, target, hasVideo: true), isFalse);
+    await tester.pump(VodStartup.limit);
+    expect(failure, target);
+    expect(startup.confirmed(4), isFalse);
+  });
+
+  testWidgets('a failed manifest refresh returns to retry at the same offset', (
+    tester,
+  ) async {
+    final page = VideoSourceRequests();
+    const target = Duration(seconds: 146);
+    page.failedStart.value = target;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 320,
+            height: 180,
+            child: Obx(
+              () => page.failedStart.value == null
+                  ? const SizedBox.shrink()
+                  : VideoStartupRetry(
+                      toolbar: const Text('返回'),
+                      loading: page.fetching,
+                      onRetry: () => page.replace(fetch: true, retry: true),
+                    ),
+            ),
+          ),
+        ),
+      ),
+    );
+    final button = find.text('视频加载失败，点击重试');
+    expect(find.text('返回'), findsOneWidget);
+    await tester.tap(button);
+    await tester.pump();
+    expect(find.byType(CircularProgressIndicator), findsOneWidget);
+    expect(button, findsNothing);
+    page.finish(page.generation);
+    await tester.pump();
+    expect(page.failedStart.value, target);
+    expect(button, findsOneWidget);
+    page.cover();
+    await tester.pump();
+    expect(page.failedStart.value, target);
+    expect(page.canRetry, isFalse);
+    page.replace();
+    await tester.pump();
+    expect(button, findsNothing);
+  });
+
+  testWidgets('fullscreen scroll survives the same P, not a different CID', (
+    tester,
+  ) async {
+    final scroll = ScrollController();
+    addTearDown(scroll.dispose);
+    Future<void> render(int cid, bool fullscreen) => tester.pumpWidget(
+      MaterialApp(
+        home: CustomScrollView(
+          controller: scroll,
+          slivers: [
+            VideoHeader(
+              cid: cid,
+              ratio: 16 / 9,
+              isVertical: false,
+              isFullScreen: fullscreen,
+              padding: EdgeInsets.zero,
+              callback: (_, _, _) {},
+              controller: scroll,
+              child: const SizedBox.expand(),
+            ),
+            const SliverToBoxAdapter(child: SizedBox(height: 1500)),
+          ],
+        ),
+      ),
+    );
+    await render(10, false);
+    scroll.jumpTo(80);
+    await tester.pump();
+    await render(10, true);
+    scroll.jumpTo(0);
+    await render(10, false);
+    expect(scroll.offset, 80);
+    await render(10, true);
+    await render(20, true);
+    await render(20, false);
+    expect(scroll.offset, 0);
+  });
+
+  test(
+    'surface policy changes on the same configuration, without changing hwdec',
+    () {
+      for (final mode in [null, 'mediacodec,auto-safe']) {
+        final output = PlaybackOutput(hwdec: mode);
+        final VideoControllerConfiguration plugin = output;
+        const media = Media('edl://track');
+        expect(plugin.hwdec, mode);
+        expect(plugin.enableHardwareAcceleration, mode != null);
+        for (final (paused, reuse, defer) in [
+          (false, false, false), // cold start
+          (true, true, true), // paused quality change or return
+          (false, true, false), // autoplay, live, retry or audio
+          (true, false, false), // no previous texture
+        ]) {
+          output
+            ..prepare(media: media, pausedVideo: paused, hasTexture: reuse)
+            ..onLoad(media, () => media.uri);
+          expect(plugin.androidAttachSurfaceAfterVideoParameters, defer);
+        }
+      }
+    },
+  );
+
+  test('an overlapping open cannot alter an in-flight surface decision', () {
+    final output = PlaybackOutput(hwdec: null);
+    const a = Media('edl://A');
+    const b = Media('edl://B');
+    output
+      ..prepare(media: a, pausedVideo: true, hasTexture: true)
+      ..onLoad(a, () => b.uri);
+    expect(output.androidAttachSurfaceAfterVideoParameters, isFalse);
+    output.onLoad(b, () => a.uri);
+    expect(output.androidAttachSurfaceAfterVideoParameters, isFalse);
+    output
+      ..onLoad(a, () => a.uri)
+      ..prepare(media: b, pausedVideo: false, hasTexture: true);
+    expect(output.androidAttachSurfaceAfterVideoParameters, isTrue);
+    output.onLoad(b, () => b.uri);
+    expect(output.androidAttachSurfaceAfterVideoParameters, isFalse);
+  });
+
+  test('DEV events are opt-in and only contain diagnostic fields', () {
+    final lines = <String?>[];
+    final original = debugPrint;
+    addTearDown(() => debugPrint = original);
+    debugPrint = (message, {wrapWidth}) => lines.add(message);
+    VodTrace.log(12, VodEvent.openError, track: VodTrack.audio);
+    VodTrace.log(13, VodEvent.output, width: 853, height: 480);
+    expect(
+      lines,
+      const bool.fromEnvironment('pili.dev')
+          ? [
+              'PiliVod source=12 event=openError track=audio',
+              'PiliVod source=13 event=output size=853x480',
+            ]
+          : isEmpty,
+    );
+  });
+}

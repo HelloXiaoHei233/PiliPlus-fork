@@ -22,6 +22,7 @@ class NetworkSource extends DataSource {
 class FileSource extends DataSource {
   final String dir;
   final bool isMp4;
+  final bool audioOnly;
 
   static FileSource fromEntry(BiliDownloadEntryInfo entry) {
     final dir = entry.entryDirPath;
@@ -38,6 +39,7 @@ class FileSource extends DataSource {
     return ._(
       dir: dir,
       isMp4: isMp4,
+      audioOnly: entry.audioOnly,
       videoSource: videoSource,
       audioSource: audioSource,
     );
@@ -46,6 +48,7 @@ class FileSource extends DataSource {
   FileSource._({
     required this.dir,
     required this.isMp4,
+    required this.audioOnly,
     required super.videoSource,
     required super.audioSource,
   });

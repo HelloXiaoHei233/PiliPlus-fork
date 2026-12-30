@@ -857,6 +857,21 @@ class MediaBuffer {
 
   bool contains(int position) => bufferedEnd(position) >= position;
 
+  /// A completed range may have been evicted before the player consumed it.
+  /// Don't keep prefetching past such a hole while the downstream is full.
+  ({int gap, bool demand, bool overrun}) window(
+    int cursor, {
+    required int readerEnd,
+    required int scheduledThrough,
+  }) {
+    final gap = bufferedEnd(cursor) + 1;
+    return (
+      gap: gap,
+      demand: gap == cursor && cursor <= readerEnd,
+      overrun: gap <= scheduledThrough,
+    );
+  }
+
   /// 丢弃 [before] 之前的整块数据
   void prune(int before) {
     final keys = _chunks.keys.takeWhile((key) {

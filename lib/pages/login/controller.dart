@@ -13,6 +13,7 @@ import 'package:PiliPlus/models/login/model.dart';
 import 'package:PiliPlus/pages/login/geetest/geetest_webview_dialog.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/accounts/account.dart';
+import 'package:PiliPlus/utils/login_utils.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
 import 'package:PiliPlus/utils/theme_utils.dart';
 import 'package:dio/dio.dart';
@@ -261,33 +262,25 @@ class LoginPageController extends GetxController
       return;
     }
     try {
+      final cookie = validateCookie(cookieTextController.text);
       final result = await Request().get(
         "/x/member/web/account",
         options: Options(
           headers: {
-            "cookie": validateCookie(cookieTextController.text),
+            "cookie": cookie,
           },
-          extra: {'account': AnonymousAccount()},
+          extra: {'account': AnonymousAccount(), 'saveCookies': false},
         ),
       );
       if (result.data['code'] == 0) {
-        try {
-          await LoginAccount(
-            cookieJar: BiliCookieJar.fromJson(
-              Map.fromEntries(
-                cookieTextController.text.split(';').map((item) {
-                  final list = item.split('=');
-                  return MapEntry(list.first, list.skip(1).join());
-                }),
-              ),
-            ),
-          ).onChange();
-          if (!Accounts.main.isLogin) await switchAccountDialog(Get.context!);
-          SmartDialog.showToast('登录成功');
-          Get.back();
-        } catch (e) {
-          SmartDialog.showToast("登录失败: $e");
+        // Persist exactly the validated input, including '=' in cookie values.
+        final values = <String, String>{};
+        for (final item in cookie.split(';')) {
+          if (item.trim().isEmpty) continue;
+          final parsed = Cookie.fromSetCookieValue(item.trim());
+          values[parsed.name] = parsed.value;
         }
+        await _saveCookieAccount(values);
       } else {
         SmartDialog.showToast("哔哩哔哩登录已失效，请重新登录");
       }
@@ -296,18 +289,23 @@ class LoginPageController extends GetxController
     }
   }
 
-  /// 风控 WebView 验证完成后，用 passport 域拿到的 cookie 直接建立账号。
+  static Future<void> _storeLogin(LoginAccount login) async {
+    await Accounts.saveLogin(login);
+    if (login.isStored && identical(Accounts.main, login)) {
+      await LoginUtils.setWebCookie(login);
+    }
+  }
+
+  /// 手动 Cookie 和风控验证换回的 Cookie 使用相同的账号替换规则。
   Future<void> _saveCookieAccount(Map<String, String> cookies) async {
     try {
       SmartDialog.showToast('正在保存身份信息');
-      await LoginAccount(
-        cookieJar: BiliCookieJar.fromJson(cookies),
-      ).onChange();
+      await _storeLogin(LoginAccount(cookieJar: BiliCookieJar.fromJson(cookies)));
       if (!Accounts.main.isLogin) await switchAccountDialog(Get.context!);
       SmartDialog.showToast('登录成功');
       Get.back();
-    } catch (e) {
-      SmartDialog.showToast('登录失败: $e');
+    } catch (_) {
+      SmartDialog.showToast('登录失败，请检查登录信息');
     }
   }
 
@@ -964,12 +962,7 @@ class LoginPageController extends GetxController
       accessKey: tokenInfo['access_token'],
       refresh: tokenInfo['refresh_token'],
     );
-    await Future.wait([?account.onChange(), AnonymousAccount().delete()]);
-    for (int i = 0; i < AccountType.values.length; i++) {
-      if (Accounts.accountMode[i].mid == account.mid) {
-        Accounts.accountMode[i] = account;
-      }
-    }
+    await Future.wait([_storeLogin(account), AnonymousAccount().delete()]);
     if (Accounts.main.isLogin) {
       SmartDialog.showToast('登录成功');
     } else {

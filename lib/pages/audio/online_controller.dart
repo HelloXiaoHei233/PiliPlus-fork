@@ -200,7 +200,9 @@ class OnlineAudioController extends GetxController
       final urls = info.playUrl.durl.firstOrNull?.playUrls
           .where(MultiThreadProxy.usableAudio)
           .toList();
-      if (urls != null && urls.isNotEmpty) return VideoUtils.getCdnUrl(urls);
+      if (urls != null && urls.isNotEmpty) {
+        return VideoUtils.getCdnUrl(urls, isAudio: true);
+      }
     }
     return null;
   }

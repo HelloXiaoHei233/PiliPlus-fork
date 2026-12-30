@@ -67,6 +67,7 @@ void main() {
     final first = timeline.beginOpen(Duration.zero, 0);
     var ms = 482000;
     final source = timeline.beginOpen(const Duration(seconds: 482), ms);
+    expect(timeline.suppressOpenReset, isTrue);
     final target = timeline.pending!;
     final cursor = SbScanCursor(() => ms, 900)..commit(target);
     timeline.observe(first, 482050);
@@ -88,11 +89,22 @@ void main() {
     ms = 482100;
     timeline.observe(source, ms);
     expect(cursor.seconds, 482.1);
+    expect(timeline.suppressOpenReset, isFalse);
     expect(timeline.pending, isNull);
     expect(
       timeline.resumeAt(const Duration(seconds: 488)),
       const Duration(seconds: 488),
     );
+  });
+
+  test('a deliberate zero seek supersedes a nonzero recovery target', () {
+    final timeline = SbSeekTimeline();
+    final source = timeline.beginOpen(const Duration(seconds: 639), 639000);
+    timeline.startingPlayerOpen(source);
+    expect(timeline.suppressOpenReset, isTrue);
+    timeline.commit(timeline.request(), Duration.zero, 639000);
+    expect(timeline.suppressOpenReset, isFalse);
+    expect(timeline.resumeAt(const Duration(seconds: 639)), Duration.zero);
   });
 
   test(

@@ -49,6 +49,7 @@ import 'package:PiliPlus/pages/video/widgets/intro_layout.dart';
 import 'package:PiliPlus/pages/video/widgets/player_focus.dart';
 import 'package:PiliPlus/pages/video/widgets/player_menu_layout.dart';
 import 'package:PiliPlus/pages/video/widgets/player_overlay_layout.dart';
+import 'package:PiliPlus/pages/video/widgets/startup_retry.dart';
 import 'package:PiliPlus/pages/video/widgets/video_cover_layout.dart';
 import 'package:PiliPlus/pages/video/widgets/video_header.dart';
 import 'package:PiliPlus/pages/video/widgets/video_layout.dart';
@@ -56,6 +57,7 @@ import 'package:PiliPlus/pages/video/widgets/video_layout_builder.dart';
 import 'package:PiliPlus/pages/video/widgets/video_layout_constraints.dart';
 import 'package:PiliPlus/pages/video/widgets/video_layout_v.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
+import 'package:PiliPlus/plugin/pl_player/models/data_status.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/fullscreen.dart';
@@ -192,7 +194,8 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   }
 
   void positionListener(Duration position) {
-    if (plPlayerController?.sourceOwner?.tag == heroTag &&
+    if (videoDetailController.sources.failedStart.value == null &&
+        plPlayerController?.sourceOwner?.tag == heroTag &&
         PlPlayerController.playOwner?.tag == heroTag) {
       videoDetailController.playedTime = position;
     }
@@ -221,6 +224,9 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   }
 
   Future<void>? playCallBack() {
+    if (videoDetailController.sources.failedStart.value != null) {
+      return _retryStartup();
+    }
     if (!isShowing) {
       plPlayerController
         ?..addStatusLister(playerListener)
@@ -302,13 +308,29 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
     }
   }
 
-  // 继续播放或重新播放
-  void continuePlay() {
-    plPlayerController!.play();
+  PlPlayerController _bindPlayer() {
+    videoDetailController.autoPlay = true;
+    final player = videoDetailController.plPlayerController
+      ..addStatusLister(playerListener)
+      ..addPositionListener(positionListener);
+    plPlayerController = player;
+    return player;
+  }
+
+  Future<void>? _retryStartup() {
+    if (!videoDetailController.sources.canRetry ||
+        PlPlayerController.playOwner?.tag != heroTag) {
+      return null;
+    }
+    _bindPlayer();
+    return videoDetailController.retryStartup();
   }
 
   /// 未开启自动播放时触发播放
   Future<void>? handlePlay() {
+    if (videoDetailController.sources.failedStart.value != null) {
+      return _retryStartup();
+    }
     if (!videoDetailController.isFileSource) {
       if (videoDetailController.isQuerying) {
         if (kDebugMode) debugPrint('handlePlay: querying');
@@ -323,13 +345,8 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
         return null;
       }
     }
-    final plPlayerController = this.plPlayerController =
-        videoDetailController.plPlayerController;
-    videoDetailController.autoPlay = true;
-    plPlayerController
-      ..addStatusLister(playerListener)
-      ..addPositionListener(positionListener);
-    if (plPlayerController.preInitPlayer) {
+    final plPlayerController = _bindPlayer();
+    if (plPlayerController.preInitPlayer && !plPlayerController.dataStatus.error) {
       if (plPlayerController.autoEnterFullScreen) {
         plPlayerController.triggerFullScreen();
       }
@@ -387,7 +404,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   // 离开当前页面时
   void didPushNext() {
     super.didPushNext();
-    videoDetailController.sources.cover();
+    videoDetailController.coverPage(plPlayerController);
 
     removeObserverMobile(this);
 
@@ -397,15 +414,8 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
 
     introController.cancelTimer();
 
-    final loadingFirstUrl =
-        !videoDetailController.isFileSource && videoDetailController.videoUrl == null;
-    final pendingPlay = loadingFirstUrl || plPlayerController?.pendingAutoPlay == true;
     videoDetailController
-      ..videoState.value = false
       ..cancelBlockListener()
-      ..playerStatus = videoDetailController.autoPlay && pendingPlay
-          ? PlayerStatus.playing
-          : plPlayerController?.playerStatus
       ..brightness = plPlayerController?.brightness.value;
     if (plPlayerController != null) {
       videoDetailController.makeHeartBeat();
@@ -517,6 +527,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   List<Widget> _headerSliverBuilder(bool isPipMode, bool isFullScreen) {
     return [
       VideoHeader(
+        cid: videoDetailController.cid.value,
         padding: padding,
         ratio: videoDetailController.ratio,
         isVertical:
@@ -582,10 +593,14 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
     _overlayContext = context;
     final IconData icon;
     final String playStat;
-    if (videoDetailController.playedTime == null) {
+    if (videoDetailController.sources.failedStart.value != null) {
+      icon = Icons.refresh;
+      playStat = '重试';
+    } else if (videoDetailController.playedTime == null) {
       icon = Icons.play_arrow_rounded;
       playStat = '立即';
-    } else if (plPlayerController!.isCompleted) {
+    } else if (plPlayerController?.videoPlayerController != null &&
+        plPlayerController!.isCompleted) {
       icon = CustomIcons.replay_rounded;
       playStat = '重新';
     } else {
@@ -639,7 +654,8 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
         ],
       ),
       content: playBtn,
-      action: videoDetailController.playedTime == null
+      action: videoDetailController.playedTime == null ||
+              !videoDetailController.videoState.value
           ? _moreBtn(colorScheme.onSurface)
           : SizedBox(
               width: 42,
@@ -662,6 +678,10 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   }
 
   void _overlayPlay() {
+    if (videoDetailController.sources.failedStart.value != null) {
+      _retryStartup();
+      return;
+    }
     if (!videoDetailController.isFileSource) {
       if (videoDetailController.isQuerying) {
         if (kDebugMode) {
@@ -1013,6 +1033,10 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
   }
 
   bool _canPlay() {
+    if (videoDetailController.sources.failedStart.value != null) {
+      _retryStartup();
+      return false;
+    }
     if (videoDetailController.autoPlay) return true;
     handlePlay();
     return false;
@@ -1175,7 +1199,54 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
     );
   }
 
+  Widget _manualToolbar() => Row(
+    children: [
+      SizedBox(
+        width: 42,
+        height: 34,
+        child: IconButton(
+          tooltip: '返回',
+          icon: const Icon(
+            FontAwesomeIcons.arrowLeft,
+            size: 15,
+            color: Colors.white,
+            shadows: _kIconShaows,
+          ),
+          onPressed: Get.back,
+        ),
+      ),
+      SizedBox(
+        width: 42,
+        height: 34,
+        child: IconButton(
+          tooltip: '返回主页',
+          icon: const Icon(
+            FontAwesomeIcons.house,
+            size: 15,
+            color: Colors.white,
+            shadows: _kIconShaows,
+          ),
+          onPressed: videoDetailController.plPlayerController.onCloseAll,
+        ),
+      ),
+      const Spacer(),
+      _moreBtn(Colors.white, shadows: _kIconShaows),
+    ],
+  );
+
   Widget _buildManualPlay() {
+    if (videoDetailController.sources.failedStart.value != null) {
+      final hasPlayer = videoDetailController.videoState.value &&
+          videoDetailController.autoPlay &&
+          plPlayerController?.videoController != null;
+      return Positioned.fill(
+        child: VideoStartupRetry(
+          loading: videoDetailController.isQuerying,
+          onRetry: _retryStartup,
+          toolbar: hasPlayer ? null : _manualToolbar(),
+        ),
+      );
+    }
     if (!videoDetailController.autoPlay) {
       return VideoCoverLayout(
         cover: Obx(
@@ -1188,40 +1259,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
           ),
         ),
         playIcon: const PlayIcon(),
-        toolbar: Row(
-          children: [
-            SizedBox(
-              width: 42,
-              height: 34,
-              child: IconButton(
-                tooltip: '返回',
-                icon: const Icon(
-                  FontAwesomeIcons.arrowLeft,
-                  size: 15,
-                  color: Colors.white,
-                  shadows: _kIconShaows,
-                ),
-                onPressed: Get.back,
-              ),
-            ),
-            SizedBox(
-              width: 42,
-              height: 34,
-              child: IconButton(
-                tooltip: '返回主页',
-                icon: const Icon(
-                  FontAwesomeIcons.house,
-                  size: 15,
-                  color: Colors.white,
-                  shadows: _kIconShaows,
-                ),
-                onPressed: videoDetailController.plPlayerController.onCloseAll,
-              ),
-            ),
-            const Spacer(),
-            _moreBtn(Colors.white, shadows: _kIconShaows),
-          ],
-        ),
+        toolbar: _manualToolbar(),
         onPlay: handlePlay,
       );
     }

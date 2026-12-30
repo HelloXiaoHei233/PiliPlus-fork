@@ -129,7 +129,9 @@ class MineController extends GetxController with AccountMixin {
   bool get isLogin => accountService.isLogin.value;
 
   Future<void> queryUserInfo() async {
+    final account = Accounts.main;
     final res = await UserHttp.userInfo();
+    if (!identical(Accounts.main, account)) return;
     if (res case Success(:final response)) {
       if (response.isLogin == true) {
         userInfo.value = response;

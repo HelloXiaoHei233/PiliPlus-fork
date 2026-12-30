@@ -544,6 +544,8 @@ abstract final class LoginHttp {
       Api.webExchangeCookie,
       data: data,
       options: Options(
+        // Only the validated login account may receive these session cookies.
+        extra: {'saveCookies': false},
         contentType: Headers.formUrlEncodedContentType,
         responseType: ResponseType.plain,
         headers: {"Referer": "https://passport.bilibili.com/"},

@@ -237,6 +237,7 @@ class AccountManager extends Interceptor {
     final path = options.path;
     final account = options.extra['account'] as Account;
     if (account is NoAccount ||
+        options.extra['saveCookies'] == false ||
         path.startsWith(HttpString.appBaseUrl) ||
         _skipCookie(path)) {
       return null;

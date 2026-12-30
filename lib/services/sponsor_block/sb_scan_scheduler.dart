@@ -85,6 +85,13 @@ class SbSeekTimeline {
   bool current(int source) => source == _source;
   bool get beforeOpen => _beforeOpen;
 
+  // Native stop(open: true) emits temporary zero position/duration samples.
+  // A real seek to the beginning supersedes this target and must remain visible.
+  bool get suppressOpenReset {
+    final target = pending;
+    return target != null && target.opening && target.position > Duration.zero;
+  }
+
   Duration resumeAt(Duration actual) {
     final t = pending;
     if (t == null) return actual;

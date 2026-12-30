@@ -10,6 +10,7 @@ import 'package:PiliPlus/pages/audio/offline_controller.dart';
 import 'package:PiliPlus/pages/audio/online_controller.dart'
     show OnlineAudioController;
 import 'package:PiliPlus/pages/video/controller.dart' show VideoSourceRequests;
+import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/services/multi_thread/cdn_resolver.dart';
 import 'package:PiliPlus/services/multi_thread/range_downloader.dart';
 import 'package:PiliPlus/services/multi_thread_proxy.dart';
@@ -153,6 +154,33 @@ void main() {
   }
 
   test(
+    '96 MiB: pause beyond an evicted hole, refill on demand even at EOF',
+    () {
+      const mib = 1024 * 1024;
+      const limit = 96 * mib;
+      const end = 180 * mib - 1;
+      final cache = MediaBuffer();
+      // Share a payload: exercise the actual byte limit without a 180 MiB fixture.
+      final chunk = Uint8List(mib);
+      for (var i = 0; i < 100; i++) {
+        cache
+          ..add(i * mib, chunk)
+          ..trim(32 * mib, limit);
+      }
+      expect(cache.bytes, limit);
+      final held = cache.window(32 * mib, readerEnd: end, scheduledThrough: 100 * mib - 1);
+      expect(held, (gap: limit, demand: false, overrun: true));
+      cache.prune(66 * mib);
+      final missing = cache.window(limit, readerEnd: end, scheduledThrough: end);
+      expect(missing, (gap: limit, demand: true, overrun: true));
+      expect(cache.window(limit, readerEnd: -1, scheduledThrough: end).demand, isFalse);
+      cache.add(missing.gap, chunk);
+      expect(cache.read(limit, 1), [0]);
+      expect(cache.window(limit, readerEnd: end, scheduledThrough: limit + mib - 1).overrun, isFalse);
+    },
+  );
+
+  test(
     'zero prefetch still serves the requested gap and no next range',
     () async {
       final local = MultiThreadProxy.wrap(url, audio(), isAudio: true);
@@ -169,13 +197,17 @@ void main() {
   test('playback fills only holes around sidecar bytes', () async {
     final local = MultiThreadProxy.wrap(url, audio(), isAudio: true);
     final tap = MultiThreadProxy.openAudioTap(local)!;
+    final delivery = MultiThreadProxy.delivery(local)!;
     await tap.readBytes(block + 1000, block + 1999, CancelToken());
+    expect(delivery.bytes, 0);
     requests.clear();
     await read(local, block, block + 2999);
     expect(requests, [(block, block + 999), (block + 2000, block + 2999)]);
     requests.clear();
     await read(local, block, block + 2999);
     expect(requests, isEmpty);
+    expect(delivery.bytes, 6000);
+    expect(delivery.failures, 0);
   });
 
   test('the sliding window skips a whole sidecar-filled audio range', () async {
@@ -343,6 +375,25 @@ void main() {
     VideoUtils.cdnService = CDNService.cos;
     addTearDown(() => VideoUtils.cdnService = CDNService.baseUrl);
     const original = 'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/audio';
+    final durl = listen.PlayInfo(
+      playUrl: listen.PlayURL(
+        durl: [listen.ResponseUrl(url: original, backupUrl: [url])],
+      ),
+    );
+    final dash = listen.PlayInfo(
+      playDash: listen.PlayDASH(
+        audio: [listen.DashItem(id: 30280, baseUrl: original, backupUrl: [url])],
+      ),
+    );
+    addTearDown(() => VideoUtils.disableAudioCDN = true);
+    for (final disabled in [false, true]) {
+      VideoUtils.disableAudioCDN = disabled;
+      final expected = disabled
+          ? original
+          : Uri.parse(original).replace(host: CDNService.cos.host).toString();
+      expect(select(durl), expected);
+      expect(select(dash), expected);
+    }
     expect(
       select(
         listen.PlayInfo(
@@ -419,6 +470,8 @@ void main() {
         tid: 0,
       ),
     )..entryDirPath = title;
+    expect(FileSource.fromEntry(entry('only', true)).audioOnly, isTrue);
+    expect(FileSource.fromEntry(entry('both', false)).audioOnly, isFalse);
     final player = _DelayedPlayer();
     final probe = _OfflineProbe()
       ..player = player
