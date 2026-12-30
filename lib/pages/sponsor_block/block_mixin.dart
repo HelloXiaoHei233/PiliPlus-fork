@@ -1291,6 +1291,17 @@ mixin BlockMixin on GetxController {
     _playback.cancel();
   }
 
+  // A failed open is not a page reset. Keep markers, edits and the user's
+  // manual pause; a later manifest will attach a fresh audio binding.
+  void detachFailedPlayback() {
+    cancelBlockListener();
+    _binding++;
+    _sbResolvedAudioUrl = null;
+    _sbAudioItem = null;
+    sbHasAudioStream.value = false;
+    if (_sbBvid != null) SbAiEngine.instance.pauseForVideo(_sbOwner);
+  }
+
   void resetBlock() {
     _databaseOnly.value = Pref.sbDatabaseOnly;
     _dataSubscription?.cancel();

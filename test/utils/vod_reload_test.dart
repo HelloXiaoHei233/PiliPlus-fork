@@ -2,10 +2,13 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:PiliPlus/http/init.dart';
+import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
+import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/utils/storage.dart';
+import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:get/get.dart' show RxBool, RxInt;
@@ -185,6 +188,53 @@ void main() {
     await page.plPlayerController.opened.future;
     expect(page.plPlayerController.autoplay.single, isFalse);
     expect(page.playedTime, Duration.zero);
+  });
+
+  test('terminal failure releases only its own tracks, not a newer open', () async {
+    const target = Duration(seconds: 74);
+    await page.reloadPlayback(target, true);
+    final stale = page.plPlayerController.failures.single;
+    await GStorage.setting.put(SettingBoxKey.enableMultiThread, true);
+    addTearDown(() => GStorage.setting.delete(SettingBoxKey.enableMultiThread));
+    await MultiThreadProxy.start();
+    addTearDown(MultiThreadProxy.stop);
+    const url = 'http://127.0.0.1:1/media';
+    AudioItem item() => AudioItem.fromJson({'id': 30280, 'baseUrl': url});
+    final video = MultiThreadProxy.wrap(url, item());
+    final audio = MultiThreadProxy.wrap(url, item(), isAudio: true);
+    final other = MultiThreadProxy.wrap(url, item(), isAudio: true);
+    page
+      ..videoUrl = video
+      ..audioUrl = audio;
+    await page.attachSbAudioStream(
+      bvid: page.bvid,
+      cid: page.cid.value,
+      audioItem: item(),
+      resolvedAudioUrl: audio,
+    );
+    page.sources.replace();
+    await page.playerInit(autoplay: true);
+    stale(Duration.zero);
+    expect(page.sbHasAudioStream.value, isTrue);
+    expect(MultiThreadProxy.status(video), isNotNull);
+    expect(MultiThreadProxy.usableAudio(audio), isTrue);
+    page.plPlayerController.failures.last(target);
+    expect(page.sources.failedStart.value, target);
+    expect(page.sbHasAudioStream.value, isFalse);
+    expect(MultiThreadProxy.invalidated(video), isTrue);
+    expect(MultiThreadProxy.usableAudio(audio), isFalse);
+    expect(MultiThreadProxy.usableAudio(other), isTrue);
+    const custom = 'https://example.invalid/manual';
+    await page.playEditedUrl(custom, audio);
+    expect(page.videoUrl, custom);
+    expect(page.audioUrl, isNot(audio));
+    expect(MultiThreadProxy.usableAudio(page.audioUrl), isTrue);
+    expect(MultiThreadProxy.usableAudio(other), isTrue);
+    expect(page.playedTime, target);
+    page.plPlayerController.failures.last(target);
+    await page.retryStartup();
+    expect(page.sources.failedStart.value, isNull);
+    expect(page.playedTime, target);
   });
 
   test(

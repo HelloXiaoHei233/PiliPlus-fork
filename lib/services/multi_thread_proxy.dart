@@ -82,7 +82,7 @@ abstract final class MultiThreadProxy {
     _trackFor(url)?.dispose();
   }
 
-  static _Track? _trackFor(String? url) {
+  static _Track? _trackFor(String? url, {bool includeReleased = false}) {
     final server = _server;
     if (server == null || url == null) return null;
     final uri = Uri.tryParse(url);
@@ -93,7 +93,7 @@ abstract final class MultiThreadProxy {
       return null;
     }
     final track = _entries[uri.pathSegments.single];
-    return track == null || track.disposed ? null : track;
+    return track == null || (!includeReleased && track.disposed) ? null : track;
   }
 
   static TrackStatus? status(String? url) => _trackFor(url)?.status;
@@ -169,6 +169,39 @@ abstract final class MultiThreadProxy {
       cancelAll(keepAudio: previousAudioUrl);
     }
     if (parallel) _semaphore.limit = count;
+    return _register(
+      server, url, item,
+      isAudio: isAudio,
+      concurrency: count,
+      serial: !parallel,
+      originalsOnly: originalsOnly,
+      overseas: overseas,
+    );
+  }
+
+  // An explicit single-track edit must not send the *other* track's retired
+  // token back to mpv. Issue a fresh token without cancelling unrelated tracks.
+  static String reissueForEdit(String url) {
+    final track = _trackFor(url, includeReleased: true);
+    if (track == null || !track.disposed) return url;
+    return _register(
+      _server!, track.selected, track.item,
+      isAudio: track.isAudio,
+      concurrency: track.concurrency,
+      serial: track.serial,
+      originalsOnly: track.resolver.originalsOnly,
+      overseas: track.resolver.overseas,
+    );
+  }
+
+  static String _register(
+    HttpServer server, String url, BaseItem item, {
+    required bool isAudio,
+    required int concurrency,
+    required bool serial,
+    required bool originalsOnly,
+    required bool overseas,
+  }) {
     final resolver = CdnResolver(
       selected: url,
       originalsOnly: originalsOnly,
@@ -179,7 +212,7 @@ abstract final class MultiThreadProxy {
     final token = base64Url.encode(
       List.generate(16, (_) => _random.nextInt(256)),
     );
-    _entries[token] = _Track(item, resolver, isAudio, count, !parallel, url)
+    _entries[token] = _Track(item, resolver, isAudio, concurrency, serial, url)
       ..preload();
     while (_entries.length > _maxEntries) {
       final key = _entries.keys.firstWhere(

@@ -2022,6 +2022,14 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
           key: _videoKey,
           child: Obx(
             () {
+              // Retire only the failed texture. The gesture layer and the
+              // fullscreen back/quality controls must remain interactive.
+              final page = widget.videoDetailController;
+              if (page?.sources.failedStart.value != null ||
+                  (Platform.isAndroid && page?.isFileSource == false &&
+                      plPlayerController.dataStatus.loading)) {
+                return const SizedBox.shrink();
+              }
               final videoFit = plPlayerController.videoFit.value;
               return Transform.flip(
                 flipX: plPlayerController.flipX.value,

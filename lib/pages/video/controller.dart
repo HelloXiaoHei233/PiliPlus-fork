@@ -945,10 +945,11 @@ class VideoDetailController extends GetxController
     seek ??= getFirstSegment();
     sources.failedStart.value = null;
     cancelBlockListener();
+    final media = isFileSource
+        ? FileSource.fromEntry(entry)
+        : NetworkSource(videoSource: videoUrl!, audioSource: audioUrl);
     await plPlayerController.setDataSource(
-      isFileSource
-          ? FileSource.fromEntry(entry)
-          : NetworkSource(videoSource: videoUrl!, audioSource: audioUrl),
+      media,
       seekTo: seek,
       duration: data.timeLength == null
           ? null
@@ -965,6 +966,17 @@ class VideoDetailController extends GetxController
         if (!current()) return;
         if (!sources.showing) playerStatus = .paused;
         playedTime = position;
+        // A terminal failure waits for a fresh manifest. Pausing mpv alone
+        // leaves both the prefetcher and shared analysis reader running.
+        MultiThreadProxy.release(media.videoSource);
+        final scan = sbStatus;
+        if (scan.forceRescan && scan.running) {
+          // A user-requested full rescan still owns the audio track.
+          cancelBlockListener();
+        } else {
+          detachFailedPlayback();
+          MultiThreadProxy.release(media.audioSource);
+        }
         sources.failedStart.value = position;
       },
       // Do not recursively renew a newly returned, already-expired manifest.
@@ -995,7 +1007,7 @@ class VideoDetailController extends GetxController
       rotate: _rotate,
     );
 
-    if (!current()) return;
+    if (!current() || sources.failedStart.value != null) return;
 
     if (plPlayerController.enableBlock) {
       initSkip();
@@ -1853,6 +1865,20 @@ class VideoDetailController extends GetxController
     }
   }
 
+  Future<void>? playEditedUrl(String video, String audio) {
+    if (!_canPresent || video.isEmpty) return null;
+    if (sources.failedStart.value case final position?) {
+      defaultST = null;
+      playedTime = position;
+      if (video == videoUrl) video = MultiThreadProxy.reissueForEdit(video);
+      if (audio == audioUrl) audio = MultiThreadProxy.reissueForEdit(audio);
+    }
+    sources.replace();
+    videoUrl = video;
+    audioUrl = audio;
+    return playerInit();
+  }
+
   void editPlayUrl() {
     String videoUrl = this.videoUrl ?? '';
     String audioUrl = this.audioUrl ?? '';
@@ -1896,15 +1922,7 @@ class VideoDetailController extends GetxController
           TextButton(
             onPressed: () {
               Get.back();
-              if (!_canPresent || videoUrl.isEmpty) return;
-              if (sources.failedStart.value case final position?) {
-                defaultST = null;
-                playedTime = position;
-              }
-              sources.replace();
-              this.videoUrl = videoUrl;
-              this.audioUrl = audioUrl;
-              playerInit();
+              playEditedUrl(videoUrl, audioUrl);
             },
             child: const Text('确定'),
           ),

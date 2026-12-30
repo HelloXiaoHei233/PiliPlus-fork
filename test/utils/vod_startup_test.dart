@@ -446,7 +446,7 @@ void main() {
         for (final (paused, reuse, defer) in [
           (false, false, false), // cold start
           (true, true, true), // paused quality change or return
-          (false, true, false), // autoplay, live, retry or audio
+          (false, true, false), // no known resize
           (true, false, false), // no previous texture
         ]) {
           output
@@ -457,6 +457,38 @@ void main() {
       }
     },
   );
+
+  test('a playing Android VOD waits for resize in both directions, including retry', () {
+    final output = PlaybackOutput(hwdec: 'mediacodec,auto-safe');
+    const hd = Rect.fromLTWH(0, 0, 1280, 720);
+    const full = Rect.fromLTWH(0, 0, 1920, 1080);
+    const portrait = Rect.fromLTWH(0, 0, 720, 1280);
+    for (final (previous, width, height, defer) in [
+      (full, 1280, 720, true),
+      (full, 1280, 720, true), // retry before the first resize landed
+      (hd, 1920, 1080, true),
+      (portrait, 1080, 1920, true),
+      (hd, 1280, 720, false),
+      (hd, null, 720, false),
+      (hd, 1, 1, false), // placeholder metadata
+      (hd, 1920, 0, false),
+      (Rect.zero, 1280, 720, false),
+      (null, 1280, 720, false), // cold, live or audio
+    ]) {
+      final media = Media('edl://$width-$height');
+      output
+        ..prepare(
+          media: media,
+          pausedVideo: false,
+          hasTexture: previous?.isEmpty == false,
+          previous: previous,
+          width: width,
+          height: height,
+        )
+        ..onLoad(media, () => media.uri);
+      expect(output.androidAttachSurfaceAfterVideoParameters, defer);
+    }
+  });
 
   test('an overlapping open cannot alter an in-flight surface decision', () {
     final output = PlaybackOutput(hwdec: null);

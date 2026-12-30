@@ -1168,6 +1168,25 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   late final buffer = Pref.initBuffer(_playbackSpeed.value);
   late final liveBuffer = Pref.initLiveBuffer();
 
+  void _prepareOutput(Media media) {
+    final source = dataSource;
+    final video = Platform.isAndroid &&
+        !isLive &&
+        !onlyPlayAudio.value &&
+        !(source is FileSource && source.audioOnly);
+    final previous = video ? _videoController?.rect.value : null;
+    _output.prepare(
+      media: media,
+      pausedVideo: !_autoPlay,
+      hasTexture: previous?.isEmpty == false,
+      // Cache metadata may only have a 1x1 placeholder. Keep the existing
+      // paused-frame policy for local files, not the network resize heuristic.
+      previous: source is NetworkSource ? previous : null,
+      width: width,
+      height: height,
+    );
+  }
+
   // 配置播放器
   Future<void> _createVideoController(
     DataSource dataSource,
@@ -1224,15 +1243,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       start: seekTo,
       extras: extras.isEmpty ? null : extras,
     );
-    _output.prepare(
-      media: media,
-      pausedVideo: Platform.isAndroid &&
-          !isLive &&
-          !_autoPlay &&
-          !onlyPlayAudio.value &&
-          !(dataSource is FileSource && dataSource.audioOnly),
-      hasTexture: _videoController?.rect.value?.isEmpty == false,
-    );
+    _prepareOutput(media);
     if (VodTrace.enabled && _networkVideo) {
       VodTrace.log(
         source,
@@ -1295,7 +1306,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _reopening = source;
     _beginObservation(source, automatic: automatic);
     _watchStartup(source, start, retry: automatic);
-    _output.prepare(media: media, pausedVideo: false, hasTexture: false);
+    _prepareOutput(media);
     VodTrace.log(source, VodEvent.retry);
     try {
       _timeline.startingPlayerOpen(source);
