@@ -48,6 +48,32 @@ abstract final class Accounts {
     );
   }
 
+  /// Replace credentials, not the user's choice of account for each role.
+  /// Temporary anonymous history only changes the live slot, not the saved role.
+  static Future<void> saveLogin(LoginAccount login) async {
+    final mid = login.mid;
+    if (mid <= 0) throw const FormatException('无效的用户 ID');
+    final previous = account.get(mid.toString());
+    if (previous != null) login.type.addAll(previous.type);
+    for (final role in AccountType.values) {
+      final active = get(role);
+      if (active is! LoginAccount) continue;
+      if (active.mid == mid) {
+        login.type.add(role);
+      } else {
+        login.type.remove(role);
+      }
+    }
+    await login.onChange();
+    if (!login.isStored) return;
+    for (final role in AccountType.values) {
+      final active = get(role);
+      if (active is LoginAccount && active.mid == mid) {
+        accountMode[role.index] = login;
+      }
+    }
+  }
+
   static Future<void> clear() async {
     await account.clear();
     for (int i = 0; i < AccountType.values.length; i++) {
@@ -58,13 +84,15 @@ abstract final class Accounts {
   }
 
   static Future<void> deleteAll(Set<Account> accounts) async {
+    // A delayed logout response can refer to a replaced instance of this UID.
+    final current = accounts.where((a) => a is! LoginAccount || a.isStored).toSet();
     final isLoginMain = Accounts.main.isLogin;
     for (int i = 0; i < AccountType.values.length; i++) {
-      if (accounts.contains(accountMode[i])) {
+      if (current.contains(accountMode[i])) {
         accountMode[i] = AnonymousAccount();
       }
     }
-    await Future.wait(accounts.map((i) => i.delete()));
+    await Future.wait(current.map((i) => i.delete()));
     if (isLoginMain && !Accounts.main.isLogin) {
       await LoginUtils.onLogoutMain();
     }

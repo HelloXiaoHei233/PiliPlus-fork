@@ -19,7 +19,7 @@ import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
 import 'package:dio_http2_adapter/dio_http2_adapter.dart';
-import 'package:flutter/foundation.dart' show kDebugMode, listEquals;
+import 'package:flutter/foundation.dart' show debugPrint, kDebugMode, listEquals;
 
 class Request {
   static final gzip = ZLibDecoder(gzip: true);
@@ -40,6 +40,10 @@ class Request {
     dio.interceptors.add(accountManager);
     Accounts.refresh();
     LoginUtils.setWebCookie();
+    // Account routing must be installed before any background refresh.
+    for (final account in Accounts.accountMode.whereType<LoginAccount>().toSet()) {
+      unawaited(account.refreshTokenIfNeeded());
+    }
 
     if (Accounts.main.isLogin) {
       final coin = Pref.userInfoCache?.money;
@@ -159,6 +163,10 @@ class Request {
     final connectionManager = _enableHttp2
         ? ConnectionManager(
             idleTimeout: const Duration(seconds: 15),
+            // 同时声明 http/1.1：只提供 http/1.1 的服务端（RFC 7301 严格实现）
+            // 会抛 DioH2NotSupportedException 并落到 fallbackAdapter，
+            // 否则 TLS 握手阶段就被 no_application_protocol 拒绝。
+            supportedProtocols: const ['h2', 'http/1.1'],
             onClientCreate: enableSystemProxy
                 ? (_, config) => config
                     ..proxy = Uri(
@@ -237,6 +245,13 @@ class Request {
           request: false,
           requestHeader: false,
           responseHeader: false,
+          logPrint: (message) {
+            final text = message.toString();
+            if (text.contains('access_key=') || text.contains('refresh_token=')) {
+              return;
+            }
+            debugPrint(text);
+          },
         ),
       );
     }

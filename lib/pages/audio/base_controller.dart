@@ -21,7 +21,8 @@ import 'package:media_kit/media_kit.dart';
 
 mixin BaseAudioController<T>
     on GetxController, TickerProvider, BlockConfigMixin, BlockMixin {
-  bool hasInit = false;
+  // Concurrent selections share initialization, not the first selection's URL.
+  late final Future<void> _ready = _initPlayerIfNeeded();
   @override
   Player? player;
   List<StreamSubscription>? subscriptions;
@@ -174,13 +175,43 @@ mixin BaseAudioController<T>
     );
   }
 
-  Future<void> onOpenMedia(String url, {bool grpc = true}) async {
-    await _initPlayerIfNeeded();
-    if (player == null) return;
-    _setMediaHeaderIfNeeded(grpc);
-    await player!.open(Media(url, start: start), play: false);
-    await onPlay();
-    start = null;
+  Object? _opening;
+  @override
+  bool get ownsSkipPlayer => _opening == null;
+  bool get hasPendingSelection => false;
+
+  Future<void> onOpenMedia(
+    String url, {
+    bool grpc = true,
+    bool Function()? current,
+    bool Function()? commitSelection,
+  }) async {
+    if (player == null) await _ready;
+    if (player == null || sbPageClosed || current?.call() == false) return;
+    // A pending URL lookup may still fail. Only another admitted open replaces
+    // this one. Do not publish a new playlist index before the player accepts it.
+    final opening = _opening = Object();
+    cancelBlockListener();
+    var committed = false;
+    try {
+      _setMediaHeaderIfNeeded(grpc);
+      final media = Media(
+        url,
+        start: isFileSource || commitSelection == null ? start : null,
+      );
+      await player!.open(media, play: false);
+      if (_opening != opening || player == null || sbPageClosed) return;
+      if (commitSelection?.call() == false) return;
+      start = null;
+      committed = true;
+      await onPlay();
+    } finally {
+      if (_opening == opening) {
+        _opening = null;
+        // A fast marker lookup can finish before player creation or track commit.
+        if (committed && blockListener == null) initSkip();
+      }
+    }
   }
 
   void updatePlaybackState({Duration? position, String? debugLabel}) {
@@ -195,8 +226,6 @@ mixin BaseAudioController<T>
   }
 
   Future<void> _initPlayerIfNeeded() async {
-    if (hasInit) return;
-    hasInit = true;
     assert(player == null, subscriptions = null);
     player = await Player.create(
       configuration: PlayerConfiguration(
@@ -216,7 +245,7 @@ mixin BaseAudioController<T>
     final stream = player!.stream;
     subscriptions = [
       stream.position.listen((position) {
-        if (isDragging) return;
+        if (isDragging || _opening != null || sbPageClosed) return;
         final seconds = position.inSeconds;
         if (seconds != this.position.value) {
           if (seconds == 0 && playerStatus.isPlaying) {
@@ -248,13 +277,13 @@ mixin BaseAudioController<T>
         }
       }),
       stream.completed.listen((completed) {
-        videoDetailController?.playedTime = player!.state.duration;
-        if (completed) {
+        if (completed && _opening == null && !sbPageClosed) {
+          videoDetailController?.playedTime = player!.state.duration;
           playerStatus = .completed;
           startStatusTimer();
           if (shutdownTimerService.isWaiting) {
             shutdownTimerService.handleWaiting();
-          } else {
+          } else if (!hasPendingSelection) {
             switch (playMode.value) {
               case .pause:
                 break;
@@ -321,6 +350,7 @@ mixin BaseAudioController<T>
     subscriptions?.forEach((e) => e.cancel());
     subscriptions?.clear();
     subscriptions = null;
+    cancelBlockListener();
     player?.dispose();
     player = null;
     animController.dispose();

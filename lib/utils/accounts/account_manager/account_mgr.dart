@@ -10,7 +10,6 @@ import 'package:PiliPlus/utils/accounts/api_type.dart';
 import 'package:PiliPlus/utils/app_sign.dart';
 import 'package:PiliPlus/utils/extension/string_ext.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
-import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show kDebugMode;
@@ -21,8 +20,6 @@ final _setCookieReg = RegExp('(?<=)(,)(?=[^;]+?=)');
 
 class AccountManager extends Interceptor {
   AccountManager();
-
-  static String blockServer = Pref.blockServer;
 
   static String getCookies(List<Cookie> cookies) {
     // Sort cookies by path (longer path first).
@@ -140,7 +137,7 @@ class AccountManager extends Interceptor {
       return handler.next(err);
     }
 
-    if (options.method != 'POST') toast(err);
+    if (options.method != 'POST' && options.path != Api.oauthInfo) toast(err);
 
     if (err.response case final res?) {
       if (_boundRequestAccount(options) case final account?) {
@@ -211,11 +208,13 @@ class AccountManager extends Interceptor {
         ),
       );
     }
+    if (account is LoginAccount && !account.isStored) return;
     await account.onChange();
   }
 
   static bool _skipCookie(String path) {
-    return path.startsWith(blockServer) ||
+    return path.contains('github.com') ||
+        path.contains('githubusercontent.com') ||
         path.contains('hdslb.com') ||
         path.contains('biliimg.com');
   }
@@ -238,6 +237,7 @@ class AccountManager extends Interceptor {
     final path = options.path;
     final account = options.extra['account'] as Account;
     if (account is NoAccount ||
+        options.extra['saveCookies'] == false ||
         path.startsWith(HttpString.appBaseUrl) ||
         _skipCookie(path)) {
       return null;

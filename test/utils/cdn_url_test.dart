@@ -69,6 +69,27 @@ void main() {
     );
   });
 
+  test('a signed Akamai original never becomes another mirror', () {
+    VideoUtils.cdnService = CDNService.ali;
+    expect(VideoUtils.getCdnUrl([akamai]), akamai);
+    expect(VideoUtils.getCdnUrl([akamai, cosov]),
+        Uri.parse(cosov).replace(host: CDNService.ali.host).toString());
+  });
+
+  test('explicit ports survive original selection but not host changes', () {
+    VideoUtils.cdnService = CDNService.cos;
+    VideoUtils.disableAudioCDN = true;
+    for (final scheme in ['http', 'https']) {
+      final original = '$scheme://upos-sz-mirrorali.bilivideo.com:4483/upgcxcode/a';
+      expect(VideoUtils.getCdnUrl([mcdn, original], isAudio: true), original);
+      for (final tail in ['', '?os=mcdn']) {
+        final url = Uri.parse(VideoUtils.getCdnUrl(['$original$tail']));
+        expect(url.host, CDNService.cos.host);
+        expect(url.port, scheme == 'https' ? 443 : 80);
+      }
+    }
+  });
+
   test('Akamai hostname must match exactly', () {
     const lookalike =
         'https://upos-hz-mirrorakam.akamaized.net.example.com/video.m4s';

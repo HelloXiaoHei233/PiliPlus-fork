@@ -11,6 +11,7 @@ import 'package:PiliPlus/common/widgets/disabled_icon.dart';
 import 'package:PiliPlus/common/widgets/gesture/immediate_tap_gesture_recognizer.dart';
 import 'package:PiliPlus/common/widgets/gesture/mouse_interactive_viewer.dart';
 import 'package:PiliPlus/common/widgets/gesture/player_gesture_recognizer.dart';
+import 'package:PiliPlus/common/widgets/gesture/two_finger_double_tap_gesture_recognizer.dart';
 import 'package:PiliPlus/common/widgets/icon/custom_icons.dart';
 import 'package:PiliPlus/common/widgets/loading_widget.dart';
 import 'package:PiliPlus/common/widgets/pair.dart';
@@ -293,8 +294,16 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
       _tapGestureRecognizer = ImmediateTapGestureRecognizer(onTapUp: _onTapUp);
     }
 
+    if (plPlayerController.enableTwoFingerDoubleTapDm) {
+      _twoFingerDoubleTapRecognizer = TwoFingerDoubleTapGestureRecognizer(
+        debugOwner: this,
+        onTwoFingerDoubleTap: _onTwoFingerDoubleTap,
+      );
+    }
+
     _doubleTapGestureRecognizer = DoubleTapGestureRecognizer()
-      ..onDoubleTapDown = _onDoubleTapDown;
+      ..onDoubleTapDown = PlatformUtils.isMobile ? _onDoubleTapDown : null
+      ..onDoubleTapUp = PlatformUtils.isMobile ? null : _onDoubleTapDown;
 
     _scaleGestureRecognizer = PlayerScaleGestureRecognizer(
       debugOwner: this,
@@ -315,7 +324,8 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
     if (!plPlayerController.continuePlayInBackground.value) {
       if (const <AppLifecycleState>[.paused, .detached].contains(state)) {
         final player = plPlayerController.videoPlayerController;
-        if (player != null && player.state.playing) {
+        if (player != null &&
+            (player.state.playing || plPlayerController.pendingAutoPlay)) {
           _pauseDueToPauseUponEnteringBackgroundMode = true;
           plPlayerController.pause();
         }
@@ -356,6 +366,7 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
     removeObserverMobile(this);
     _danmakuListener?.cancel();
     _tapGestureRecognizer.dispose();
+    _twoFingerDoubleTapRecognizer?.dispose();
     _longPressRecognizer?.dispose();
     _doubleTapGestureRecognizer.dispose();
     _scaleGestureRecognizer.dispose();
@@ -390,38 +401,41 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
         plPlayerController: plPlayerController,
       ),
 
-      /// 上一集
-      BottomControlType.pre => ComBtn(
-        width: widgetWidth,
-        height: 30,
-        tooltip: '上一集',
-        icon: const Icon(
-          Icons.skip_previous,
-          size: 22,
-          color: Colors.white,
-        ),
-        onTap: () {
-          if (!introController.prevPlay()) {
-            SmartDialog.showToast('已经是第一集了');
-          }
-        },
-      ),
-
-      /// 下一集
-      BottomControlType.next => ComBtn(
-        width: widgetWidth,
-        height: 30,
-        tooltip: '下一集',
-        icon: const Icon(
-          Icons.skip_next,
-          size: 22,
-          color: Colors.white,
-        ),
-        onTap: () {
-          if (!introController.nextPlay()) {
-            SmartDialog.showToast('已经是最后一集了');
-          }
-        },
+      /// 上/下一集
+      BottomControlType.skip => Row(
+        mainAxisSize: .min,
+        children: [
+          ComBtn(
+            width: widgetWidth,
+            height: 30,
+            tooltip: '上一集',
+            icon: const Icon(
+              Icons.skip_previous,
+              size: 22,
+              color: Colors.white,
+            ),
+            onTap: () {
+              if (!introController.prevPlay()) {
+                SmartDialog.showToast('已经是第一集了');
+              }
+            },
+          ),
+          ComBtn(
+            width: widgetWidth,
+            height: 30,
+            tooltip: '下一集',
+            icon: const Icon(
+              Icons.skip_next,
+              size: 22,
+              color: Colors.white,
+            ),
+            onTap: () {
+              if (!introController.nextPlay()) {
+                SmartDialog.showToast('已经是最后一集了');
+              }
+            },
+          ),
+        ],
       ),
 
       /// 时间进度
@@ -629,10 +643,10 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
                   ),
                 ),
               ],
-              child: SizedBox(
+              child: const SizedBox(
                 width: widgetWidth,
                 height: 30,
-                child: const Icon(
+                child: Icon(
                   Icons.translate,
                   size: 18,
                   color: Colors.white,
@@ -833,7 +847,7 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
     List<BottomControlType> userSpecifyItemLeft = [
       .playOrPause,
       .time,
-      if (!isNotFileSource || anySeason) ...[.pre, .next],
+      if (plPlayerController.isFileSource || anySeason) .skip,
     ];
 
     final flag = isFullScreen || plPlayerController.isDesktopPip;
@@ -1157,6 +1171,10 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
     }
   }
 
+  void _onTwoFingerDoubleTap() {
+    plPlayerController.toggleDanmaku();
+  }
+
   LongPressGestureRecognizer? _longPressRecognizer;
   LongPressGestureRecognizer get longPressRecognizer => _longPressRecognizer ??=
       LongPressGestureRecognizer(
@@ -1170,6 +1188,7 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
         ..onLongPressCancel = (() =>
             plPlayerController.setLongPressStatus(false));
   late final ImmediateTapGestureRecognizer _tapGestureRecognizer;
+  TwoFingerDoubleTapGestureRecognizer? _twoFingerDoubleTapRecognizer;
   late final DoubleTapGestureRecognizer _doubleTapGestureRecognizer;
   late final PlayerScaleGestureRecognizer _scaleGestureRecognizer;
 
@@ -1210,6 +1229,7 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
           _doubleTapGestureRecognizer.addPointer(event);
           longPressRecognizer.addPointer(event);
         }
+        _twoFingerDoubleTapRecognizer?.addPointer(event);
         _scaleGestureRecognizer
           ..isPosAllowed = _isPositionAllowed(event.localPosition)
           ..addPointer(event);
@@ -1838,6 +1858,10 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
         ],
 
         Obx(() {
+          if (!isLive &&
+              widget.videoDetailController?.sources.failedStart.value != null) {
+            return const SizedBox.shrink();
+          }
           if (plPlayerController.dataStatus.loading ||
               (plPlayerController.isBuffering.value &&
                   plPlayerController.playerStatus.isPlaying)) {
@@ -1998,6 +2022,14 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
           key: _videoKey,
           child: Obx(
             () {
+              // Retire only the failed texture. The gesture layer and the
+              // fullscreen back/quality controls must remain interactive.
+              final page = widget.videoDetailController;
+              if (page?.sources.failedStart.value != null ||
+                  (Platform.isAndroid && page?.isFileSource == false &&
+                      plPlayerController.dataStatus.loading)) {
+                return const SizedBox.shrink();
+              }
               final videoFit = plPlayerController.videoFit.value;
               return Transform.flip(
                 flipX: plPlayerController.flipX.value,

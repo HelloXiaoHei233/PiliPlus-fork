@@ -10,6 +10,8 @@ class SegmentItemModel {
   String uuid;
   num? videoDuration;
   int? votes;
+  int? source;
+  double? confidence;
 
   SegmentItemModel({
     this.cid,
@@ -19,6 +21,8 @@ class SegmentItemModel {
     required this.uuid,
     this.videoDuration,
     this.votes,
+    this.source,
+    this.confidence,
   });
 
   factory SegmentItemModel.fromJson(Map<String, dynamic> json) =>
@@ -34,6 +38,8 @@ class SegmentItemModel {
             ? null
             : (json["videoDuration"] as num) * 1000,
         votes: json["votes"],
+        source: json["source"],
+        confidence: (json["confidence"] as num?)?.toDouble(),
       );
 
   factory SegmentItemModel.fromPgcJson(
@@ -61,6 +67,8 @@ class SegmentItemModel {
     'UUID': uuid,
     'videoDuration': ?videoDuration,
     'votes': ?votes,
+    'source': ?source,
+    'confidence': ?confidence,
   };
 
   factory SegmentItemModel.fromNormalizedJson(Map<String, dynamic> json) =>
@@ -72,6 +80,8 @@ class SegmentItemModel {
         uuid: json["UUID"],
         videoDuration: json["videoDuration"],
         votes: json["votes"],
+        source: json["source"],
+        confidence: (json["confidence"] as num?)?.toDouble(),
       );
 
   static List<SegmentItemModel>? fromCache(dynamic segments) {

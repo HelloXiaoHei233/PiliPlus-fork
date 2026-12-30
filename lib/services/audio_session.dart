@@ -43,7 +43,8 @@ class AudioSessionHandler {
               _shouldResume = true;
               videoPlayerServiceHandler?.onPause?.call();
             }
-          } else if (player != null && player.playerStatus.isPlaying) {
+          } else if (player != null &&
+              (player.playerStatus.isPlaying || player.pendingAutoPlay)) {
             _shouldResume = true;
             player.pause(isInterrupt: true);
           }

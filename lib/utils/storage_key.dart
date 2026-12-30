@@ -31,7 +31,8 @@ abstract final class SettingBoxKey {
       audioPlayMode = 'audioPlayMode',
       showBatteryLevel = 'showBatteryLevel',
       playerVolume = 'playerVolume',
-      maxVolume = 'maxVolume';
+      maxVolume = 'maxVolume',
+      showImageViewProgress = 'showImageViewProgress';
 
   static const String enableVerticalExpand = 'enableVerticalExpand',
       feedBackEnable = 'feedBackEnable',
@@ -39,6 +40,8 @@ abstract final class SettingBoxKey {
       horizontalScreen = 'horizontalScreen',
       CDNService = 'CDNService',
       disableAudioCDN = 'disableAudioCDN',
+      enableMultiThread = 'enableMultiThread',
+      multiThreadCount = 'multiThreadCount',
       autoPiP = 'autoPiP',
       enableAutoLongPressSpeed = 'enableAutoLongPressSpeed',
       useRelativeSlide = 'useRelativeSlide',
@@ -147,6 +150,7 @@ abstract final class SettingBoxKey {
       showMemberShop = 'showMemberShop',
       enablePlayAll = 'enablePlayAll',
       enableTapDm = 'enableTapDm',
+      enableTwoFingerDoubleTapDm = 'enableTwoFingerDoubleTapDm',
       setSystemBrightness = 'setSystemBrightness',
       downloadPath = 'downloadPath',
       cachePlayInfo = 'cachePlayInfo',
@@ -203,10 +207,15 @@ abstract final class SettingBoxKey {
       blockSettings = 'blockSettings',
       blockLimit = 'blockLimit',
       blockColor = 'blockColor',
-      blockUserID = 'blockUserID',
       blockToast = 'blockToast',
-      blockServer = 'blockServer',
-      blockTrack = 'blockTrack';
+      sbEnableAi = 'sbEnableAi',
+      sbAutoSaveHit = 'sbAutoSaveHit',
+      sbModelTier = 'sbModelTier',
+      sbThrottleMode = 'sbThrottleMode',
+      sbSponsorThreshold = 'sbSponsorThreshold',
+      sbOtherThreshold = 'sbOtherThreshold',
+      sbLookaheadMinutes = 'sbLookaheadMinutes',
+      sbBatteryProtect = 'sbBatteryProtect';
 
   static const String enableShowDanmaku = 'enableShowDanmaku',
       enableShowLiveDanmaku = 'enableShowLiveDanmaku',

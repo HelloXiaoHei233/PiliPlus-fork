@@ -37,25 +37,34 @@ typedef VideoHeaderCallback = void Function(
 class VideoHeader extends SingleChildRenderObjectWidget {
   const VideoHeader({
     super.key,
+    required this.cid,
+    required this.ratio,
     required this.isVertical,
     required this.isFullScreen,
     required this.padding,
     required this.callback,
+    required this.controller,
     required super.child,
   });
 
+  final int cid;
+  final double ratio;
   final bool isVertical;
   final bool isFullScreen;
   final EdgeInsets padding;
   final VideoHeaderCallback callback;
+  final ScrollController controller;
 
   @override
   RenderObject createRenderObject(BuildContext context) {
     return _RenderVideoHeader(
+      cid: cid,
+      ratio: ratio,
       isVertical: isVertical,
       isFullScreen: isFullScreen,
       padding: padding,
       callback: callback,
+      controller: controller,
     );
   }
 
@@ -65,6 +74,8 @@ class VideoHeader extends SingleChildRenderObjectWidget {
     _RenderVideoHeader renderObject,
   ) {
     renderObject
+      ..cid = cid
+      ..ratio = ratio
       ..padding = padding
       ..isVertical = isVertical
       ..isFullScreen = isFullScreen;
@@ -73,20 +84,47 @@ class VideoHeader extends SingleChildRenderObjectWidget {
 
 class _RenderVideoHeader extends RenderSliverSingleBoxAdapter {
   _RenderVideoHeader({
+    required this.cid,
+    required this._ratio,
     required this._isVertical,
     required this._isFullScreen,
     required this.padding,
     required this._callback,
+    required this._controller,
   });
 
   final VideoHeaderCallback _callback;
+  final ScrollController _controller;
 
+  int cid;
   EdgeInsets padding;
+
+  bool _isDirty = false;
+
+  double _ratio;
+  set ratio(double value) {
+    if (_ratio == value) return;
+    _ratio = value;
+    _isDirty = true;
+    markNeedsLayout();
+  }
+
+  double _lastOffset = 0.0;
+  int? _savedCid;
 
   bool _isFullScreen;
   bool get isFullScreen => _isFullScreen;
   set isFullScreen(bool value) {
     if (_isFullScreen == value) return;
+    if (value) {
+      _savedCid = cid;
+      _lastOffset = constraints.scrollOffset;
+    } else if (_controller.positions.length == 1) {
+      // A different episode can have the same aspect ratio.
+      _controller.positions.single.correctPixels(
+        _savedCid == cid ? _lastOffset : 0.0,
+      );
+    }
     _isFullScreen = value;
     markNeedsLayout();
   }
@@ -104,11 +142,12 @@ class _RenderVideoHeader extends RenderSliverSingleBoxAdapter {
   late double _maxVideoHeight;
   SliverConstraints? _constraints;
   void _initIfNeeded(SliverConstraints constraints) {
-    if (_constraints == constraints) {
+    if (!_isDirty && _constraints == constraints) {
       _initVideoHeight();
       return;
     }
 
+    _isDirty = false;
     _constraints = constraints;
     final crossExtent = constraints.crossAxisExtent;
     final mainExtent = constraints.viewportMainAxisExtent + padding.top;
@@ -121,7 +160,10 @@ class _RenderVideoHeader extends RenderSliverSingleBoxAdapter {
       shortestSide = crossExtent;
     }
     _minVideoHeight = shortestSide / Style.aspectRatio16x9;
-    _maxVideoHeight = math.max(longestSide * 0.65, shortestSide);
+    final maxHeight = longestSide * 0.65;
+    _maxVideoHeight = _isVertical
+        ? math.min(maxHeight, shortestSide / _ratio)
+        : maxHeight;
     _initVideoHeight();
   }
 

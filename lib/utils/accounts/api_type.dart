@@ -123,5 +123,7 @@ abstract final class ApiType {
     Api.safeCenterSmsCode,
     Api.safeCenterSmsVerify,
     Api.oauth2AccessToken,
+    Api.safeCenterSecVerify,
+    Api.webExchangeCookie,
   };
 }

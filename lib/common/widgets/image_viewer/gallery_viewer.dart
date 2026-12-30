@@ -45,7 +45,7 @@ import 'package:cached_network_image_ce/cached_network_image.dart';
 import 'package:flutter/gestures.dart' show LongPressGestureRecognizer;
 import 'package:flutter/services.dart' show HapticFeedback;
 import 'package:get/get.dart';
-import 'package:material_ui/material_ui.dart' hide Image;
+import 'package:material_ui/material_ui.dart' hide Image, LoadingIndicator;
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
@@ -446,7 +446,7 @@ class _GalleryViewerState extends State<GalleryViewer>
           doubleTapGestureRecognizer: _doubleTapGestureRecognizer,
           horizontalDragGestureRecognizer: _horizontalDragGestureRecognizer,
           onChangePage: _onChangePage,
-          progressBuilder: loadingBuilder,
+          progressBuilder: _showImageViewProgress ? loadingBuilder : null,
           onDragStart: _onDragStart,
           onDragUpdate: _onDragUpdate,
           onDragEnd: _onDragEnd,
@@ -611,6 +611,7 @@ class _GalleryViewerState extends State<GalleryViewer>
     );
   }
 
+  final _showImageViewProgress = Pref.showImageViewProgress;
   Widget? loadingBuilder(
     BuildContext context,
     ImageChunkEvent? loadingProgress,

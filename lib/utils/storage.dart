@@ -4,12 +4,16 @@ import 'dart:typed_data';
 import 'package:PiliPlus/models/model_owner.dart';
 import 'package:PiliPlus/models/user/danmaku_rule_adapter.dart';
 import 'package:PiliPlus/models/user/info.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_database.dart';
+import 'package:PiliPlus/services/sponsor_block/sb_types.dart'
+    show SbModelTier, SbPolicy;
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/accounts/account_adapter.dart';
 import 'package:PiliPlus/utils/accounts/account_type_adapter.dart';
 import 'package:PiliPlus/utils/accounts/cookie_jar_adapter.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:PiliPlus/utils/set_int_adapter.dart';
+import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/utils.dart';
 import 'package:hive_ce/hive.dart';
@@ -44,7 +48,10 @@ abstract final class GStorage {
         },
       ).then((res) => localCache = res),
       // 设置
-      Hive.openBox('setting').then((res) => setting = res),
+      Hive.openBox('setting').then((box) async {
+        setting = box;
+        await migrateLegacySbPrefs();
+      }),
       // 搜索历史
       Hive.openBox(
         'historyWord',
@@ -77,6 +84,74 @@ abstract final class GStorage {
     }
   }
 
+  // Assigned after startup. Restoring settings may leave a player mounted.
+  static Future<void> Function()? onSbModeChanged;
+
+  static bool _legacyAiOff(Object? enabled, Object? tier) =>
+      enabled == false &&
+      (tier == null ||
+          tier == SbModelTier.lite.code ||
+          tier == SbModelTier.legacyFull.code);
+
+  static Future<void> migrateLegacySbPrefs() async {
+    const old = SettingBoxKey.sbEnableAi;
+    if (!setting.containsKey(old)) return;
+    if (_legacyAiOff(
+      setting.get(old),
+      setting.get(SettingBoxKey.sbModelTier),
+    )) {
+      // A failed write must leave the old opt-out available for the next boot.
+      await setting.put(SettingBoxKey.sbModelTier, SbModelTier.database.code);
+    }
+    await setting.delete(old);
+  }
+
+  static Future<void> _restoreSettings(Map values) async {
+    final incoming = Map<dynamic, dynamic>.of(values);
+    const tier = SettingBoxKey.sbModelTier;
+    if (_legacyAiOff(
+      incoming.remove(SettingBoxKey.sbEnableAi),
+      incoming[tier],
+    )) {
+      incoming[tier] = SbModelTier.database.code;
+    }
+    double threshold(String key, double fallback) {
+      if (!incoming.containsKey(key)) return fallback;
+      final raw = incoming[key];
+      if (raw is! num || !raw.isFinite || raw < 0 || raw > 1) {
+        throw const FormatException('备份中的识别阈值无效');
+      }
+      final value = raw.toDouble();
+      incoming[key] = value;
+      return value;
+    }
+
+    final next = SbPolicy(
+      threshold(SettingBoxKey.sbSponsorThreshold, SbPolicy.defaults.sponsor),
+      threshold(SettingBoxKey.sbOtherThreshold, SbPolicy.defaults.other),
+    );
+    var wasDatabaseOnly = Pref.sbDatabaseOnly;
+    try {
+      await SbDatabase.instance.changeThresholds(next, () async {
+        wasDatabaseOnly = Pref.sbDatabaseOnly;
+        if (incoming.isEmpty) {
+          await setting.clear();
+          return;
+        }
+        final obsolete = setting.keys
+            .where((key) => !incoming.containsKey(key))
+            .toList();
+        await setting.putAll(incoming);
+        if (obsolete.isNotEmpty) await setting.deleteAll(obsolete);
+      }, saveUnchanged: true);
+    } finally {
+      // Mode callbacks can query SQLite: run them outside the policy transaction.
+      if (wasDatabaseOnly != Pref.sbDatabaseOnly) await onSbModeChanged?.call();
+    }
+  }
+
+  static Future<void> resetSettings() => _restoreSettings(const {});
+
   static String exportAllSettings() {
     return Utils.jsonEncoder.convert({
       setting.name: setting.toMap(),
@@ -90,9 +165,19 @@ abstract final class GStorage {
   static Future<List<void>> importAllJsonSettings(
     Map<String, dynamic> map,
   ) {
+    final settings = map[setting.name];
+    final playback = map[video.name];
+    if (settings is! Map || playback is! Map) {
+      return Future.error(const FormatException('设置备份格式无效'));
+    }
+    // A rejected threshold or a failed policy write must not clear playback.
+    final restored = _restoreSettings(settings);
     return Future.wait([
-      setting.clear().then((_) => setting.putAll(map[setting.name])),
-      video.clear().then((_) => video.putAll(map[video.name])),
+      restored,
+      restored.then((_) async {
+        await video.clear();
+        await video.putAll(playback);
+      }),
     ]);
   }
 
@@ -139,7 +224,7 @@ abstract final class GStorage {
       userInfo.clear(),
       historyWord.clear(),
       localCache.clear(),
-      setting.clear(),
+      resetSettings(),
       video.clear(),
       Accounts.clear(),
       watchProgress.clear(),

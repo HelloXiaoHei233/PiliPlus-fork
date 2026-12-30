@@ -1,3 +1,4 @@
+import 'package:PiliPlus/models/common/sponsor_block/action_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/segment_type.dart';
 import 'package:PiliPlus/models/common/sponsor_block/skip_type.dart';
 import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
@@ -10,17 +11,27 @@ class SegmentModel implements Comparable<SegmentModel> {
     required this.segmentType,
     required this.segment,
     required this.skipType,
+    this.source = 0,
+    this.confidence,
   });
   final String uuid;
   final SegmentType segmentType;
   final (int, int) segment;
-  final SkipType skipType;
+  SkipType skipType;
+  final int source;
+  final double? confidence;
   bool hasSkipped = false;
+
+  static const minGuardDurationMs = 30000;
+  static bool needsSkipGuard(int lengthMs, int durationMs) =>
+      durationMs >= minGuardDurationMs &&
+      lengthMs >= (durationMs * 0.75).round();
 
   factory SegmentModel.fromItemModel(
     SegmentItemModel model,
-    BlockConfigMixin? config,
-  ) {
+    BlockConfigMixin? config, {
+    int? videoDurationMs,
+  }) {
     final segmentType = SegmentType.values.byName(model.category);
     final segment = (model.segment[0], model.segment[1]);
     SkipType skipType;
@@ -29,6 +40,13 @@ class SegmentModel implements Comparable<SegmentModel> {
       if (skipType != SkipType.showOnly) {
         if (segment.isEq || segment.length < config.blockLimit) {
           skipType = SkipType.showOnly;
+        } else if ((skipType == SkipType.alwaysSkip ||
+                skipType == SkipType.skipOnce) &&
+            (model.actionType == ActionType.mute.name ||
+                (videoDurationMs != null &&
+                    needsSkipGuard(segment.length, videoDurationMs)))) {
+          // 仅音频需要静音的片段可能含正常画面，和超长片段一样由用户决定是否跳过。
+          skipType = SkipType.skipManually;
         }
       }
     } else {
@@ -40,6 +58,8 @@ class SegmentModel implements Comparable<SegmentModel> {
       segmentType: segmentType,
       segment: segment,
       skipType: skipType,
+      source: model.source ?? 0,
+      confidence: model.confidence,
     );
   }
 

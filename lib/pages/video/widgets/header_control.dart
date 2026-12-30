@@ -30,14 +30,17 @@ import 'package:PiliPlus/pages/video/introduction/pgc/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/controller.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/widgets/action_item.dart';
 import 'package:PiliPlus/pages/video/introduction/ugc/widgets/menu_row.dart';
+import 'package:PiliPlus/pages/video/widgets/cdn_status.dart';
 import 'package:PiliPlus/pages/video/widgets/header_layout.dart';
 import 'package:PiliPlus/pages/video/widgets/header_mixin.dart';
 import 'package:PiliPlus/pages/video/widgets/time_battery_mixin.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
+import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/services/shutdown_timer_service.dart'
     show shutdownTimerService, ShutdownPanel;
+import 'package:PiliPlus/services/sponsor_block/sb_types.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/android/android_helper.dart';
 import 'package:PiliPlus/utils/connectivity_utils.dart';
@@ -56,7 +59,6 @@ import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:canvas_danmaku/canvas_danmaku.dart';
 import 'package:collection/collection.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:font_awesome_flutter/font_awesome_flutter.dart';
 import 'package:get/get.dart';
@@ -346,7 +348,7 @@ class HeaderControlState extends State<HeaderControl>
                     dense: true,
                     onTap: () {
                       Get.back();
-                      videoDetailCtr.queryVideoUrl(fromReset: true);
+                      videoDetailCtr.reloadPlayback();
                     },
                     leading: const Icon(Icons.refresh_outlined, size: 20),
                     title: const Text('重载视频', style: titleStyle),
@@ -413,7 +415,7 @@ class HeaderControlState extends State<HeaderControl>
                         VideoUtils.cdnService = result;
                         setting.put(SettingBoxKey.CDNService, result.name);
                         SmartDialog.showToast('已设置为 ${result.desc}，正在重载视频');
-                        videoDetailCtr.queryVideoUrl(fromReset: true);
+                        videoDetailCtr.reloadPlayback();
                       }
                     },
                   ),
@@ -464,21 +466,14 @@ class HeaderControlState extends State<HeaderControl>
                                 plPlayerController.onlyPlayAudio.value;
                             return ActionRowLineItem(
                               iconData: Icons.headphones,
-                              onTap: () {
-                                plPlayerController.onlyPlayAudio.value =
-                                    !onlyPlayAudio;
-                                final player =
-                                    plPlayerController.videoPlayerController!;
-                                if (onlyPlayAudio &&
-                                    player.state.tracks.video.length <= 2) {
-                                  videoDetailCtr.playerInit();
-                                } else {
-                                  player.setProperty(
-                                    'file-local-options/vid',
-                                    onlyPlayAudio ? 'auto' : 'no',
-                                  );
-                                }
-                              },
+                              onTap: () => plPlayerController.setOnlyPlayAudio(
+                                !onlyPlayAudio,
+                                reopen: (position, playing) {
+                                  videoDetailCtr
+                                    ..playedTime = position
+                                    ..playerInit(autoplay: playing);
+                                },
+                              ),
                               text: " 听视频 ",
                               selectStatus: onlyPlayAudio,
                             );
@@ -635,7 +630,33 @@ class HeaderControlState extends State<HeaderControl>
                     dense: true,
                     title: const Text('播放信息', style: titleStyle),
                     leading: const Icon(Icons.info_outline, size: 20),
-                    onTap: () => showPlayerInfo(context, player: player),
+                    onTap: () => showPlayerInfo(
+                      context,
+                      player: player,
+                      traffic: isFileSource
+                          ? null
+                          : () {
+                              final audio = videoDetailCtr.audioUrl;
+                              final hasAudio =
+                                  audio != null && audio.isNotEmpty;
+                              final onlyAudio =
+                                  hasAudio &&
+                                  plPlayerController.onlyPlayAudio.value;
+                              final video = onlyAudio
+                                  ? null
+                                  : videoDetailCtr.videoUrl;
+                              return (
+                                video: MultiThreadProxy.status(video),
+                                audio: MultiThreadProxy.status(audio),
+                                hasVideo: !onlyAudio,
+                                hasAudio: hasAudio,
+                                stale:
+                                    videoDetailCtr.isClosed ||
+                                    MultiThreadProxy.invalidated(video) ||
+                                    MultiThreadProxy.invalidated(audio),
+                              );
+                            },
+                    ),
                   ),
                 ListTile(
                   dense: true,
@@ -661,6 +682,7 @@ class HeaderControlState extends State<HeaderControl>
   static void showPlayerInfo(
     BuildContext context, {
     required NativePlayer player,
+    PlaybackTraffic Function()? traffic,
   }) {
     final hwdec = player.getProperty('hwdec-current');
     final volume = player.getProperty('volume');
@@ -701,6 +723,7 @@ class HeaderControlState extends State<HeaderControl>
                       onTap: () =>
                           Utils.copyText('AudioParams\n${state.audioParams}'),
                     ),
+                    if (traffic != null) CdnStatus(read: traffic),
                     ListTile(
                       dense: true,
                       title: const Text("Media"),
@@ -1634,41 +1657,50 @@ class HeaderControlState extends State<HeaderControl>
                 ),
               ),
             ),
-          if (kDebugMode || plPlayerController.enableSponsorBlock)
-            SizedBox(
+        ],
+        if (plPlayerController.enableBlock)
+          Obx(() {
+            if (!plPlayerController.enableSponsorBlock &&
+                !videoDetailCtr.showSbHeaderButton) {
+              return const SizedBox.shrink();
+            }
+            final st = videoDetailCtr.sbStatus;
+            return SizedBox(
               width: btnWidth,
               height: btnHeight,
               child: IconButton(
-                tooltip: '提交片段',
+                tooltip: '空降助手',
                 style: btnStyle,
                 onPressed: () => videoDetailCtr.onBlock(context),
-                icon: const Icon(
-                  CustomIcons.shield_play_arrow,
-                  size: 20,
-                  color: Colors.white,
+                icon: Stack(
+                  clipBehavior: Clip.none,
+                  alignment: Alignment.center,
+                  children: [
+                    const Icon(
+                      CustomIcons.shield_play_arrow,
+                      size: 20,
+                      color: Colors.white,
+                    ),
+                    if (st.phase.isActive)
+                      Positioned(
+                        right: -2,
+                        bottom: -2,
+                        child: SizedBox.square(
+                          dimension: 7,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.4,
+                            value: st.phase == SbEnginePhase.scanning && st.progress > 0
+                                ? st.progress
+                                : null,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
               ),
-            ),
-        ],
-        if (plPlayerController.enableBlock)
-          Obx(
-            () => videoDetailCtr.segmentProgressList.isNotEmpty
-                ? SizedBox(
-                    width: btnWidth,
-                    height: btnHeight,
-                    child: IconButton(
-                      tooltip: '片段信息',
-                      style: btnStyle,
-                      onPressed: videoDetailCtr.showSBDetail,
-                      icon: const Icon(
-                        MdiIcons.advertisements,
-                        size: 19,
-                        color: Colors.white,
-                      ),
-                    ),
-                  )
-                : const SizedBox.shrink(),
-          ),
+            );
+          }),
         if (!isPortrait || isFullScreen || PlatformUtils.isDesktop) ...[
           SizedBox(
             width: btnWidth,

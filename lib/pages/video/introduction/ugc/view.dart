@@ -4,7 +4,6 @@ import 'package:PiliPlus/common/assets.dart';
 import 'package:PiliPlus/common/constants.dart';
 import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/animated_height.dart';
-import 'package:PiliPlus/common/widgets/dialog/dialog.dart';
 import 'package:PiliPlus/common/widgets/expandable.dart';
 import 'package:PiliPlus/common/widgets/gesture/tap_gesture_recognizer.dart';
 import 'package:PiliPlus/common/widgets/icon/custom_icons.dart';
@@ -15,7 +14,6 @@ import 'package:PiliPlus/common/widgets/scroll_physics.dart'
 import 'package:PiliPlus/common/widgets/selection_text.dart';
 import 'package:PiliPlus/common/widgets/stat/stat.dart';
 import 'package:PiliPlus/common/widgets/translucent_column.dart';
-import 'package:PiliPlus/http/sponsor_block.dart';
 import 'package:PiliPlus/models_new/video/video_ai_conclusion/model_result.dart';
 import 'package:PiliPlus/models_new/video/video_detail/data.dart';
 import 'package:PiliPlus/models_new/video/video_detail/desc_v2.dart';
@@ -57,6 +55,7 @@ class UgcIntroPanel extends StatefulWidget {
     super.key,
     required this.heroTag,
     required this.isPortrait,
+    required this.expandable,
     required this.showAiBottomSheet,
     required this.showEpisodes,
     required this.onShowMemberPage,
@@ -64,6 +63,7 @@ class UgcIntroPanel extends StatefulWidget {
 
   final String heroTag;
   final bool isPortrait;
+  final bool expandable;
   final Function showAiBottomSheet;
   final ShowEpisodes showEpisodes;
   final ValueChanged<int> onShowMemberPage;
@@ -103,6 +103,8 @@ class _UgcIntroPanelState extends State<UgcIntroPanel> {
   @override
   Widget build(BuildContext context) {
     final isPortrait = widget.isPortrait;
+    final expandable = widget.expandable;
+
     final videoDetail = introController.videoDetail.value;
     final isLoading = videoDetail.bvid == null;
 
@@ -121,7 +123,7 @@ class _UgcIntroPanelState extends State<UgcIntroPanel> {
         crossAxisAlignment: .start,
         children: [
           const SizedBox(height: 8),
-          _buildTitle(isLoading, !isPortrait, videoDetail),
+          _buildTitle(isLoading, expandable, videoDetail),
           const SizedBox(height: 8),
           stat,
           if (introController.showArgueMsg)
@@ -130,7 +132,7 @@ class _UgcIntroPanelState extends State<UgcIntroPanel> {
               const SizedBox(height: 2),
               _buildArgueInfo(argueMsg),
             ],
-          if (!isPortrait && PlatformUtils.isDesktop)
+          if (!expandable && PlatformUtils.isDesktop)
             ..._infos(videoDetail)
           else
             Obx(
@@ -227,12 +229,12 @@ class _UgcIntroPanelState extends State<UgcIntroPanel> {
 
   Widget _buildTitle(
     bool isLoading,
-    bool isHorizontal,
+    bool expandable,
     VideoDetailData videoDetail,
   ) {
     if (isLoading) {
       return _buildVideoTitle(videoDetail);
-    } else if (isHorizontal && PlatformUtils.isDesktop) {
+    } else if (!expandable && PlatformUtils.isDesktop) {
       return _buildVideoTitle(videoDetail, isSelectable: true);
     }
     return Obx(
@@ -546,11 +548,6 @@ class _UgcIntroPanelState extends State<UgcIntroPanel> {
     caseSensitive: false,
   );
 
-  static final youtubeRegExp = RegExp(
-    r'(?:youtube\.com\/(?:[^\/\n\s]+\/\S+\/|(?:v|e(?:mbed)?)\/|\S*?[?&]v=)|youtu\.be\/)([a-z0-9_\-]{11})',
-    caseSensitive: false,
-  );
-
   TextSpan buildDesc(List<DescV2> descV2) {
     // type
     // 1 普通文本
@@ -570,57 +567,7 @@ class _UgcIntroPanelState extends State<UgcIntroPanel> {
                     text: matchStr,
                     style: TextStyle(color: colorScheme.primary),
                     recognizer: NoDeadlineTapGestureRecognizer()
-                      ..onTap = () async {
-                        if (videoDetailCtr
-                            .plPlayerController
-                            .enableSponsorBlock) {
-                          final duration =
-                              videoDetailCtr.data.timeLength ??
-                              videoDetailCtr
-                                  .plPlayerController
-                                  .durationInMilliseconds;
-                          if (duration > 0) {
-                            final ytbId = youtubeRegExp
-                                .firstMatch(matchStr)
-                                ?.group(1);
-                            if (ytbId != null) {
-                              final bvid = videoDetailCtr.bvid;
-                              final cid = videoDetailCtr.cid.value;
-
-                              SmartDialog.showLoading();
-                              final hasPortVideo =
-                                  (await SponsorBlock.getPortVideo(
-                                    bvid: bvid,
-                                    cid: cid,
-                                  )).dataOrNull ==
-                                  ytbId;
-                              SmartDialog.dismiss();
-
-                              if (!mounted) return;
-                              final confirmed = await showConfirmDialog(
-                                context: context,
-                                title: const Text('空降助手：搬运视频同步'),
-                                content: Text(
-                                  '${hasPortVideo ? "" : "是否将"}该视频${hasPortVideo ? "已" : ""}绑定到此YouTube视频($ytbId)',
-                                ),
-                              );
-                              if (!hasPortVideo && confirmed) {
-                                final res = await SponsorBlock.postPortVideo(
-                                  bvid: bvid,
-                                  cid: cid,
-                                  ytbId: ytbId,
-                                  videoDuration: (duration / 1000).round(),
-                                );
-                                SmartDialog.showToast(
-                                  '提交搬运视频${res.isSuccess ? "成功" : "失败: $res"}',
-                                );
-                                return;
-                              }
-                            }
-                          }
-                        }
-                        PageUtils.handleWebview(matchStr);
-                      },
+                      ..onTap = () => PageUtils.handleWebview(matchStr),
                   ),
                 );
               } else if (matchStrLowerCase.startsWith('av')) {
@@ -737,11 +684,7 @@ class _UgcIntroPanelState extends State<UgcIntroPanel> {
     );
   }
 
-  Widget _buildStaff(
-    bool isPortrait,
-    int? ownerMid,
-    Staff item,
-  ) {
+  Widget _buildStaff(bool isPortrait, int? ownerMid, Staff item) {
     void onTap() => Get.toNamed(
       '/member?mid=${item.mid}&from_view_aid=${videoDetailCtr.aid}',
     );
