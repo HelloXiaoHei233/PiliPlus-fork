@@ -44,6 +44,18 @@ class PlayerBar
   final Widget left;
   final Widget right;
 
+  // A 0x0 popup is invisible but can still be opened by keyboard traversal.
+  // Let the row decide visibility; only mount the menu when it has space.
+  static Widget menu({required BottomControlType id, required Widget child}) =>
+      LayoutId(
+        id: id,
+        child: LayoutBuilder(
+          builder: (_, constraints) => constraints.maxWidth == 0
+              ? const SizedBox.shrink()
+              : child,
+        ),
+      );
+
   @override
   _RenderPlayerBar createRenderObject(BuildContext context) {
     return _RenderPlayerBar();

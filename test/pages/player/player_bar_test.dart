@@ -6,6 +6,40 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 void main() {
+  testWidgets('narrow rows remove hidden menus from keyboard traversal', (tester) async {
+    final menu = FocusNode();
+    addTearDown(menu.dispose);
+    Future<void> show(double width, {bool fullscreen = false}) async {
+      await tester.pumpWidget(MaterialApp(
+        home: Material(
+          child: Center(
+            child: SizedBox(
+              width: width,
+              child: PlayerBar(
+                left: PlayerBarRow(isFullScreen: fullscreen),
+                right: PlayerBarRow(
+                  isFullScreen: fullscreen,
+                  children: [PlayerBar.menu(id: BottomControlType.qa, child: TextButton(focusNode: menu, onPressed: () {}, child: const Text('1080P')))],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ));
+    }
+
+    await show(500);
+    menu.requestFocus();
+    await tester.pump();
+    expect(menu.hasFocus, isTrue);
+    await show(499);
+    await tester.pump();
+    expect(menu.hasFocus, isFalse);
+    expect(find.text('1080P'), findsNothing);
+    await show(499, fullscreen: true);
+    expect(find.text('1080P'), findsOneWidget);
+  });
+
   testWidgets('player bar', (tester) async {
     const fitWidth = 50.0;
     final fitKey = GlobalKey();

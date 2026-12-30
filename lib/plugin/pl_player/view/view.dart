@@ -586,7 +586,7 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
       ),
 
       /// 画面比例
-      BottomControlType.fit => LayoutId(
+      BottomControlType.fit => PlayerBar.menu(
         id: BottomControlType.fit,
         child: Obx(
           () {
@@ -776,7 +776,7 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
         ),
       ),
 
-      BottomControlType.qa => LayoutId(
+      BottomControlType.qa => PlayerBar.menu(
         id: BottomControlType.qa,
         child: Obx(
           () {
