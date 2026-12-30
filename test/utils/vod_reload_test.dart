@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:PiliPlus/http/init.dart';
+import 'package:PiliPlus/models/common/video/base_quality.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
@@ -51,6 +52,12 @@ class _Player extends Fake implements PlPlayerController {
   bool get showDmChart => false;
   @override
   int? cacheVideoQa = 80;
+  @override
+  bool get showViewPoints => false;
+  @override
+  final isBuffering = RxBool(false);
+  @override
+  final buffered = RxInt(0);
 
   @override
   dynamic noSuchMethod(Invocation invocation) {
@@ -152,6 +159,35 @@ void main() {
       expect(page.plPlayerController.autoplay.last, isTrue);
     }
     expect(page.plPlayerController.failures, hasLength(3));
+  });
+
+  test('a late quality choice cannot attach the previous part to a new CID', () async {
+    page
+      ..args = <String, dynamic>{}
+      ..currentDecodeFormats = .AVC
+      ..data = PlayUrlModel.fromJson({
+        'dash': {
+          'video': [
+            {'id': 64, 'baseUrl': 'https://example.invalid/old', 'codecs': 'avc1'},
+          ],
+        },
+      })
+      ..onReset()
+      ..cid.value = 11
+      ..vttSubtitlesIndex.value = 0;
+    final oldManifest = page.data;
+    final request = page.queryVideoUrl();
+    expect(page.canSelectTrack(oldManifest), isFalse);
+    final generation = page.sources.generation;
+    // Delivery of a tap from the previous part's quality sheet.
+    page.currentVideoQa.value = VideoQuality.high720;
+    await page.updatePlayer();
+    await request;
+    expect(page.videoUrl, 'https://example.invalid/video');
+    expect(page.canSelectTrack(oldManifest), isFalse);
+    expect(page.canSelectTrack(page.data), isTrue);
+    expect(page.sources.generation, generation);
+    expect(page.plPlayerController.autoplay, hasLength(1));
   });
 
   test('only a foreground renewal can inherit the shared player state', () async {

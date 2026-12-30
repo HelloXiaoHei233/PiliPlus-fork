@@ -804,7 +804,8 @@ class _PLVideoPlayerState extends State<PLVideoPlayer>
                       padding: const EdgeInsets.only(left: 15, right: 10),
                       value: item.quality,
                       onTap: () async {
-                        if (currentVideoQa.code == item.quality) {
+                        if (currentVideoQa.code == item.quality ||
+                            !videoDetailController.canSelectTrack(videoInfo)) {
                           return;
                         }
                         final int quality = item.quality!;

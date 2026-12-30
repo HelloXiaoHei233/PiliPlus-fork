@@ -220,7 +220,6 @@ class HeaderControlState extends State<HeaderControl>
   AnimationController get toolbarAnimCtr => videoDetailCtr.toolbarAnimCtr;
   late final CommonIntroController introController;
 
-  late final videoInfo = videoDetailCtr.data;
   static const subTitleStyle = TextStyle(fontSize: 12);
   static const titleStyle = TextStyle(fontSize: 14);
 
@@ -408,7 +407,7 @@ class HeaderControlState extends State<HeaderControl>
                       final result = await showDialog<CDNService>(
                         context: context,
                         builder: (context) => CdnSelectDialog(
-                          sample: videoInfo.dash?.video?.firstOrNull,
+                          sample: videoDetailCtr.data.dash?.video?.firstOrNull,
                         ),
                       );
                       if (result != null) {
@@ -783,6 +782,7 @@ class HeaderControlState extends State<HeaderControl>
 
   /// 选择画质
   void showSetVideoQa() {
+    final videoInfo = videoDetailCtr.data;
     if (videoInfo.dash == null) {
       SmartDialog.showToast('当前视频不支持选择画质');
       return;
@@ -838,6 +838,7 @@ class HeaderControlState extends State<HeaderControl>
                           return;
                         }
                         Get.back();
+                        if (!videoDetailCtr.canSelectTrack(videoInfo)) return;
                         final int quality = item.quality!;
                         final newQa = VideoQuality.fromCode(quality);
                         videoDetailCtr
@@ -885,8 +886,10 @@ class HeaderControlState extends State<HeaderControl>
 
   /// 选择音质
   void showSetAudioQa() {
-    final AudioQuality currentAudioQa = videoDetailCtr.currentAudioQa!;
-    final List<AudioItem> audio = videoInfo.dash!.audio!;
+    final videoInfo = videoDetailCtr.data;
+    final currentAudioQa = videoDetailCtr.currentAudioQa;
+    final audio = videoInfo.dash?.audio;
+    if (currentAudioQa == null || audio == null) return;
     showBottomSheet_(
       (context, setState) {
         final theme = Theme.of(context);
@@ -918,6 +921,7 @@ class HeaderControlState extends State<HeaderControl>
                           return;
                         }
                         Get.back();
+                        if (!videoDetailCtr.canSelectTrack(videoInfo)) return;
                         final int quality = item.id;
                         final newQa = AudioQuality.fromCode(quality);
                         videoDetailCtr
@@ -966,11 +970,12 @@ class HeaderControlState extends State<HeaderControl>
 
   // 选择解码格式
   void showSetDecodeFormats() {
+    final videoInfo = videoDetailCtr.data;
     final firstCode = videoDetailCtr.firstVideo.quality.code;
     // 当前视频可用的解码格式
-    final videoFormat = videoInfo.supportFormats!;
-
-    final list = videoFormat.firstWhere((e) => e.quality == firstCode).codecs;
+    final list = videoInfo.supportFormats
+        ?.firstWhereOrNull((e) => e.quality == firstCode)
+        ?.codecs;
     if (list == null) {
       SmartDialog.showToast('当前视频不支持选择解码格式');
       return;
@@ -1009,6 +1014,7 @@ class HeaderControlState extends State<HeaderControl>
                             onTap: () {
                               if (isCurr) return;
                               Get.back();
+                              if (!videoDetailCtr.canSelectTrack(videoInfo)) return;
                               videoDetailCtr
                                 ..currentDecodeFormats = format
                                 ..updatePlayer();

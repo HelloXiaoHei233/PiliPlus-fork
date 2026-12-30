@@ -691,9 +691,14 @@ class VideoDetailController extends GetxController
     return bestVideo ?? videoList.first;
   }
 
+  // A menu can outlive the manifest it was built from (e.g. a media-key
+  // episode change). Do not apply its track selection to a different CID.
+  bool canSelectTrack(PlayUrlModel manifest) =>
+      _canPresent && videoUrl != null && identical(manifest, data);
+
   /// 更新画质、音质
   Future<void> updatePlayer() async {
-    if (!_canPresent) return;
+    if (!_canPresent || videoUrl == null) return;
     final currentVideoQa = this.currentVideoQa.value;
     if (currentVideoQa == null) return;
     final choice = sources.selection();
@@ -1142,6 +1147,7 @@ class VideoDetailController extends GetxController
           }
 
           audioUrl = '';
+          currentAudioQa = null;
 
           // 实际为FLV/MP4格式，但已被淘汰，这里仅做兜底处理
           final videoQuality = VideoQuality.fromFormat(
@@ -1226,6 +1232,7 @@ class VideoDetailController extends GetxController
       } else {
         MultiThreadProxy.release(audioUrl);
         audioUrl = '';
+        currentAudioQa = null;
       }
       if (plPlayerController.enableSponsorBlock && isUgc) {
         unawaited(attachSbAudioStream(
@@ -1533,6 +1540,8 @@ class VideoDetailController extends GetxController
     defaultST = null;
     videoUrl = null;
     audioUrl = null;
+    currentVideoQa.value = null;
+    currentAudioQa = null;
 
     // danmaku
     savedDanmaku = null;
