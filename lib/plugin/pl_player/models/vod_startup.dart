@@ -56,16 +56,21 @@ final class VodStartup {
     if (_source != source || _spentRetry == source || _retry != null) return;
     _retry = Timer(retryDelay, () {
       _retry = null;
-      _spentRetry = source;
+      // The owner can still veto this attempt (e.g. a seek). Only begin()
+      // of the actual automatic reopen spends the allowance on its new source.
       retry();
     });
+  }
+
+  void cancelRetry() {
+    _retry?.cancel();
+    _retry = null;
   }
 
   void cancel() {
     _deadline?.cancel();
     _deadline = null;
-    _retry?.cancel();
-    _retry = null;
+    cancelRetry();
     _sample = null;
     _source = null;
   }

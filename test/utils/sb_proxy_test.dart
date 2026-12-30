@@ -3,9 +3,13 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:PiliPlus/grpc/bilibili/app/listener/v1.pb.dart' as listen;
+import 'package:PiliPlus/grpc/grpc_req.dart';
+import 'package:PiliPlus/http/init.dart';
+import 'package:PiliPlus/models/common/sponsor_block/segment_model.dart';
 import 'package:PiliPlus/models/common/video/cdn_type.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
+import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
 import 'package:PiliPlus/pages/audio/offline_controller.dart';
 import 'package:PiliPlus/pages/audio/online_controller.dart'
     show OnlineAudioController;
@@ -17,10 +21,20 @@ import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/video_utils.dart';
+import 'package:dio/dio.dart' show Headers, InterceptorsWrapper, Response;
 import 'package:fixnum/fixnum.dart' show Int64;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
-import 'package:media_kit/media_kit.dart' show Media, Playable, Player;
+import 'package:media_kit/media_kit.dart'
+    show Media, Playable, Player, PlayerState, PlayerStream;
+
+class _TrackStream extends Fake implements PlayerStream {
+  final positions = StreamController<Duration>.broadcast(sync: true);
+  @override
+  Stream<Duration> get position => positions.stream;
+  @override
+  Stream<Duration> get buffer => const Stream.empty();
+}
 
 class _DelayedPlayer extends Fake implements Player {
   final opens = <Completer<void>>[];
@@ -53,7 +67,8 @@ class _OfflineProbe extends OfflineAudioController {
   final resets = <String>[];
 
   @override
-  bool get enableBlock => true;
+  bool get enableBlock => enabled;
+  bool enabled = true;
 
   @override
   void resetBlock() => resets.add(audioItem.value!.title);
@@ -63,6 +78,38 @@ class _OfflineProbe extends OfflineAudioController {
 
   @override
   Future<void> onPlay() => Future.value();
+}
+
+class _TrackPlayer extends _DelayedPlayer {
+  final _events = _TrackStream();
+  final _state = PlayerState(buffer: const Duration(seconds: 50));
+  @override
+  _TrackStream get stream => _events;
+  @override
+  PlayerState get state => _state;
+
+  @override
+  Future<void> open(
+    Playable playable, {
+    bool play = true,
+    bool synchronized = true,
+  }) async {}
+}
+
+class _TrackProbe extends OnlineAudioController {
+  final playing = Completer<void>();
+  final skips = <String>[];
+
+  @override
+  void updateCurrItem(listen.DetailItem item) => audioItem.value = item;
+
+  @override
+  Future<void> onPlay() async => playing.complete();
+
+  @override
+  Future<void> onSkip(SegmentModel item, {bool isSkip = true}) async {
+    skips.add(item.uuid);
+  }
 }
 
 class _AudioProbe extends OnlineAudioController {
@@ -409,6 +456,90 @@ void main() {
     );
   });
 
+  test(
+    'switching to AU, missing CID or disabled skip drops the old UGC binding',
+    () async {
+      final reply = listen.PlayURLResp(
+        playerInfo: [
+          MapEntry(
+            Int64.ONE,
+            listen.PlayInfo(
+              playUrl: listen.PlayURL(
+                durl: [listen.ResponseUrl(url: url)],
+              ),
+            ),
+          ),
+        ],
+      );
+      Request();
+      final mock = InterceptorsWrapper(
+        onRequest: (options, handler) {
+          handler.resolve(
+            Response<Uint8List>(
+              requestOptions: options,
+              statusCode: 200,
+              data: GrpcReq.compressProtobuf(reply.writeToBuffer()),
+              headers: Headers.fromMap({
+                'Grpc-Status': ['0'],
+              }),
+            ),
+          );
+        },
+      );
+      Request.dio.interceptors.insert(0, mock);
+      addTearDown(() => Request.dio.interceptors.remove(mock));
+      addTearDown(
+        () => GStorage.setting.delete(SettingBoxKey.enableSponsorBlock),
+      );
+
+      for (final (type, enabled, missing) in [
+        (2, true, false),
+        (1, true, true),
+        (1, false, false),
+      ]) {
+        await GStorage.setting.put(SettingBoxKey.enableSponsorBlock, true);
+        final player = _TrackPlayer();
+        final positions = player.stream.positions;
+        addTearDown(positions.close);
+        final audio = _TrackProbe()
+          ..player = player
+          ..itemType = 1
+          ..index = 0
+          ..playlist = [
+            listen.DetailItem(),
+            listen.DetailItem(
+              item: listen.PlayItem(
+                itemType: type,
+                oid: Int64(2),
+                subId: [Int64(3)],
+              ),
+            ),
+          ];
+        await audio.handleSBData([
+          SegmentItemModel(
+            category: 'sponsor',
+            segment: [15000, 45000],
+            uuid: 'first',
+            videoDuration: 120000,
+          ),
+        ]);
+        expect(audio.blockListener, isNotNull);
+        expect(audio.segmentProgressList, hasLength(1));
+        expect(audio.sbSegmentListRx.single.uuid, 'first');
+        await GStorage.setting.put(SettingBoxKey.enableSponsorBlock, enabled);
+        audio.playIndex(1, subId: missing ? [] : null);
+        await audio.playing.future;
+        await Future<void>.delayed(Duration.zero);
+        expect(audio.index, 1);
+        positions.add(const Duration(seconds: 16));
+        expect(audio.skips, isEmpty);
+        expect(audio.blockListener, isNull);
+        expect(audio.segmentProgressList, isEmpty);
+        expect(audio.sbSegmentListRx, isEmpty);
+      }
+    },
+  );
+
   test('a late, failed or closed audio open cannot commit a new selection', () async {
     final player = _DelayedPlayer();
     final audio = _AudioProbe()
@@ -487,6 +618,12 @@ void main() {
     player.opens.first.complete();
     await Future<void>.delayed(Duration.zero);
     expect(probe.resets, ['both']);
+    probe
+      ..enabled = false
+      ..playIndex(0);
+    player.opens.last.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(probe.resets, ['both', 'only']);
   });
 
   test('expired URLs and mirror ports are handled independently', () {

@@ -565,7 +565,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   static void setPlayCallBack(
     PlayCallback? playCallBack, {
     PlayOwner? playOwner,
+    VoidCallback? onExternalPause,
   }) {
+    _externalPause = onExternalPause;
     _playCallBack = playCallBack;
     _playOwner = playOwner;
   }
@@ -573,6 +575,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   static PlayOwner? _playOwner;
   static PlayOwner? get playOwner => _playOwner;
   static PlayCallback? _playCallBack;
+  static VoidCallback? _externalPause;
 
   static Future<void>? playIfExists() {
     return _playCallBack?.call();
@@ -589,6 +592,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }) {
     final controller = _instance;
     if (controller == null) return null;
+    if (notify) _externalPause?.call();
     if (controller.playerStatus.isPlaying ||
         (controller.pendingAutoPlay && controller._networkVideo) ||
         controller._startup.pending) {
@@ -1262,6 +1266,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       final media = ctr.current.last;
       if (isLive) return ctr.open(media, play: true);
       if (!(_sourceCurrent?.call() ?? true)) return null;
+      // Renewal above is not a retry of this URL. Charge only an admitted open.
+      final source = _timeline.source;
+      if (automatic &&
+          _networkVideo &&
+          _startup.confirmed(source) &&
+          _stall.recovery() == StallAction.manual) {
+        _failStartup(source, resumePosition, VodEvent.stallManual);
+        return null;
+      }
       final start = _startup.pending
           ? _startup.start
           : _timeline.resumeAt(ctr.state.position);
@@ -1525,11 +1538,6 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
                 !(isBuffering.value && (buffered.value == 0 || _startup.pending))) {
               return;
             }
-            if (_networkVideo && _startup.confirmed(source) &&
-                _stall.recovery() == StallAction.manual) {
-              _failStartup(source, resumePosition, VodEvent.stallManual);
-              return;
-            }
             if (refreshPlayer(automatic: true) != null) {
               SmartDialog.showToast(
                 '视频链接打开失败，重试中',
@@ -1540,8 +1548,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
           if (_startup.pending) {
             _startup.scheduleRetry(source, retry);
-          } else {
-            // Preserve throttling for an interruption after successful startup.
+          } else if (!_networkVideo || _startup.confirmed(source)) {
+            // A cancelled, unconfirmed open is not a mid-playback failure.
             EasyThrottle.throttle(
               'controllerStream.error.listen',
               const Duration(seconds: 10),
@@ -1619,13 +1627,15 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 跳转至指定位置。只通知最后一次成功提交的落点，不跟随拖动预览。
   Future<void> seekTo(Duration position, {bool requireCommit = false}) async {
     final player = _videoPlayerController;
-    if (_playerCount == 0 || player == null) {
+    if (_playerCount == 0 || player == null || player.disposed) {
       if (requireCommit) throw StateError('播放器尚未就绪');
       return;
     }
     final request = _timeline.request();
     final origin = positionInMilliseconds;
     final seek = _seeking = ++_seekRevision;
+    // New errors must not coalesce with the now obsolete pre-seek timer.
+    _startup.cancelRetry();
     _stall.interrupt();
 
     _heartDuration = position.inSeconds;
@@ -1690,12 +1700,25 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
     // 播放时自动隐藏控制条
     if (hideControls) controls = false;
-    // repeat为true，将从头播放
+    // During pre-init the native instance may still hold the previous file.
+    // _initializePlayer consumes the intent once this open is ready.
+    if (_processing && dataStatus.loading && !isLive) return;
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return;
+    final source = _timeline.source;
     if (repeat) {
       await seekTo(Duration.zero);
+      // A different episode can reuse the same native player during seek.
+      if (!_autoPlay ||
+          !_ownsSource(source) ||
+          player != _videoPlayerController ||
+          player.disposed) {
+        return;
+      }
     }
 
-    await _videoPlayerController?.play();
+    await player.play();
+    if (!_autoPlay || !_timeline.current(source) || player.disposed) return;
 
     audioSessionHandler?.setActive(true);
 
@@ -1842,9 +1865,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
   }
 
-  bool get isCompleted =>
-      videoPlayerController!.state.completed ||
-      durationInMilliseconds - positionInMilliseconds <= 50;
+  bool get isCompleted {
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return false;
+    return player.state.completed ||
+        (durationInMilliseconds > 0 &&
+            durationInMilliseconds - player.state.position.inMilliseconds <= 50);
+  }
 
   void toggleDanmaku() {
     final newVal = !enableShowDanmakuAdaptive.value;
@@ -1867,9 +1894,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       await playIfExists();
       return;
     }
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return;
     if (!isLive && isCompleted) {
       await play(repeat: true, hideControls: false);
-    } else if (videoPlayerController!.state.playing) {
+    } else if (player.state.playing) {
       await pause();
     } else {
       await play(hideControls: false);
@@ -1888,12 +1917,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void onForward(Duration duration) {
-    onForwardBackward(videoPlayerController!.state.position + duration);
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return;
+    onForwardBackward(player.state.position + duration);
   }
 
-  void onBackward(Duration duration) {
-    onForwardBackward(videoPlayerController!.state.position - duration);
-  }
+  void onBackward(Duration duration) => onForward(-duration);
 
   void multiBackwardStart([_]) {
     isSeeking.value = true;
@@ -1910,9 +1939,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void onForwardBackward(Duration duration) {
-    seekTo(
-      duration.clamp(Duration.zero, videoPlayerController!.state.duration),
-    ).whenComplete(play);
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return;
+    final source = _timeline.source;
+    final pause = _pauseRevision;
+    seekTo(duration.clamp(Duration.zero, player.state.duration)).then((_) {
+      if (_ownsSource(source) &&
+          pause == _pauseRevision &&
+          player == _videoPlayerController &&
+          !player.disposed) {
+        return play();
+      }
+    });
   }
 
   void doubleTapFuc(DoubleTapType type) {

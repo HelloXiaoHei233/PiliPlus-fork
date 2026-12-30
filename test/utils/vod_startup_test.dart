@@ -33,7 +33,12 @@ class _Page extends VideoDetailController {
   }) async {
     expect(retry && fromReset, isTrue);
     queries.add(resume);
-    sources.replace(fetch: true, retry: retry);
+    sources.replace(
+      fetch: true,
+      retry: retry,
+      resume: resume,
+      pauseRevision: plPlayerController.pauseRevision,
+    );
   }
 
   @override
@@ -61,6 +66,93 @@ void main() {
     expect(startup.pending, isFalse);
     await tester.pump(VodStartup.limit);
     expect(failures, 1);
+  });
+
+  testWidgets(
+    'a vetoed retry does not spend the next open or extend its deadline',
+    (
+      tester,
+    ) async {
+      final startup = VodStartup();
+      var revision = 0;
+      var dragging = false;
+      var opens = 0;
+      var failures = 0;
+      void error(int source) {
+        final seen = revision;
+        startup.scheduleRetry(source, () {
+          if (dragging || seen != revision) return;
+          opens++;
+          startup.begin(
+            source + 1,
+            startup.start,
+            retry: true,
+            onTimeout: () => failures++,
+          );
+        });
+      }
+
+      const target = Duration(seconds: 83);
+      startup.begin(
+        1,
+        Duration.zero,
+        retry: false,
+        onTimeout: () => failures++,
+      );
+      error(1);
+      await tester.pump(const Duration(seconds: 2));
+      revision++;
+      startup.seek(1, target);
+      await tester.pump(const Duration(seconds: 1));
+      expect(opens, 0);
+      error(1);
+      dragging = true;
+      await tester.pump(VodStartup.retryDelay);
+      expect(opens, 0);
+      dragging = false;
+      error(1);
+      error(1);
+      await tester.pump(VodStartup.retryDelay);
+      expect((opens, startup.start), (1, target));
+      error(2);
+      await tester.pump(VodStartup.limit);
+      expect((opens, failures), (1, 1));
+
+      startup.begin(
+        3,
+        Duration.zero,
+        retry: false,
+        onTimeout: () => failures++,
+      );
+      dragging = true;
+      for (var i = 0; i < 5; i++) {
+        error(3);
+        await tester.pump(VodStartup.retryDelay);
+      }
+      expect((opens, failures), (1, 2));
+      expect(startup.pending, isFalse);
+    },
+  );
+
+  testWidgets('a new error during the old delay belongs to the new seek', (
+    tester,
+  ) async {
+    final startup = VodStartup();
+    void stale() => fail('superseded retry or timeout');
+    var opens = 0;
+    startup
+      ..begin(5, Duration.zero, retry: false, onTimeout: stale)
+      ..scheduleRetry(5, stale);
+    await tester.pump(const Duration(seconds: 2));
+    startup
+      ..cancelRetry()
+      ..seek(5, const Duration(seconds: 42))
+      ..scheduleRetry(5, () => opens++);
+    await tester.pump(const Duration(seconds: 1));
+    expect(opens, 0);
+    await tester.pump(const Duration(seconds: 2));
+    expect(opens, 1);
+    startup.cancel();
   });
 
   testWidgets('coalesces errors, and failure of the retry cannot loop', (

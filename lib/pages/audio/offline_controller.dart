@@ -92,8 +92,8 @@ class OfflineAudioController extends GetxController
   }
 
   void _initLocalSkipIfNeeded(BiliDownloadEntryInfo entry) {
+    resetBlock();
     if (enableBlock) {
-      resetBlock();
       if (entry.segments case final list? when list.isNotEmpty) {
         handleSBData(list);
       }

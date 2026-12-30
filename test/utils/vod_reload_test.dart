@@ -1,0 +1,214 @@
+import 'dart:async';
+import 'dart:typed_data';
+
+import 'package:PiliPlus/http/init.dart';
+import 'package:PiliPlus/pages/video/controller.dart';
+import 'package:PiliPlus/plugin/pl_player/controller.dart';
+import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
+import 'package:PiliPlus/utils/storage.dart';
+import 'package:dio/dio.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:get/get.dart' show RxBool, RxInt;
+import 'package:hive_ce/hive.dart';
+
+import 'accounts/stub_device.dart';
+
+// Keep the real request, cover/return and playerInit paths, not the decoder.
+class _Player extends Fake implements PlPlayerController {
+  final failures = <void Function(Duration)>[];
+  @override
+  int pauseRevision = 0;
+  final autoplay = <bool>[];
+  final opened = Completer<void>();
+  @override
+  PlayerStatus get playerStatus => .playing;
+  @override
+  Duration get resumePosition => const Duration(seconds: 999);
+  @override
+  bool get enableBlock => false;
+  @override
+  bool get enableSponsorBlock => false;
+  @override
+  bool get tryLook => false;
+  @override
+  bool get enableAudioNormalization => false;
+  @override
+  bool get showDmChart => false;
+  @override
+  int? cacheVideoQa = 80;
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) {
+    if (invocation.memberName == #setDataSource) {
+      autoplay.add(invocation.namedArguments[#autoplay] as bool);
+      failures.add(
+        invocation.namedArguments[#onStartupFailure] as void Function(Duration),
+      );
+      if (!opened.isCompleted) opened.complete();
+      return Future<void>.value();
+    }
+    return super.noSuchMethod(invocation);
+  }
+}
+
+class _Page extends VideoDetailController {
+  final _player = _Player();
+  @override
+  _Player get plPlayerController => _player;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  late _Page page;
+
+  setUpAll(() async {
+    GStorage.setting = await Hive.openBox<dynamic>(
+      'setting',
+      bytes: Uint8List(0),
+    );
+    GStorage.video = await Hive.openBox<dynamic>('video', bytes: Uint8List(0));
+    GStorage.localCache = await Hive.openBox<dynamic>(
+      'localCache',
+      bytes: Uint8List(0),
+    );
+    stubAccountNetwork();
+    Request.dio.interceptors.insert(
+      0,
+      InterceptorsWrapper(
+        onRequest: (options, handler) => handler.resolve(
+          Response(
+            requestOptions: options,
+            statusCode: 200,
+            data: {
+              'code': 0,
+              'data': {
+                'quality': 80,
+                'durl': [
+                  {'url': 'https://example.invalid/video'},
+                ],
+              },
+            },
+          ),
+        ),
+      ),
+    );
+  });
+  tearDownAll(() async {
+    PlPlayerController.setPlayCallBack(null);
+    await Hive.close();
+  });
+
+  setUp(() {
+    page = _Page()
+      ..heroTag = 'A'
+      ..autoPlay = true
+      ..isFileSource = false
+      ..videoUrl = 'https://example.invalid/previous'
+      ..videoType = .ugc
+      ..bvid = 'BVtest'
+      ..aid = 1
+      ..cid = RxInt(10)
+      ..isVertical = RxBool(false)
+      ..vttSubtitlesIndex.value = 0;
+    PlPlayerController.setPlayCallBack(
+      null,
+      playOwner: (tag: 'A', type: null),
+      onExternalPause: page.onExternalPause,
+    );
+  });
+
+  test('early return uses explicit resume including zero, never the child position', () async {
+    const start = Duration(seconds: 120);
+    const end = Duration(seconds: 300);
+    for (final (requested, saved, expected) in [
+      (start, null, start),
+      (Duration.zero, end, Duration.zero),
+      (null, end, end),
+    ]) {
+      page
+        ..defaultST = requested
+        ..playedTime = saved;
+      final pending = page.reloadPlayback(requested, true);
+      page
+        ..coverPage(null)
+        ..resumePage();
+      await pending;
+      expect(page.playedTime, expected);
+      expect(page.plPlayerController.autoplay.last, isTrue);
+    }
+    expect(page.plPlayerController.failures, hasLength(3));
+  });
+
+  test(
+    'route pause is distinct from an explicit pause before or after cover',
+    () async {
+      final player = page.plPlayerController;
+      for (final pause in ['before', 'covered', 'after', 'neither']) {
+        final pending = page.reloadPlayback(Duration.zero, true);
+        if (pause == 'before') player.pauseRevision++;
+        page.coverPage(null);
+        player.pauseRevision++; // didPushNext
+        if (pause == 'covered') await PlPlayerController.pauseIfExists();
+        page.resumePage();
+        if (pause == 'after') player.pauseRevision++;
+        await pending;
+        expect(player.autoplay.last, pause == 'neither');
+      }
+    },
+  );
+
+  test(
+    'a background media key is newer than the paused route snapshot',
+    () async {
+      page
+        ..coverPage(null)
+        ..playerStatus = .paused;
+      final pending = page.reloadPlayback(null, true);
+      page.resumePage();
+      await pending;
+      expect(page.plPlayerController.autoplay.single, isTrue);
+    },
+  );
+
+  test('a discarded reload still keeps the explicit replay point', () async {
+    page.playedTime = const Duration(seconds: 300);
+    final pending = page.reloadPlayback(Duration.zero, true);
+    page.coverPage(null);
+    await pending;
+    expect(page.sources.deferred, isTrue);
+    expect(page.plPlayerController.failures, isEmpty);
+    expect(page.playedTime, Duration.zero);
+    expect(page.playerStatus, PlayerStatus.playing);
+    await PlPlayerController.pauseIfExists();
+    page.resumePage();
+    expect(page.isQuerying, isTrue);
+    await page.plPlayerController.opened.future;
+    expect(page.plPlayerController.autoplay.single, isFalse);
+    expect(page.playedTime, Duration.zero);
+  });
+
+  test(
+    'only a current background renewal may fail behind another route',
+    () async {
+      const target = Duration(seconds: 146);
+      final failures = page.plPlayerController.failures;
+      await page.reloadPlayback(target, true);
+      page.coverPage(null);
+      failures.single(Duration.zero);
+      expect(page.sources.failedStart.value, isNull);
+      await page.reloadPlayback(target, true);
+      await page.reloadPlayback(target, true);
+      failures[1](Duration.zero);
+      expect(page.sources.failedStart.value, isNull);
+      page.playerStatus = .playing;
+      failures.last(target);
+      expect(page.playerStatus, PlayerStatus.paused);
+      expect(page.sources.failedStart.value, target);
+      expect(page.sources.canRetry, isFalse);
+      page.resumePage();
+      expect(page.sources.canRetry, isTrue);
+      expect(page.playedTime, target);
+      expect(failures, hasLength(3));
+    },
+  );
+}

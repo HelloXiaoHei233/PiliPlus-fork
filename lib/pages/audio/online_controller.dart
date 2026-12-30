@@ -178,7 +178,11 @@ class OnlineAudioController extends GetxController
   }
 
   void _querySponsorBlock() {
-    if (!isUgc || !enableSponsorBlock || subId.isEmpty) return;
+    if (!isUgc || !enableSponsorBlock || subId.isEmpty) {
+      // A committed track with no lookup must also retire the previous owner.
+      resetBlock();
+      return;
+    }
     querySponsorBlock(bvid: IdUtils.av2bv(oid.toInt()), cid: subId.first.toInt());
   }
 

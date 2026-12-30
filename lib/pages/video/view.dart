@@ -220,6 +220,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
     PlPlayerController.setPlayCallBack(
       playCallBack,
       playOwner: (tag: heroTag, type: introController.runtimeType),
+      onExternalPause: videoDetailController.onExternalPause,
     );
   }
 
@@ -346,7 +347,11 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
       }
     }
     final plPlayerController = _bindPlayer();
-    if (plPlayerController.preInitPlayer && !plPlayerController.dataStatus.error) {
+    if (plPlayerController.preInitPlayer &&
+        !plPlayerController.dataStatus.error &&
+        plPlayerController.ownsPlaybackFor(heroTag) &&
+        (plPlayerController.processing ||
+            plPlayerController.videoPlayerController?.disposed == false)) {
       if (plPlayerController.autoEnterFullScreen) {
         plPlayerController.triggerFullScreen();
       }
@@ -599,8 +604,7 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
     } else if (videoDetailController.playedTime == null) {
       icon = Icons.play_arrow_rounded;
       playStat = '立即';
-    } else if (plPlayerController?.videoPlayerController != null &&
-        plPlayerController!.isCompleted) {
+    } else if (plPlayerController?.isCompleted == true) {
       icon = CustomIcons.replay_rounded;
       playStat = '重新';
     } else {
@@ -698,11 +702,15 @@ class _VideoDetailPageVState extends State<VideoDetailPageV>
         return;
       }
     }
-    if (plPlayerController == null ||
+    final controller = plPlayerController;
+    if (controller?.processing == true && videoDetailController.autoPlay) return;
+    if (controller == null ||
+        controller.videoPlayerController?.disposed != false ||
+        !controller.ownsPlaybackFor(heroTag) ||
         videoDetailController.playedTime == null) {
       handlePlay();
     } else {
-      plPlayerController!.onDoubleTapCenter();
+      controller.onDoubleTapCenter();
     }
   }
 
