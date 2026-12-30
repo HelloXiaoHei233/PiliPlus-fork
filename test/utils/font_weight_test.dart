@@ -20,6 +20,7 @@ void main() {
     );
     Hive.init(tempDir.path);
     GStorage.setting = await Hive.openBox('setting');
+    GStorage.video = await Hive.openBox('video');
     await GStorage.setting.put(SettingBoxKey.buvid, 'test-buvid');
   });
 
@@ -85,5 +86,34 @@ void main() {
     expect(Pref.appFontWeight, FontWeight.normal);
     expect(ThemeUtils.theme.bold, FontWeight.bold);
     expect(bold(), FontWeight.bold);
+  });
+
+  test('old backups keep the selected weight without overriding V2', () async {
+    const key = SettingBoxKey.appFontWeightV2;
+    Future<void> restore(Map<String, int> values) async {
+      await GStorage.importAllJsonSettings({'setting': values, 'video': {}});
+    }
+
+    await restore(const {'appFontWeight': 4});
+    expect(Pref.appFontWeight, FontWeight.w500);
+    expect(GStorage.setting.containsKey('appFontWeight'), isFalse);
+    await restore(const {'appFontWeight': 4, key: 8});
+    expect(Pref.appFontWeight, FontWeight.w900);
+    for (final old in [-1, 99]) {
+      await restore({'appFontWeight': old});
+      expect(Pref.appFontWeight, FontWeight.normal);
+    }
+  });
+
+  test('an upgraded installation migrates its weight once', () async {
+    const key = SettingBoxKey.appFontWeightV2;
+    await GStorage.setting.delete(key);
+    await GStorage.setting.put('appFontWeight', 4);
+    await GStorage.migrateLegacyFontWeight();
+    expect(Pref.appFontWeight, FontWeight.w500);
+    expect(GStorage.setting.containsKey('appFontWeight'), isFalse);
+    await GStorage.setting.put(key, 8);
+    await GStorage.migrateLegacyFontWeight();
+    expect(Pref.appFontWeight, FontWeight.w900);
   });
 }

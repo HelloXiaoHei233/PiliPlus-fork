@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:typed_data';
+import 'dart:ui' show FontWeight;
 
 import 'package:PiliPlus/models/model_owner.dart';
 import 'package:PiliPlus/models/user/danmaku_rule_adapter.dart';
@@ -50,6 +51,7 @@ abstract final class GStorage {
       // 设置
       Hive.openBox('setting').then((box) async {
         setting = box;
+        await migrateLegacyFontWeight();
         await migrateLegacySbPrefs();
       }),
       // 搜索历史
@@ -87,6 +89,22 @@ abstract final class GStorage {
   // Assigned after startup. Restoring settings may leave a player mounted.
   static Future<void> Function()? onSbModeChanged;
 
+  static const _oldWeight = 'appFontWeight';
+
+  // Older releases used -1 for the default, otherwise a FontWeight index.
+  static int? _weightIndex(Object? value) =>
+      value is int && value >= 0 && value < FontWeight.values.length
+      ? value
+      : null;
+
+  static Future<void> migrateLegacyFontWeight() async {
+    if (!setting.containsKey(_oldWeight)) return;
+    const key = SettingBoxKey.appFontWeightV2;
+    final index = _weightIndex(setting.get(_oldWeight));
+    if (index != null && !setting.containsKey(key)) await setting.put(key, index);
+    await setting.delete(_oldWeight);
+  }
+
   static bool _legacyAiOff(Object? enabled, Object? tier) =>
       enabled == false &&
       (tier == null ||
@@ -108,6 +126,9 @@ abstract final class GStorage {
 
   static Future<void> _restoreSettings(Map values) async {
     final incoming = Map<dynamic, dynamic>.of(values);
+    if (_weightIndex(incoming.remove(_oldWeight)) case final weight?) {
+      incoming.putIfAbsent(SettingBoxKey.appFontWeightV2, () => weight);
+    }
     const tier = SettingBoxKey.sbModelTier;
     if (_legacyAiOff(
       incoming.remove(SettingBoxKey.sbEnableAi),
