@@ -466,21 +466,14 @@ class HeaderControlState extends State<HeaderControl>
                                 plPlayerController.onlyPlayAudio.value;
                             return ActionRowLineItem(
                               iconData: Icons.headphones,
-                              onTap: () {
-                                plPlayerController.onlyPlayAudio.value =
-                                    !onlyPlayAudio;
-                                final player =
-                                    plPlayerController.videoPlayerController!;
-                                if (onlyPlayAudio &&
-                                    player.state.tracks.video.length <= 2) {
-                                  videoDetailCtr.playerInit();
-                                } else {
-                                  player.setProperty(
-                                    'file-local-options/vid',
-                                    onlyPlayAudio ? 'auto' : 'no',
-                                  );
-                                }
-                              },
+                              onTap: () => plPlayerController.setOnlyPlayAudio(
+                                !onlyPlayAudio,
+                                reopen: (position, playing) {
+                                  videoDetailCtr
+                                    ..playedTime = position
+                                    ..playerInit(autoplay: playing);
+                                },
+                              ),
                               text: " 听视频 ",
                               selectStatus: onlyPlayAudio,
                             );

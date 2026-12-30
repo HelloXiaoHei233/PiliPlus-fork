@@ -176,6 +176,8 @@ mixin BaseAudioController<T>
   }
 
   Object? _opening;
+  @override
+  bool get ownsSkipPlayer => _opening == null;
   bool get hasPendingSelection => false;
 
   Future<void> onOpenMedia(
@@ -189,16 +191,26 @@ mixin BaseAudioController<T>
     // A pending URL lookup may still fail. Only another admitted open replaces
     // this one. Do not publish a new playlist index before the player accepts it.
     final opening = _opening = Object();
+    cancelBlockListener();
+    var committed = false;
     try {
       _setMediaHeaderIfNeeded(grpc);
-      final media = Media(url, start: commitSelection == null ? start : null);
+      final media = Media(
+        url,
+        start: isFileSource || commitSelection == null ? start : null,
+      );
       await player!.open(media, play: false);
       if (_opening != opening || player == null || sbPageClosed) return;
       if (commitSelection?.call() == false) return;
       start = null;
+      committed = true;
       await onPlay();
     } finally {
-      if (_opening == opening) _opening = null;
+      if (_opening == opening) {
+        _opening = null;
+        // A fast marker lookup can finish before player creation or track commit.
+        if (committed && blockListener == null) initSkip();
+      }
     }
   }
 
@@ -338,6 +350,7 @@ mixin BaseAudioController<T>
     subscriptions?.forEach((e) => e.cancel());
     subscriptions?.clear();
     subscriptions = null;
+    cancelBlockListener();
     player?.dispose();
     player = null;
     animController.dispose();

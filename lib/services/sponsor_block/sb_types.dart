@@ -162,6 +162,11 @@ enum SbEnginePhase {
 }
 
 class SbEngineStatus {
+  static String aheadDetail(double leadSec) {
+    final seconds = leadSec.floor();
+    return '已读取前方 ${seconds ~/ 60}分${seconds % 60}秒音频，随播放继续';
+  }
+
   final SbEnginePhase phase;
   final String? bvid;
   final int? cid;

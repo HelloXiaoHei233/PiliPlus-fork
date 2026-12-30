@@ -82,7 +82,7 @@ abstract final class MultiThreadProxy {
     _trackFor(url)?.dispose();
   }
 
-  static _Track? _trackFor(String? url) {
+  static _Track? _trackFor(String? url, {bool includeReleased = false}) {
     final server = _server;
     if (server == null || url == null) return null;
     final uri = Uri.tryParse(url);
@@ -93,10 +93,13 @@ abstract final class MultiThreadProxy {
       return null;
     }
     final track = _entries[uri.pathSegments.single];
-    return track == null || track.disposed ? null : track;
+    return track == null || (!includeReleased && track.disposed) ? null : track;
   }
 
   static TrackStatus? status(String? url) => _trackFor(url)?.status;
+
+  /// A passive counter shared with the owning player. No links or headers.
+  static TrackDelivery? delivery(String? url) => _trackFor(url)?.delivery;
 
   static bool invalidated(String? url) {
     final server = _server;
@@ -166,6 +169,39 @@ abstract final class MultiThreadProxy {
       cancelAll(keepAudio: previousAudioUrl);
     }
     if (parallel) _semaphore.limit = count;
+    return _register(
+      server, url, item,
+      isAudio: isAudio,
+      concurrency: count,
+      serial: !parallel,
+      originalsOnly: originalsOnly,
+      overseas: overseas,
+    );
+  }
+
+  // An explicit single-track edit must not send the *other* track's retired
+  // token back to mpv. Issue a fresh token without cancelling unrelated tracks.
+  static String reissueForEdit(String url) {
+    final track = _trackFor(url, includeReleased: true);
+    if (track == null || !track.disposed) return url;
+    return _register(
+      _server!, track.selected, track.item,
+      isAudio: track.isAudio,
+      concurrency: track.concurrency,
+      serial: track.serial,
+      originalsOnly: track.resolver.originalsOnly,
+      overseas: track.resolver.overseas,
+    );
+  }
+
+  static String _register(
+    HttpServer server, String url, BaseItem item, {
+    required bool isAudio,
+    required int concurrency,
+    required bool serial,
+    required bool originalsOnly,
+    required bool overseas,
+  }) {
     final resolver = CdnResolver(
       selected: url,
       originalsOnly: originalsOnly,
@@ -176,7 +212,7 @@ abstract final class MultiThreadProxy {
     final token = base64Url.encode(
       List.generate(16, (_) => _random.nextInt(256)),
     );
-    _entries[token] = _Track(item, resolver, isAudio, count, !parallel, url)
+    _entries[token] = _Track(item, resolver, isAudio, concurrency, serial, url)
       ..preload();
     while (_entries.length > _maxEntries) {
       final key = _entries.keys.firstWhere(
@@ -236,6 +272,7 @@ abstract final class MultiThreadProxy {
       if (match[2]!.isNotEmpty) reqEnd = int.parse(match[2]!);
     }
 
+    final coverage = track.delivery._coverage;
     final int total;
     try {
       total = await track.load();
@@ -318,12 +355,15 @@ abstract final class MultiThreadProxy {
           await Future.any<void>([socket.flush(), reader.whenCancelled]);
           reader.throwIfCancelled();
           position += data.length;
-          track.advance(position);
+          track.advance(position, coverage);
         }
       }
       await socket.close();
     } catch (e) {
       error = e;
+      if (!isSidecar && !reader.isCancelled && e is! CancelledException) {
+        track.delivery._failures++;
+      }
       if (kDebugMode && e is! CancelledException) {
         debugPrint('MultiThreadProxy serve error: $e');
       }
@@ -383,6 +423,55 @@ class _Range extends ByteRange {
   double get duration => endTime - startTime;
 }
 
+/// Counts bytes flushed to a player GET, not speculative downloads or AI reads.
+final class TrackDelivery {
+  int _bytes = 0;
+  int _failures = 0;
+  int _repairs = 0;
+  final _age = Stopwatch();
+
+  // A retry can reuse this URL. Snapshot the window when a GET arrives so
+  // late flushes from an older open never count towards the new deadline.
+  List<(int, int)>? _coverage;
+  int _unique = 0;
+  int get startupBytes => _unique;
+
+  void beginOpen() {
+    _coverage = [];
+    _unique = 0;
+  }
+
+  void finishOpen() => _coverage = null;
+
+  // Merge half-open intervals. mpv may probe the tail and return to the
+  // beginning, so neither a byte sum nor the largest file offset is enough.
+  void _flushed(List<(int, int)>? window, int from, int to) {
+    _bytes += to - from;
+    _age
+      ..reset()
+      ..start();
+    if (window == null || !identical(window, _coverage)) return;
+    for (var i = window.length - 1; i >= 0; i--) {
+      final (a, b) = window[i];
+      if (b < from || a > to) continue;
+      if (a <= from && b >= to) return;
+      window.removeAt(i);
+      _unique -= b - a;
+      from = min(from, a);
+      to = max(to, b);
+    }
+    // Bound work even if a client keeps requesting disjoint probes.
+    if (window.length >= 64) return;
+    window.add((from, to));
+    _unique += to - from;
+  }
+
+  int get bytes => _bytes;
+  int get failures => _failures;
+  int get repairs => _repairs;
+  int? get idleMs => _age.isRunning ? _age.elapsedMilliseconds : null;
+}
+
 /// 一路媒体流：分段索引、缓冲、预读调度
 class _Track {
   final BaseItem item;
@@ -391,6 +480,7 @@ class _Track {
   final int concurrency;
   final bool serial;
   final buffer = MediaBuffer();
+  final delivery = TrackDelivery();
 
   CancelToken? reader;
   final sidecarReaders = <CancelToken>{};
@@ -640,7 +730,8 @@ class _Track {
     _ensureBuffer();
   }
 
-  void advance(int position) {
+  void advance(int position, List<(int, int)>? coverage) {
+    delivery._flushed(coverage, _cursor, position);
     _cursor = position;
     _prune();
     _ensureBuffer();
@@ -682,6 +773,7 @@ class _Track {
   void dispose() {
     if (disposed) return;
     disposed = true;
+    delivery.finishOpen();
     _session.cancel();
     _fill.cancel();
     reader?.cancel();
@@ -824,13 +916,18 @@ class _Track {
       try {
         while (!fill.isCancelled && generation == _generation) {
           final ahead = _aheadSeconds;
-          final demand =
-              _cursor <= _readerEnd &&
-              reader?.isCancelled == false &&
-              !buffer.contains(_cursor);
-          // A previously prefetched block may have been evicted before use.
-          if (demand && _rangeIndexAt(_cursor) < _nextIndex) {
-            _restart(_cursor);
+          final window = buffer.window(
+            _cursor,
+            readerEnd: reader?.isCancelled == false ? _readerEnd : -1,
+            scheduledThrough: _nextIndex == 0 ? -1 : _ranges[_nextIndex - 1].end,
+          );
+          final demand = window.demand;
+          // Check before EOF: even the very last scheduled block can be missing.
+          if (window.overrun) {
+            if (demand) {
+              delivery._repairs++;
+              _restart(_cursor);
+            }
             break;
           }
           if (_nextIndex >= _ranges.length) break;
@@ -841,7 +938,7 @@ class _Track {
                 : MultiThreadProxy._maxVideoBufferBytes;
             if (_ranges[_nextIndex].start - _cursor >= limit ~/ 2) break;
           }
-          var projectedEnd = _secondsAt(buffer.bufferedEnd(_cursor) + 1);
+          var projectedEnd = _secondsAt(window.gap);
           if (!demand && projectedEnd - current >= ahead) break;
           final windowSize = _started && !serial && ahead > 0
               ? (isAudio ? 4 : 3)

@@ -27,9 +27,14 @@ import 'package:PiliPlus/plugin/pl_player/models/fullscreen_mode.dart';
 import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_repeat.dart';
 import 'package:PiliPlus/plugin/pl_player/models/play_status.dart';
+import 'package:PiliPlus/plugin/pl_player/models/playback_output.dart';
 import 'package:PiliPlus/plugin/pl_player/models/video_fit_type.dart';
+import 'package:PiliPlus/plugin/pl_player/models/vod_startup.dart';
+import 'package:PiliPlus/plugin/pl_player/models/vod_stall.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
 import 'package:PiliPlus/plugin/pl_player/utils/fullscreen.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/vod_clocks.dart';
+import 'package:PiliPlus/plugin/pl_player/utils/vod_trace.dart';
 import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/plugin/pl_player/widgets/screenshot_layout.dart';
 import 'package:PiliPlus/services/service_locator.dart';
@@ -415,6 +420,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   // 弹幕相关配置
   late final enableTapDm = PlatformUtils.isMobile && Pref.enableTapDm;
+  late final enableTwoFingerDoubleTapDm =
+      PlatformUtils.isMobile && Pref.enableTwoFingerDoubleTapDm;
   late RuleFilter filters = Pref.danmakuFilterRule;
   // 关联弹幕控制器
   DanmakuController<DanmakuExtra>? danmakuController;
@@ -558,7 +565,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   static void setPlayCallBack(
     PlayCallback? playCallBack, {
     PlayOwner? playOwner,
+    VoidCallback? onExternalPause,
   }) {
+    _externalPause = onExternalPause;
     _playCallBack = playCallBack;
     _playOwner = playOwner;
   }
@@ -566,6 +575,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   static PlayOwner? _playOwner;
   static PlayOwner? get playOwner => _playOwner;
   static PlayCallback? _playCallBack;
+  static VoidCallback? _externalPause;
 
   static Future<void>? playIfExists() {
     return _playCallBack?.call();
@@ -580,9 +590,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     bool notify = true,
     bool isInterrupt = false,
   }) {
-    if (_instance?.playerStatus.isPlaying ?? false) {
-      return _instance?.pause(notify: notify, isInterrupt: isInterrupt);
+    final controller = _instance;
+    if (controller == null) return null;
+    if (notify) _externalPause?.call();
+    if (controller.playerStatus.isPlaying ||
+        (controller.pendingAutoPlay && controller._networkVideo) ||
+        controller._startup.pending) {
+      return controller.pause(notify: notify, isInterrupt: isInterrupt);
     }
+    // A failed player is already paused while the page fetches a replacement.
+    if (notify) controller._pauseRevision++;
     return null;
   }
 
@@ -603,7 +620,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   Box video = GStorage.video;
 
-  bool visible = true;
+  bool _visible = true;
+  bool get visible => _visible;
+  set visible(bool value) {
+    if (_visible != value) _stall.interrupt();
+    _visible = value;
+  }
 
   DeviceOrientation? _orientation;
   late final checkIsAutoRotate = Platform.isAndroid && mode != .gravity;
@@ -701,13 +723,212 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   Future<void> Function(Duration?, bool?)? _onExpired;
   PlayOwner? _sourceOwner;
   PlayOwner? get sourceOwner => _sourceOwner;
+  int? _reopening;
   bool get pendingAutoPlay =>
-      _processing && _autoPlay && _sourceOwner == _playOwner;
+      (_processing || _reopening != null) && _autoPlay && _sourceOwner == _playOwner;
   bool Function()? _sourceCurrent;
+  bool Function()? _pageShowing;
+  final _startup = VodStartup();
+  final _stall = VodStall();
+  final _stallClock = Stopwatch()..start();
+  TrackDelivery? _delivery;
+  int _lastFailures = 0;
+  int _lastRepairs = 0;
+  bool _reportedMissingClock = false;
+  int _seekRevision = 0;
+  int? _seeking;
+  int _audioModeRevision = 0;
+  int _pauseRevision = 0;
+  int get pauseRevision => _pauseRevision;
+  late final _output = PlaybackOutput(hwdec: hwdec);
+  ValueChanged<Duration>? _onStartupFailure;
+
+  bool _ownsSource(int source) =>
+      _playerCount > 0 &&
+      _timeline.current(source) &&
+      _sourceOwner == _playOwner &&
+      (_sourceCurrent?.call() ?? true);
+
+  bool get _networkVideo =>
+      !isLive && dataSource is NetworkSource && !onlyPlayAudio.value;
+
+  bool get _foregroundVideo =>
+      _networkVideo && visible && (_pageShowing?.call() ?? true);
+
+  bool get canSkipPosition =>
+      !_processing && _reopening == null && !dataStatus.error &&
+      !(positionInMilliseconds == 0 && _timeline.suppressOpenReset);
+
+  bool ownsPlaybackFor(String tag) =>
+      _sourceOwner?.tag == tag && _ownsSource(_timeline.source);
+
+  Duration? pendingPositionFor(String tag) {
+    if (!ownsPlaybackFor(tag)) return null;
+    return _timeline.pending?.position ?? (_startup.pending ? _startup.start : null);
+  }
+
+  void _watchStartup(int source, Duration start, {bool retry = false}) {
+    _startup.begin(
+      source,
+      start,
+      enabled: _autoPlay && _networkVideo,
+      retry: retry,
+      readVideo: () {
+        final player = _videoPlayerController;
+        if (player == null ||
+            player.disposed ||
+            !_ownsSource(source) ||
+            !_autoPlay ||
+            !_networkVideo ||
+            _processing ||
+            _reopening != null ||
+            isSeeking.value ||
+            _seeking != null) {
+          return null;
+        }
+        final times = readVideoTimes(player);
+        return (
+          reader: times?.reader,
+          end: times?.end,
+          delivered: _delivery?.startupBytes ?? 0,
+        );
+      },
+      onExtended: () => _traceTrack(source, VodEvent.startupExtended),
+      onTimeout: () {
+        if (!_ownsSource(source) || !_autoPlay || !_networkVideo) return;
+        _failStartup(source, _startup.start, VodEvent.timeout);
+      },
+    );
+  }
+
+  void setOnlyPlayAudio(
+    bool enabled, {
+    required void Function(Duration position, bool playing) reopen,
+  }) {
+    final player = _videoPlayerController;
+    final source = _timeline.source;
+    if (player == null ||
+        isLive ||
+        dataStatus.error ||
+        !_ownsSource(source) ||
+        _timeline.beforeOpen ||
+        onlyPlayAudio.value == enabled) {
+      return;
+    }
+    _audioModeRevision++;
+    _stall.interrupt();
+    _startup.cancel();
+    onlyPlayAudio.value = enabled;
+    if (!enabled && player.state.tracks.video.length <= 2) {
+      // Audio-only opens may have no video track. The new source owns its timer.
+      reopen(resumePosition, _autoPlay && !playerStatus.isCompleted);
+      return;
+    }
+    player.setProperty('file-local-options/vid', enabled ? 'no' : 'auto');
+    if (!enabled && !playerStatus.isCompleted) {
+      _watchStartup(source, resumePosition);
+    }
+  }
+
+  void _failStartup(int source, Duration start, VodEvent reason) {
+    _startup.cancel();
+    _stall.interrupt();
+    _timeline.invalidate();
+    dataStatus.value = .error;
+    if (!_networkVideo) return;
+    VodTrace.log(source, reason);
+    if (_autoPlay) {
+      _autoPlay = false;
+      // A late successful open must not start behind the retry button.
+      _videoPlayerController?.pause();
+    }
+    _onStartupFailure?.call(start);
+  }
 
   Duration get resumePosition => _timeline.resumeAt(
     _videoPlayerController?.state.position ?? Duration.zero,
   );
+
+  void _beginObservation(int source, {required bool automatic}) {
+    _stall.open(source, automatic: automatic);
+    _seeking = null;
+    _reportedMissingClock = false;
+    _delivery = _networkVideo ? MultiThreadProxy.delivery(dataSource.videoSource) : null;
+    _delivery?.beginOpen();
+    _lastFailures = _delivery?.failures ?? 0;
+    _lastRepairs = _delivery?.repairs ?? 0;
+  }
+
+  void _traceTrack(int source, VodEvent event, {int? lagMs}) {
+    if (!VodTrace.enabled) return;
+    VodTrace.log(
+      source,
+      event,
+      track: VodTrack.video,
+      idleMs: _delivery?.idleMs,
+      failures: _delivery?.failures,
+      repairs: _delivery?.repairs,
+      lagMs: lagMs,
+    );
+  }
+
+  // Stream errors can arrive a long time before the user reaches the gap.
+  // Only sample the native demux state after an error, never on every frame.
+  void _checkVideoTrack(int source, Player player, Duration sample) {
+    final delivery = _delivery;
+    if (delivery != null) {
+      if (_lastRepairs != delivery.repairs) {
+        _lastRepairs = delivery.repairs;
+        _traceTrack(source, VodEvent.gapRepair);
+      }
+      if (_lastFailures != delivery.failures) {
+        _lastFailures = delivery.failures;
+        _stall.deliveryFailed(source);
+        _traceTrack(source, VodEvent.trackError);
+      }
+    }
+    if (!_stall.suspect || !_startup.confirmed(source)) return;
+    final state = player.state;
+    final eligible = _ownsSource(source) &&
+        _foregroundVideo &&
+        dataSource.audioSource?.isNotEmpty == true &&
+        _autoPlay && !_processing && _reopening == null &&
+        !isSeeking.value && _seeking == null && _timeline.pending == null &&
+        state.playing && !state.completed && !state.buffering &&
+        (state.videoParams.dw ?? 0) > 0 && (state.videoParams.dh ?? 0) > 0;
+    VodClocks? clocks;
+    final action = _stall.observe(
+      source: source,
+      now: _stallClock.elapsed,
+      position: sample,
+      duration: state.duration,
+      eligible: eligible,
+      delivered: delivery?.bytes ?? 0,
+      read: () {
+        clocks = readVodClocks(player);
+        if (clocks == null && !_reportedMissingClock) {
+          _reportedMissingClock = true;
+          _traceTrack(source, VodEvent.clockUnavailable);
+        }
+        return clocks;
+      },
+    );
+    if (action == null) return;
+    final lag = ((clocks!.audio - clocks!.videoEnd) * 1000).round();
+    final start = resumePosition;
+    if (action == StallAction.reopen &&
+        !_expired &&
+        !MultiThreadProxy.invalidated(dataSource.videoSource) &&
+        !MultiThreadProxy.invalidated(dataSource.audioSource) &&
+        player.current.isNotEmpty) {
+      _traceTrack(source, VodEvent.stallReopen, lagMs: lag);
+      _refreshAt(player, player.current.last.copyWith(start: start), start, true);
+    } else {
+      // Never loop on a second failure or keep opening a known stale URL.
+      _traceTrack(source, VodEvent.stallManual, lagMs: lag);
+      _failStartup(source, start, VodEvent.failed);
+    }
+  }
   bool _processing = false;
   bool get processing => _processing;
 
@@ -741,12 +962,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     bool autoFullScreenFlag = false,
     int? rotate,
     Future<void> Function(Duration?, bool?)? onExpired,
+    ValueChanged<Duration>? onStartupFailure,
     bool Function()? isCurrent,
+    bool Function()? pageShowing,
   }) async {
     if (_playerCount == 0) return;
     final owner = _sourceOwner = _playOwner;
     _sourceCurrent = isCurrent;
+    _pageShowing = pageShowing;
     _onExpired = onExpired;
+    _onStartupFailure = onStartupFailure;
     final setup = _setup = Object();
     final source = _timeline.beginOpen(
       seekTo ?? Duration.zero,
@@ -765,8 +990,11 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       this.height = height;
       this.dataSource = dataSource;
       _autoPlay = autoplay;
+      _reopening = null;
+      _beginObservation(source, automatic: false);
       // 初始化数据加载状态
       dataStatus.value = DataStatus.loading;
+      _watchStartup(source, seekTo ?? Duration.zero);
       // 初始化全屏方向
       _isVertical = isVertical ?? false;
       _aid = aid;
@@ -823,8 +1051,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       if (current()) onInit?.call();
     } catch (err, stackTrace) {
       if (!current()) return;
-      _timeline.invalidate();
-      dataStatus.value = DataStatus.error;
+      _failStartup(source, seekTo ?? Duration.zero, VodEvent.failed);
       if (kDebugMode) {
         debugPrint(stackTrace.toString());
         debugPrint('plPlayer err:  $err');
@@ -928,13 +1155,24 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     assert(_videoController == null);
 
+    if (Platform.isAndroid) {
+      player.onLoadHooks.add(() {
+        _output.onLoad(
+          player.current.lastOrNull,
+          () => player.getProperty('path'),
+        );
+        if (VodTrace.enabled && _networkVideo) {
+          VodTrace.log(
+            _timeline.source,
+            VodEvent.surface,
+            deferred: _output.androidAttachSurfaceAfterVideoParameters,
+          );
+        }
+      });
+    }
     _videoController = await VideoController.create(
       player,
-      configuration: VideoControllerConfiguration(
-        enableHardwareAcceleration: hwdec != null,
-        androidAttachSurfaceAfterVideoParameters: false,
-        hwdec: hwdec,
-      ),
+      configuration: _output,
     );
 
     if (Platform.isAndroid) {
@@ -951,6 +1189,25 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   late final buffer = Pref.initBuffer(_playbackSpeed.value);
   late final liveBuffer = Pref.initLiveBuffer();
+
+  void _prepareOutput(Media media) {
+    final source = dataSource;
+    final video = Platform.isAndroid &&
+        !isLive &&
+        !onlyPlayAudio.value &&
+        !(source is FileSource && source.audioOnly);
+    final previous = video ? _videoController?.rect.value : null;
+    _output.prepare(
+      media: media,
+      pausedVideo: !_autoPlay,
+      hasTexture: previous?.isEmpty == false,
+      // Cache metadata may only have a 1x1 placeholder. Keep the existing
+      // paused-frame policy for local files, not the network resize heuristic.
+      previous: source is NetworkSource ? previous : null,
+      width: width,
+      height: height,
+    );
+  }
 
   // 配置播放器
   Future<void> _createVideoController(
@@ -1003,15 +1260,22 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
     if (!current()) return;
     assert(!isLive || seekTo == null);
-    _timeline.startingPlayerOpen(source);
-    await player.open(
-      Media(
-        video,
-        start: seekTo,
-        extras: extras.isEmpty ? null : extras,
-      ),
-      play: false,
+    final media = Media(
+      video,
+      start: seekTo,
+      extras: extras.isEmpty ? null : extras,
     );
+    _prepareOutput(media);
+    if (VodTrace.enabled && _networkVideo) {
+      VodTrace.log(
+        source,
+        VodEvent.open,
+        videoProxy: MultiThreadProxy.status(dataSource.videoSource) != null,
+        audioProxy: MultiThreadProxy.status(dataSource.audioSource) != null,
+      );
+    }
+    _timeline.startingPlayerOpen(source);
+    await player.open(media, play: false);
   }
 
   bool get _expired =>
@@ -1019,32 +1283,65 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       (MultiThreadProxy.expired(dataSource.videoSource) ||
           MultiThreadProxy.expired(dataSource.audioSource));
 
-  Future<void>? refreshPlayer() {
+  Future<void>? refreshPlayer({bool automatic = false}) {
     if (_sourceOwner != _playOwner ||
         dataSource is FileSource ||
+        ((_processing || _reopening != null || dataStatus.error) && _networkVideo) ||
         _timeline.beforeOpen) {
       return null;
     }
-    if (_expired) return _onExpired!(null, null);
+    if (_expired) {
+      _startup.cancel();
+      VodTrace.log(_timeline.source, VodEvent.renew);
+      return _onExpired!(null, null);
+    }
     if (_videoPlayerController case final ctr? when (ctr.current.isNotEmpty)) {
       final media = ctr.current.last;
       if (isLive) return ctr.open(media, play: true);
-      final start = _timeline.resumeAt(ctr.state.position);
-      return _refreshAt(ctr, media.copyWith(start: start), start);
+      if (!(_sourceCurrent?.call() ?? true)) return null;
+      // Renewal above is not a retry of this URL. Charge only an admitted open.
+      final source = _timeline.source;
+      if (automatic &&
+          _networkVideo &&
+          _startup.confirmed(source) &&
+          _stall.recovery() == StallAction.manual) {
+        _failStartup(source, resumePosition, VodEvent.stallManual);
+        return null;
+      }
+      final start = _startup.pending
+          ? _startup.start
+          : _timeline.resumeAt(ctr.state.position);
+      return _refreshAt(ctr, media.copyWith(start: start), start, automatic);
     }
     return null;
   }
 
-  Future<void> _refreshAt(Player player, Media media, Duration start) async {
+  Future<void> _refreshAt(
+    Player player,
+    Media media,
+    Duration start,
+    bool automatic,
+  ) async {
     final source = _timeline.beginOpen(start, positionInMilliseconds);
     _seeks.add(_timeline.pending!);
+    _autoPlay = true;
+    _reopening = source;
+    _beginObservation(source, automatic: automatic);
+    _watchStartup(source, start, retry: automatic);
+    _prepareOutput(media);
+    VodTrace.log(source, VodEvent.retry);
     try {
       _timeline.startingPlayerOpen(source);
-      await player.open(media, play: true);
-      if (_timeline.current(source)) _observeOpenedSource(source, player);
-    } catch (_) {
-      if (_timeline.current(source)) _timeline.invalidate();
-      rethrow;
+      await player.open(media, play: false);
+      if (!_ownsSource(source)) return;
+      _observeOpenedSource(source, player);
+      if (_autoPlay) await player.play();
+    } catch (error) {
+      if (!_ownsSource(source)) return;
+      _failStartup(source, start, VodEvent.failed);
+      if (kDebugMode) debugPrint('Video retry failed: ${error.runtimeType}');
+    } finally {
+      if (_reopening == source) _reopening = null;
     }
   }
 
@@ -1143,6 +1440,8 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
       ///completed
       stream.completed.listen((bool completed) {
         if (completed) {
+          _stall.interrupt();
+          if (player.state.completed && !_timeline.beforeOpen) _startup.cancel();
           playerStatus = .completed;
           _startWakeLockTimer();
 
@@ -1156,6 +1455,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
       /// position
       stream.position.listen((Duration position) {
+        if (position == Duration.zero && _timeline.suppressOpenReset) return;
         final posInSeconds = position.inSeconds;
 
         if (posInSeconds != this.position.value) {
@@ -1173,6 +1473,7 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         }
       }),
       stream.duration.listen((Duration duration) {
+        if (duration == Duration.zero && _timeline.suppressOpenReset) return;
         updateDuration(duration);
         _updateIOSPip();
       }),
@@ -1186,6 +1487,17 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           _updatePlaybackState();
         }
       }),
+      if (VodTrace.enabled)
+        stream.videoParams.listen((params) {
+          if (_networkVideo && (params.dw ?? 0) > 0 && (params.dh ?? 0) > 0) {
+            VodTrace.log(
+              _timeline.source,
+              VodEvent.output,
+              width: params.dw,
+              height: params.dh,
+            );
+          }
+        }),
       if (kDebugMode)
         stream.log.listen(((PlayerLog log) {
           if (log.level == 'error' || log.level == 'fatal') {
@@ -1217,6 +1529,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
           }
           return;
         }
+        if (_networkVideo && _stall.signal(source, event)) {
+          VodTrace.log(source, VodEvent.trackError, track: VodTrack.unknown);
+        }
         if (event.startsWith("Failed to open https://") ||
             event.startsWith("Can not open external file https://") ||
             //tcp: ffurl_read returned 0xdfb9b0bb
@@ -1228,29 +1543,52 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
                     event.startsWith(
                       "Can not open external file http://127.0.0.1:",
                     )))) {
-          EasyThrottle.throttle(
-            'controllerStream.error.listen',
-            const Duration(milliseconds: 10000),
-            () => Timer(const Duration(milliseconds: 3000), () {
-              // if (kDebugMode) {
-              //   debugPrint("isBuffering.value: ${isBuffering.value}");
-              // }
-              // if (kDebugMode) {
-              //   debugPrint("_buffered.value: ${_buffered.value}");
-              // }
-              if (_timeline.current(source) &&
-                  _autoPlay &&
-                  _sourceOwner == _playOwner &&
-                  (_sourceCurrent?.call() ?? true) &&
-                  (_expired || (isBuffering.value && buffered.value == 0))) {
-                SmartDialog.showToast(
-                  '视频链接打开失败，重试中',
-                  displayTime: const Duration(milliseconds: 500),
-                );
-                refreshPlayer();
-              }
-            }),
-          );
+          if (VodTrace.enabled) {
+            final audio = dataSource.audioSource;
+            VodTrace.log(
+              source,
+              event.startsWith('tcp:') ? VodEvent.readError : VodEvent.openError,
+              track: audio != null && audio.isNotEmpty && event.contains(audio)
+                  ? VodTrack.audio
+                  : event.contains(dataSource.videoSource)
+                  ? VodTrack.video
+                  : VodTrack.unknown,
+            );
+          }
+          final modeRevision = _audioModeRevision;
+          final pauseRevision = _pauseRevision;
+          final seekRevision = _seekRevision;
+          void retry() {
+            if (!_ownsSource(source) || !_autoPlay ||
+                (_networkVideo && (!_foregroundVideo ||
+                    isSeeking.value || _seeking != null || _reopening != null)) ||
+                pauseRevision != _pauseRevision ||
+                seekRevision != _seekRevision ||
+                modeRevision != _audioModeRevision) {
+              return;
+            }
+            if (!_expired &&
+                !(isBuffering.value && (buffered.value == 0 || _startup.pending))) {
+              return;
+            }
+            if (refreshPlayer(automatic: true) != null) {
+              SmartDialog.showToast(
+                '视频链接打开失败，重试中',
+                displayTime: const Duration(milliseconds: 500),
+              );
+            }
+          }
+
+          if (_startup.pending) {
+            _startup.scheduleRetry(source, retry);
+          } else if (!_networkVideo || _startup.confirmed(source)) {
+            // A cancelled, unconfirmed open is not a mid-playback failure.
+            EasyThrottle.throttle(
+              'controllerStream.error.listen',
+              const Duration(seconds: 10),
+              () => Timer(VodStartup.retryDelay, retry),
+            );
+          }
         } else if (event.startsWith('Could not open codec')) {
           SmartDialog.showToast('无法加载解码器, $event，可能会切换至软解');
         } else if (!onlyPlayAudio.value) {
@@ -1285,7 +1623,26 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     _timeline.opened(source);
     // Do not reuse the UI listener: it also receives queued old-source events.
     _scanPositions = player.stream.position.listen(
-      (sample) => _timeline.observe(source, sample.inMilliseconds),
+      (sample) {
+        _timeline.observe(source, sample.inMilliseconds);
+        if (!_timeline.current(source)) return;
+        if (!_startup.pending) {
+          _checkVideoTrack(source, player, sample);
+          return;
+        }
+        final state = player.state;
+        if (_startup.observe(
+          source,
+          sample,
+          hasVideo: state.playing &&
+              !state.buffering &&
+              (state.videoParams.dw ?? 0) > 0 &&
+              (state.videoParams.dh ?? 0) > 0,
+        )) {
+          _delivery?.finishOpen();
+          VodTrace.log(source, VodEvent.progress);
+        }
+      },
     );
   }
 
@@ -1304,12 +1661,16 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   /// 跳转至指定位置。只通知最后一次成功提交的落点，不跟随拖动预览。
   Future<void> seekTo(Duration position, {bool requireCommit = false}) async {
     final player = _videoPlayerController;
-    if (_playerCount == 0 || player == null) {
+    if (_playerCount == 0 || player == null || player.disposed) {
       if (requireCommit) throw StateError('播放器尚未就绪');
       return;
     }
     final request = _timeline.request();
     final origin = positionInMilliseconds;
+    final seek = _seeking = ++_seekRevision;
+    // New errors must not coalesce with the now obsolete pre-seek timer.
+    _startup.cancelRetry();
+    _stall.interrupt();
 
     _heartDuration = position.inSeconds;
 
@@ -1323,11 +1684,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
         if (requireCommit) throw StateError('跳转目标已变更');
         return;
       }
+      _startup.seek(
+        request.$1,
+        position,
+        landingPending: () => !target.confirmed && !target.expired,
+      );
       _seeks.add(target);
       _updateIOSPip(position);
     } catch (e) {
       if (requireCommit) rethrow;
       if (kDebugMode) debugPrint('seek failed: $e');
+    } finally {
+      if (_seeking == seek) _seeking = null;
     }
   }
 
@@ -1357,18 +1725,38 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     if (_playerCount == 0 || _playOwner == null || _sourceOwner != _playOwner) {
       return;
     }
+    if (dataStatus.error && _networkVideo) return;
     if (!_processing && _expired) {
       return _onExpired!(repeat ? Duration.zero : null, true);
     }
     _autoPlay = true;
+    // Pre-initialized media can be opened paused until the user presses play.
+    if (!_startup.pending &&
+        _networkVideo &&
+        !_startup.confirmed(_timeline.source)) {
+      _watchStartup(_timeline.source, resumePosition);
+    }
     // 播放时自动隐藏控制条
     if (hideControls) controls = false;
-    // repeat为true，将从头播放
+    // During pre-init the native instance may still hold the previous file.
+    // _initializePlayer consumes the intent once this open is ready.
+    if (_processing && dataStatus.loading && !isLive) return;
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return;
+    final source = _timeline.source;
     if (repeat) {
       await seekTo(Duration.zero);
+      // A different episode can reuse the same native player during seek.
+      if (!_autoPlay ||
+          !_ownsSource(source) ||
+          player != _videoPlayerController ||
+          player.disposed) {
+        return;
+      }
     }
 
-    await _videoPlayerController?.play();
+    await player.play();
+    if (!_autoPlay || !_timeline.current(source) || player.disposed) return;
 
     audioSessionHandler?.setActive(true);
 
@@ -1377,7 +1765,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
 
   /// 暂停播放
   Future<void> pause({bool notify = true, bool isInterrupt = false}) async {
-    if (notify) _autoPlay = false;
+    if (notify) {
+      _stall.interrupt();
+      _pauseRevision++;
+      if (_startup.pending) VodTrace.log(_timeline.source, VodEvent.pause);
+      _startup.cancel();
+      _autoPlay = false;
+    }
     await _videoPlayerController?.pause();
     playerStatus = .paused;
 
@@ -1509,15 +1903,40 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
   }
 
-  bool get isCompleted =>
-      videoPlayerController!.state.completed ||
-      durationInMilliseconds - positionInMilliseconds <= 50;
+  bool get isCompleted {
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return false;
+    return player.state.completed ||
+        (durationInMilliseconds > 0 &&
+            durationInMilliseconds - player.state.position.inMilliseconds <= 50);
+  }
+
+  void toggleDanmaku() {
+    final newVal = !enableShowDanmakuAdaptive.value;
+    enableShowDanmakuAdaptive.value = newVal;
+    if (!tempPlayerConf) {
+      setting.put(
+        isLive
+            ? SettingBoxKey.enableShowLiveDanmaku
+            : SettingBoxKey.enableShowDanmaku,
+        newVal,
+      );
+    }
+  }
 
   // 双击播放、暂停
   Future<void> onDoubleTapCenter() async {
+    // Only explicit play gestures route failures back to the owning page.
+    // Lifecycle-driven play() must not silently open a failed link.
+    if (!isLive && dataStatus.error && _sourceOwner == _playOwner) {
+      await playIfExists();
+      return;
+    }
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return;
     if (!isLive && isCompleted) {
       await play(repeat: true, hideControls: false);
-    } else if (videoPlayerController!.state.playing) {
+    } else if (player.state.playing) {
       await pause();
     } else {
       await play(hideControls: false);
@@ -1536,12 +1955,12 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void onForward(Duration duration) {
-    onForwardBackward(videoPlayerController!.state.position + duration);
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return;
+    onForwardBackward(player.state.position + duration);
   }
 
-  void onBackward(Duration duration) {
-    onForwardBackward(videoPlayerController!.state.position - duration);
-  }
+  void onBackward(Duration duration) => onForward(-duration);
 
   void multiBackwardStart([_]) {
     isSeeking.value = true;
@@ -1558,9 +1977,18 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   void onForwardBackward(Duration duration) {
-    seekTo(
-      duration.clamp(Duration.zero, videoPlayerController!.state.duration),
-    ).whenComplete(play);
+    final player = _videoPlayerController;
+    if (player == null || player.disposed) return;
+    final source = _timeline.source;
+    final pause = _pauseRevision;
+    seekTo(duration.clamp(Duration.zero, player.state.duration)).then((_) {
+      if (_ownsSource(source) &&
+          pause == _pauseRevision &&
+          player == _videoPlayerController &&
+          !player.disposed) {
+        return play();
+      }
+    });
   }
 
   void doubleTapFuc(DoubleTapType type) {
@@ -1795,7 +2223,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     }
 
     _playerCount = 0;
+    _reopening = null;
+    _delivery = null;
+    _stall.interrupt();
+    _startup.cancel();
+    _onStartupFailure = null;
     _sourceCurrent = null;
+    _pageShowing = null;
     _sourceOwner = null;
     _onExpired = null;
     if (removeSafeArea) {

@@ -1051,6 +1051,11 @@ abstract final class Pref {
   static bool get enableTapDm =>
       _setting.get(SettingBoxKey.enableTapDm, defaultValue: true);
 
+  static bool get enableTwoFingerDoubleTapDm => _setting.get(
+    SettingBoxKey.enableTwoFingerDoubleTapDm,
+    defaultValue: true,
+  );
+
   static bool get showTrayIcon =>
       _setting.get(SettingBoxKey.showTrayIcon, defaultValue: true);
 
@@ -1137,4 +1142,7 @@ abstract final class Pref {
 
   static bool get autoWearMedal =>
       _setting.get(SettingBoxKey.autoWearMedal, defaultValue: false);
+
+  static bool get showImageViewProgress =>
+      _setting.get(SettingBoxKey.showImageViewProgress, defaultValue: true);
 }

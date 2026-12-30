@@ -73,22 +73,27 @@ class OfflineAudioController extends GetxController
   @override
   void playIndex(int index) {
     if (index == this.index) return;
+    if (this.index != null) {
+      start = null;
+      videoDetailController = null;
+    }
     this.index = index;
     final entry = playlist![index];
-    final fileSource = FileSource(
-      dir: entry.entryDirPath,
-      typeTag: entry.typeTag!,
-      isMp4: entry.mediaType == 1,
-      hasDashAudio: entry.hasDashAudio,
-    );
+    final fileSource = FileSource.fromEntry(entry);
     updateCurrItem(entry);
-    onOpenMedia(fileSource.audioSource ?? fileSource.videoSource)
-        .whenComplete(() => _initLocalSkipIfNeeded(entry));
+    onOpenMedia(
+      fileSource.audioSource ?? fileSource.videoSource,
+      current: () => identical(audioItem.rawValue, entry),
+      commitSelection: () {
+        _initLocalSkipIfNeeded(entry);
+        return true;
+      },
+    );
   }
 
   void _initLocalSkipIfNeeded(BiliDownloadEntryInfo entry) {
+    resetBlock();
     if (enableBlock) {
-      resetBlock();
       if (entry.segments case final list? when list.isNotEmpty) {
         handleSBData(list);
       }

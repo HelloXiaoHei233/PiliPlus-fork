@@ -178,7 +178,11 @@ class OnlineAudioController extends GetxController
   }
 
   void _querySponsorBlock() {
-    if (!isUgc || !enableSponsorBlock || subId.isEmpty) return;
+    if (!isUgc || !enableSponsorBlock || subId.isEmpty) {
+      // A committed track with no lookup must also retire the previous owner.
+      resetBlock();
+      return;
+    }
     querySponsorBlock(bvid: IdUtils.av2bv(oid.toInt()), cid: subId.first.toInt());
   }
 
@@ -200,7 +204,9 @@ class OnlineAudioController extends GetxController
       final urls = info.playUrl.durl.firstOrNull?.playUrls
           .where(MultiThreadProxy.usableAudio)
           .toList();
-      if (urls != null && urls.isNotEmpty) return VideoUtils.getCdnUrl(urls);
+      if (urls != null && urls.isNotEmpty) {
+        return VideoUtils.getCdnUrl(urls, isAudio: true);
+      }
     }
     return null;
   }

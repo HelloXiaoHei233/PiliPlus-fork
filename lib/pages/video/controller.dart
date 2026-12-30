@@ -26,6 +26,7 @@ import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
 import 'package:PiliPlus/models_new/media_list/media_list.dart';
 import 'package:PiliPlus/models_new/pgc/pgc_info_model/result.dart';
 import 'package:PiliPlus/models_new/video/video_detail/data.dart';
+import 'package:PiliPlus/models_new/video/video_detail/dimension.dart';
 import 'package:PiliPlus/models_new/video/video_detail/episode.dart' as ugc;
 import 'package:PiliPlus/models_new/video/video_pbp/data.dart';
 import 'package:PiliPlus/models_new/video/video_play_info/subtitle.dart';
@@ -51,7 +52,6 @@ import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/utils/accounts.dart';
 import 'package:PiliPlus/utils/connectivity_utils.dart';
 import 'package:PiliPlus/utils/extension/nested_scroll_ext.dart';
-import 'package:PiliPlus/utils/extension/num_ext.dart';
 import 'package:PiliPlus/utils/page_utils.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
@@ -65,7 +65,7 @@ import 'package:PiliPlus/utils/video_utils.dart';
 import 'package:collection/collection.dart';
 import 'package:dio/dio.dart' show Options;
 import 'package:extended_nested_scroll_view/extended_nested_scroll_view.dart'
-    show ExtendedNestedScrollViewState;
+    show ExtendedNestedScrollViewState, NestedScrollPosition;
 import 'package:flutter/foundation.dart' show kDebugMode, compute;
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:flutter_volume_controller/flutter_volume_controller.dart';
@@ -75,18 +75,52 @@ import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart' hide Subtitle;
 
 typedef SubtitleData = ({bool isData, String id});
+typedef PlaybackResume = ({Duration? position, bool? playing});
 
 // Page-local choices outlive a player retry, but not a newer media choice.
 // A covered route may finish fetching; it may not touch the shared tracks.
 class VideoSourceRequests {
   int generation = 0;
-  bool fetching = false;
+  final failedStart = Rxn<Duration>();
+  final _fetching = false.obs;
+  bool get fetching => _fetching.value;
   bool showing = true;
   bool deferred = false;
   bool wasCovered = false;
 
-  int replace({bool fetch = false}) {
-    fetching = fetch;
+  // A failed position belongs to this page, not the shared native player.
+  // A static failure waits for a tap; an explicit retry may survive coverage.
+  PlaybackResume? _pendingResume;
+  int? _playRevision;
+  bool get hasIntent =>
+      failedStart.value != null || _pendingResume?.playing != null;
+
+  void rememberPlay(bool playing, int revision) {
+    _playRevision = playing ? revision : null;
+  }
+
+  bool willPlay(int revision) => _playRevision == revision;
+
+  PlaybackResume selection([Duration? position, bool? playing]) {
+    final failed = failedStart.value;
+    return (
+      position: position ?? failed,
+      playing: playing ?? (failed == null ? null : true),
+    );
+  }
+
+  bool get canRetry => showing && !fetching && failedStart.value != null;
+
+  int replace({
+    bool fetch = false,
+    bool retry = false,
+    PlaybackResume? resume,
+    int? pauseRevision,
+  }) {
+    _pendingResume = fetch ? resume : null;
+    _playRevision = resume?.playing == true ? pauseRevision : null;
+    if (!retry) failedStart.value = null;
+    _fetching.value = fetch;
     deferred = false;
     wasCovered = false;
     return ++generation;
@@ -109,7 +143,9 @@ class VideoSourceRequests {
   }
 
   void finish(int request) {
-    if (generation == request) fetching = false;
+    if (generation != request) return;
+    _pendingResume = null;
+    _fetching.value = false;
   }
 }
 
@@ -223,17 +259,19 @@ class VideoDetailController extends GetxController
 
   PlayerStatus? playerStatus;
 
-  late final scrollKey = GlobalKey<ExtendedNestedScrollViewState>();
+  late final nestedKey = GlobalKey<ExtendedNestedScrollViewState>();
+  ScrollController? _nestedScrollController;
+  ScrollController get nestedScrollController =>
+      _nestedScrollController ??= ScrollController();
+
+  late double ratio;
+  late bool verticalLayout;
   late final RxBool isVertical;
   late final RxDouble scrollRatio = 0.0.obs;
 
-  ScrollController? _scrollCtr;
-  ScrollController get scrollCtr => _scrollCtr ??= ScrollController();
-
+  late double videoHeight;
   late double minVideoHeight;
   late double maxVideoHeight;
-  late double videoHeight;
-  double? tmpVideoHeight;
   late double lastPinnedHeight = maxVideoHeight;
 
   void onSetVideoConstraints(
@@ -246,12 +284,15 @@ class VideoDetailController extends GetxController
     this.maxVideoHeight = maxVideoHeight;
   }
 
-  void refreshPage() {
-    scrollKey.currentState?.refresh();
+  void _refreshPage() {
+    final positions = _nestedScrollController?.positions;
+    if (positions == null || positions.isEmpty) return;
+    (positions.single as NestedScrollPosition).localJumpTo(0);
+    nestedKey.currentState?.refresh();
   }
 
   void animToTop([_]) {
-    scrollKey.currentState?.animToTop();
+    nestedKey.currentState?.animToTop();
   }
 
   bool _needRefreshOnDimensionChanged(bool isVertical) {
@@ -275,10 +316,10 @@ class VideoDetailController extends GetxController
           final part = ugcIntroCtr.videoDetail.value.pages?.firstWhereOrNull(
             (e) => e.cid == cid,
           );
-          if (part != null) {
+          if (part != null && part.dimension != null) {
             final dimension = part.dimension!;
-            width = dimension.width!;
-            height = dimension.height!;
+            width = dimension.width;
+            height = dimension.height;
           } else {
             return;
           }
@@ -286,9 +327,15 @@ class VideoDetailController extends GetxController
           return;
         }
       }
-      final newIsVertical = height > width;
-      if (_scrollCtr?.hasClients != true) {
-        videoHeight = newIsVertical ? maxVideoHeight : minVideoHeight;
+
+      final layoutInfo = Dimension.calcLayoutInfo(width, height);
+      final newRatio = layoutInfo.ratio;
+      final newIsVertical = layoutInfo.isVertical;
+      verticalLayout = layoutInfo.verticalLayout;
+      final needsRefresh = ratio != newRatio;
+      ratio = newRatio;
+
+      if (_nestedScrollController?.hasClients != true) {
         if (isVertical.rawValue != newIsVertical) {
           isVertical.value = newIsVertical;
           _needRefreshOnDimensionChanged(newIsVertical);
@@ -297,48 +344,11 @@ class VideoDetailController extends GetxController
       }
       if (isVertical.rawValue != newIsVertical) {
         isVertical.value = newIsVertical;
-        final newVideoHeight = newIsVertical ? maxVideoHeight : minVideoHeight;
-        if (videoHeight != newVideoHeight) {
-          if (newVideoHeight > videoHeight) {
-            // current minVideoHeight
-            videoHeight = maxVideoHeight;
-            if (_needRefreshOnDimensionChanged(newIsVertical)) {
-              tmpVideoHeight = maxVideoHeight;
-              refreshPage();
-            }
-          } else {
-            // current maxVideoHeight
-            final currentHeight = (maxVideoHeight - scrollCtr.offset)
-                .toPrecision(2);
-            double minVideoHeightPrecise = minVideoHeight.toPrecision(2);
-            if (currentHeight == minVideoHeightPrecise) {
-              videoHeight = minVideoHeight;
-              if (_needRefreshOnDimensionChanged(newIsVertical)) {
-                tmpVideoHeight = minVideoHeight;
-                refreshPage();
-              }
-            } else if (currentHeight < minVideoHeightPrecise) {
-              // expand
-              videoHeight = minVideoHeight;
-              if (_needRefreshOnDimensionChanged(newIsVertical)) {
-                tmpVideoHeight = minVideoHeight;
-                refreshPage();
-              }
-            } else {
-              // collapse
-              videoHeight = minVideoHeight;
-              if (_needRefreshOnDimensionChanged(newIsVertical)) {
-                tmpVideoHeight = minVideoHeight;
-                refreshPage();
-              }
-            }
-          }
+        if (_needRefreshOnDimensionChanged(newIsVertical) || needsRefresh) {
+          _refreshPage();
         }
-      } else {
-        if (scrollCtr.offset != 0 && autoPlay) {
-          tmpVideoHeight = maxVideoHeight;
-          refreshPage();
-        }
+      } else if (needsRefresh) {
+        _refreshPage();
       }
     } catch (_) {}
   }
@@ -427,7 +437,12 @@ class VideoDetailController extends GetxController
     pgcType = args['pgcType'];
     heroTag = args['heroTag'];
     cover = RxString(args['cover'] ?? '');
-    isVertical = RxBool(args['isVertical'] ?? false);
+
+    final Dimension? dimension = args['dimension'];
+    final layoutInfo = dimension?.layoutInfo ?? Dimension.kVideoLayoutInfo;
+    ratio = layoutInfo.ratio;
+    isVertical = RxBool(layoutInfo.isVertical);
+    verticalLayout = layoutInfo.verticalLayout;
 
     sourceType = args['sourceType'] ?? SourceType.normal;
     isFileSource = sourceType == SourceType.file;
@@ -594,6 +609,10 @@ class VideoDetailController extends GetxController
   @override
   Player? get player => plPlayerController.videoPlayerController;
   @override
+  bool get ownsSkipPlayer => plPlayerController.ownsPlaybackFor(heroTag);
+  @override
+  bool get canSkipPosition => plPlayerController.canSkipPosition;
+  @override
   bool get isFullScreen => plPlayerController.isFullScreen.value;
   @override
   bool get autoPlay => _autoPlay.value;
@@ -743,8 +762,14 @@ class VideoDetailController extends GetxController
     if (!_canPresent) return;
     final currentVideoQa = this.currentVideoQa.value;
     if (currentVideoQa == null) return;
+    final choice = sources.selection();
     final startProxy = _needsProxy && !MultiThreadProxy.isRunning;
-    final generation = sources.replace(fetch: startProxy);
+    final generation = sources.replace(
+      fetch: startProxy,
+      retry: choice.position != null,
+      resume: choice,
+      pauseRevision: plPlayerController.pauseRevision,
+    );
     if (startProxy) {
       try {
         await MultiThreadProxy.start();
@@ -753,10 +778,14 @@ class VideoDetailController extends GetxController
       }
       if (!_accept(generation)) return;
     }
-    final playing = sources.wasCovered
+    final playing = choice.position != null
+        ? _retryWillPlay
+        : sources.wasCovered
         ? playerStatus?.isPlaying ?? false
         : plPlayerController.playerStatus.isPlaying;
-    if (!sources.wasCovered) playedTime = plPlayerController.resumePosition;
+    if (!sources.wasCovered) {
+      playedTime = choice.position ?? plPlayerController.resumePosition;
+    }
     defaultST = null;
     _autoPlay.value = true;
     plPlayerController
@@ -799,24 +828,72 @@ class VideoDetailController extends GetxController
     await playerInit(autoplay: playing);
   }
 
+  bool get _retryWillPlay => sources.willPlay(plPlayerController.pauseRevision);
+
   Future<void> reloadPlayback([Duration? position, bool? playing]) {
     return queryVideoUrl(
       fromReset: true,
-      resume: (position: position, playing: playing),
+      retry: sources.failedStart.value != null,
+      resume: sources.selection(position, playing),
     );
+  }
+
+  Future<void>? retryStartup() {
+    if (!sources.canRetry || !_ownsPlayer) return null;
+    // Obtain a new manifest rather than reopen the same failing URL again.
+    return reloadPlayback();
+  }
+
+  void coverPage(PlPlayerController? attached) {
+    final pendingPosition = attached?.pendingPositionFor(heroTag);
+    sources.cover();
+    videoState.value = false;
+    // Capture before the route pauses the player. Even a discarded response
+    // must preserve an explicit restart at zero or a saved resume offset.
+    playedTime = sources._pendingResume?.position ??
+        sources.failedStart.value ??
+        pendingPosition ??
+        playedTime;
+    if (sources.hasIntent) {
+      playerStatus = autoPlay && isQuerying && _retryWillPlay ? .playing : .paused;
+      return;
+    }
+    final pending = (!isFileSource && videoUrl == null) ||
+        attached?.pendingAutoPlay == true;
+    playerStatus = autoPlay && pending ? .playing : attached?.playerStatus;
+  }
+
+  // A media-key pause belongs to the current owner, not the route that
+  // temporarily lent its player to another video.
+  void onExternalPause() {
+    if (_ownsPlayer && !sources.showing && (isQuerying || sources.deferred)) {
+      playerStatus = .paused;
+    }
   }
 
   void resumePage() {
     sources.showing = true;
-    if (!_canPresent || isQuerying) return;
+    if (!_canPresent) return;
+    final playing = playerStatus?.isPlaying ?? false;
+    if (isQuerying) {
+      // A renewal started behind the route has a newer media-key intent.
+      if (sources.wasCovered && sources.hasIntent) {
+        sources.rememberPlay(playing, plPlayerController.pauseRevision);
+      }
+      return;
+    }
+    if (sources.failedStart.value case final failed?) {
+      if (sources.deferred) reloadPlayback(playedTime ?? failed, playing);
+      return;
+    }
     if (!isFileSource && (sources.deferred || videoUrl == null)) {
       if (videoUrl == null || !autoPlay) {
         queryVideoUrl(fromReset: videoUrl != null);
       } else {
-        reloadPlayback(playedTime ?? Duration.zero, playerStatus?.isPlaying);
+        reloadPlayback(playedTime ?? Duration.zero, playing);
       }
     } else if (autoPlay || plPlayerController.preInitPlayer) {
-      playerInit(autoplay: autoPlay && (playerStatus?.isPlaying ?? false));
+      playerInit(autoplay: autoPlay && playing);
     }
   }
 
@@ -866,18 +943,13 @@ class VideoDetailController extends GetxController
     Duration? seek = defaultST ?? playedTime;
     if (seek == .zero) seek = null;
     seek ??= getFirstSegment();
+    sources.failedStart.value = null;
+    cancelBlockListener();
+    final media = isFileSource
+        ? FileSource.fromEntry(entry)
+        : NetworkSource(videoSource: videoUrl!, audioSource: audioUrl);
     await plPlayerController.setDataSource(
-      isFileSource
-          ? FileSource(
-              dir: entry.entryDirPath,
-              typeTag: entry.typeTag!,
-              isMp4: entry.mediaType == 1,
-              hasDashAudio: entry.hasDashAudio,
-            )
-          : NetworkSource(
-              videoSource: videoUrl!,
-              audioSource: audioUrl,
-            ),
+      media,
       seekTo: seek,
       duration: data.timeLength == null
           ? null
@@ -888,6 +960,25 @@ class VideoDetailController extends GetxController
       cid: cid.value,
       autoplay: autoplay ?? _autoPlay.value,
       isCurrent: current,
+      pageShowing: () => sources.showing,
+      onStartupFailure: (position) {
+        // current() already rejects covered opens except explicit media-key renewal.
+        if (!current()) return;
+        if (!sources.showing) playerStatus = .paused;
+        playedTime = position;
+        // A terminal failure waits for a fresh manifest. Pausing mpv alone
+        // leaves both the prefetcher and shared analysis reader running.
+        MultiThreadProxy.release(media.videoSource);
+        final scan = sbStatus;
+        if (scan.forceRescan && scan.running) {
+          // A user-requested full rescan still owns the audio track.
+          cancelBlockListener();
+        } else {
+          detachFailedPlayback();
+          MultiThreadProxy.release(media.audioSource);
+        }
+        sources.failedStart.value = position;
+      },
       // Do not recursively renew a newly returned, already-expired manifest.
       onExpired: isFileSource || expired
           ? null
@@ -916,7 +1007,7 @@ class VideoDetailController extends GetxController
       rotate: _rotate,
     );
 
-    if (!current()) return;
+    if (!current() || sources.failedStart.value != null) return;
 
     if (plPlayerController.enableBlock) {
       initSkip();
@@ -959,7 +1050,7 @@ class VideoDetailController extends GetxController
       return;
     }
     currLang.value = language;
-    if (videoUrl != null && autoPlay) {
+    if ((videoUrl != null && autoPlay) || sources.failedStart.value != null) {
       reloadPlayback();
     } else {
       queryVideoUrl(fromReset: true);
@@ -994,7 +1085,8 @@ class VideoDetailController extends GetxController
   // 视频链接
   /// TODO: merge [DownloadHttp.getVideoUrl].
   Future<void> queryVideoUrl({
-    ({Duration? position, bool? playing})? resume,
+    PlaybackResume? resume,
+    bool retry = false,
     bool fromReset = false,
     bool autoFullScreenFlag = false,
   }) async {
@@ -1002,9 +1094,14 @@ class VideoDetailController extends GetxController
       return initPlayerIfNeeded(autoFullScreenFlag);
     }
     if (isClosed || sbPageClosed || (isQuerying && !fromReset)) return;
-    final generation = sources.replace(fetch: true);
+    final generation = sources.replace(
+      fetch: true,
+      retry: retry,
+      resume: resume,
+      pauseRevision: plPlayerController.pauseRevision,
+    );
     try {
-      await _queryVideoUrl(fromReset, autoFullScreenFlag, resume);
+      await _queryVideoUrl(fromReset, autoFullScreenFlag);
     } finally {
       sources.finish(generation);
     }
@@ -1014,9 +1111,9 @@ class VideoDetailController extends GetxController
   Future<void> _queryVideoUrl(
     bool fromReset,
     bool autoFullScreenFlag,
-    ({Duration? position, bool? playing})? resume,
   ) async {
     final generation = sources.generation;
+    final resume = sources._pendingResume;
     // An explicit media-key resume can renew an expired source off-screen.
     // Merely covering a foreground request must never grant that permission.
     final background =
@@ -1033,15 +1130,18 @@ class VideoDetailController extends GetxController
       defaultST = null;
       // Never borrow the position or playback state of the page just popped.
       final returned = sources.wasCovered;
-      if (!returned) {
-        playedTime = resume.position ?? plPlayerController.resumePosition;
-      }
+      playedTime = resume.position ??
+          (returned
+              ? sources.failedStart.value ?? playedTime
+              : plPlayerController.resumePosition);
       return playerInit(
         fresh: true,
         background: background,
-        autoplay: returned
+        autoplay: resume.playing != null
+            ? _retryWillPlay
+            : returned
             ? playerStatus?.isPlaying ?? false
-            : resume.playing ?? plPlayerController.playerStatus.isPlaying,
+            : plPlayerController.playerStatus.isPlaying,
       );
     }
 
@@ -1109,7 +1209,7 @@ class VideoDetailController extends GetxController
       }
       final dash = data.dash;
       if (dash == null) {
-        if (data.durl case final durl?) {
+        if (data.durl case final durl? when durl.isNotEmpty) {
           MultiThreadProxy.release(videoUrl);
           MultiThreadProxy.release(audioUrl);
           // it will cause all files to be opened simultaneously
@@ -1145,6 +1245,7 @@ class VideoDetailController extends GetxController
           return;
         } else {
           SmartDialog.showToast('视频资源不存在');
+          if (sources.failedStart.value != null) return;
           _autoPlay.value = false;
           videoState.value = false;
           if (plPlayerController.isFullScreen.value) {
@@ -1156,6 +1257,11 @@ class VideoDetailController extends GetxController
 
       final video = dash.video;
       if (video == null || video.isEmpty) {
+        if (videoUrl == null || sources.failedStart.value != null) {
+          sources.failedStart.value = resume?.position ?? defaultST ?? Duration.zero;
+        } else {
+          SmartDialog.showToast('视频资源不存在');
+        }
         Utils.reportError(
           'null or empty dash video:\n'
           'bvid: $bvid, cid: $cid, seasonId: $seasonId, epId: $epId, '
@@ -1215,6 +1321,10 @@ class VideoDetailController extends GetxController
       }
       await open();
     } else {
+      if (sources.failedStart.value != null) {
+        result.toast();
+        return;
+      }
       _autoPlay.value = false;
       videoState.value = false;
       if (plPlayerController.isFullScreen.value) {
@@ -1486,7 +1596,7 @@ class VideoDetailController extends GetxController
     introScrollCtr?.dispose();
     introScrollCtr = null;
     tabCtr.dispose();
-    _scrollCtr?.dispose();
+    _nestedScrollController?.dispose();
     subtitles.clear();
     vttSubtitles.clear();
     _toolbarAnimCtr?.dispose();
@@ -1755,6 +1865,20 @@ class VideoDetailController extends GetxController
     }
   }
 
+  Future<void>? playEditedUrl(String video, String audio) {
+    if (!_canPresent || video.isEmpty) return null;
+    if (sources.failedStart.value case final position?) {
+      defaultST = null;
+      playedTime = position;
+      if (video == videoUrl) video = MultiThreadProxy.reissueForEdit(video);
+      if (audio == audioUrl) audio = MultiThreadProxy.reissueForEdit(audio);
+    }
+    sources.replace();
+    videoUrl = video;
+    audioUrl = audio;
+    return playerInit();
+  }
+
   void editPlayUrl() {
     String videoUrl = this.videoUrl ?? '';
     String audioUrl = this.audioUrl ?? '';
@@ -1798,11 +1922,7 @@ class VideoDetailController extends GetxController
           TextButton(
             onPressed: () {
               Get.back();
-              if (!_canPresent || videoUrl.isEmpty) return;
-              sources.replace();
-              this.videoUrl = videoUrl;
-              this.audioUrl = audioUrl;
-              playerInit();
+              playEditedUrl(videoUrl, audioUrl);
             },
             child: const Text('确定'),
           ),

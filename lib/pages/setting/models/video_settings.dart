@@ -95,7 +95,7 @@ List<SettingsModel> get videoSettings => [
   NormalModel(
     title: '多线程加速线程数',
     leading: const Icon(Icons.stacked_line_chart_outlined),
-    getSubtitle: () => '当前：${Pref.multiThreadCount}，新播放源生效，线程越多连接与调度开销越大',
+    getSubtitle: () => '当前：${Pref.multiThreadCount}，线程数越多不一定越快',
     onTap: _showMultiThreadCountDialog,
   ),
   NormalModel(

@@ -24,7 +24,7 @@ abstract final class VideoUtils {
   static const _proxyTf = 'proxy-tf-all-ws.bilivideo.com';
 
   static final _mirrorRegex = RegExp(
-    r'^https?://(?:upos-\w+-(?!302)\w+|(?:upos|proxy)-tf-[^/]+)\.(?:bilivideo|akamaized)\.(?:com|net)/upgcxcode',
+    r'^https?://(?:upos-\w+-(?!302)\w+|(?:upos|proxy)-tf-[^/]+)\.(?:bilivideo|akamaized)\.(?:com|net)(?::\d{1,5})?/upgcxcode',
   );
 
   static final _mCdnTfRegex = RegExp(
@@ -63,10 +63,18 @@ abstract final class VideoUtils {
 
     String? mcdnTf;
     String? mcdnUpgcxcode;
+    String? signedOriginal;
 
     String last = '';
     for (final url in urls) {
       last = url;
+      // Akamai's token belongs to that host. Never transplant it while
+      // generating fallback mirrors for the multi-thread proxy.
+      if (defaultCDNService != CDNService.backupUrl &&
+          Uri.tryParse(url)?.host == CDNService.akamai.host) {
+        signedOriginal ??= url;
+        continue;
+      }
       if (_mirrorRegex.hasMatch(url)) {
         final uri = Uri.parse(url);
         if (uri.queryParameters['os'] == 'mcdn') {
@@ -108,7 +116,7 @@ abstract final class VideoUtils {
 
     return mcdnUpgcxcode == null
         ? mcdnTf == null
-              ? last
+              ? signedOriginal ?? last
               : Uri(
                   scheme: 'https',
                   host: _proxyTf,

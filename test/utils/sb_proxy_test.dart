@@ -3,25 +3,43 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:PiliPlus/grpc/bilibili/app/listener/v1.pb.dart' as listen;
+import 'package:PiliPlus/grpc/grpc_req.dart';
+import 'package:PiliPlus/http/init.dart';
+import 'package:PiliPlus/models/common/sponsor_block/segment_model.dart';
 import 'package:PiliPlus/models/common/video/cdn_type.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
+import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
+import 'package:PiliPlus/models_new/sponsor_block/segment_item.dart';
+import 'package:PiliPlus/pages/audio/offline_controller.dart';
 import 'package:PiliPlus/pages/audio/online_controller.dart'
     show OnlineAudioController;
 import 'package:PiliPlus/pages/video/controller.dart' show VideoSourceRequests;
+import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/services/multi_thread/cdn_resolver.dart';
 import 'package:PiliPlus/services/multi_thread/range_downloader.dart';
 import 'package:PiliPlus/services/multi_thread_proxy.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
 import 'package:PiliPlus/utils/video_utils.dart';
+import 'package:dio/dio.dart' show Headers, InterceptorsWrapper, Response;
 import 'package:fixnum/fixnum.dart' show Int64;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
-import 'package:media_kit/media_kit.dart' show Media, Playable, Player;
+import 'package:media_kit/media_kit.dart'
+    show Media, Playable, Player, PlayerState, PlayerStream;
+
+class _TrackStream extends Fake implements PlayerStream {
+  final positions = StreamController<Duration>.broadcast(sync: true);
+  @override
+  Stream<Duration> get position => positions.stream;
+  @override
+  Stream<Duration> get buffer => const Stream.empty();
+}
 
 class _DelayedPlayer extends Fake implements Player {
   final opens = <Completer<void>>[];
   final offsets = <Duration?>[];
+  final urls = <String>[];
 
   @override
   void setMediaHeader({
@@ -38,9 +56,59 @@ class _DelayedPlayer extends Fake implements Player {
   }) {
     expect(play, isFalse);
     offsets.add((playable as Media).start);
+    urls.add(playable.uri);
     final result = Completer<void>();
     opens.add(result);
     return result.future;
+  }
+}
+
+class _OfflineProbe extends OfflineAudioController {
+  final resets = <String>[];
+
+  @override
+  bool get enableBlock => enabled;
+  bool enabled = true;
+
+  @override
+  void resetBlock() => resets.add(audioItem.value!.title);
+
+  @override
+  void updateCurrItem(BiliDownloadEntryInfo item) => audioItem.value = item;
+
+  @override
+  Future<void> onPlay() => Future.value();
+}
+
+class _TrackPlayer extends _DelayedPlayer {
+  final _events = _TrackStream();
+  final _state = PlayerState(buffer: const Duration(seconds: 50));
+  @override
+  _TrackStream get stream => _events;
+  @override
+  PlayerState get state => _state;
+
+  @override
+  Future<void> open(
+    Playable playable, {
+    bool play = true,
+    bool synchronized = true,
+  }) async {}
+}
+
+class _TrackProbe extends OnlineAudioController {
+  final playing = Completer<void>();
+  final skips = <String>[];
+
+  @override
+  void updateCurrItem(listen.DetailItem item) => audioItem.value = item;
+
+  @override
+  Future<void> onPlay() async => playing.complete();
+
+  @override
+  Future<void> onSkip(SegmentModel item, {bool isSkip = true}) async {
+    skips.add(item.uuid);
   }
 }
 
@@ -133,6 +201,33 @@ void main() {
   }
 
   test(
+    '96 MiB: pause beyond an evicted hole, refill on demand even at EOF',
+    () {
+      const mib = 1024 * 1024;
+      const limit = 96 * mib;
+      const end = 180 * mib - 1;
+      final cache = MediaBuffer();
+      // Share a payload: exercise the actual byte limit without a 180 MiB fixture.
+      final chunk = Uint8List(mib);
+      for (var i = 0; i < 100; i++) {
+        cache
+          ..add(i * mib, chunk)
+          ..trim(32 * mib, limit);
+      }
+      expect(cache.bytes, limit);
+      final held = cache.window(32 * mib, readerEnd: end, scheduledThrough: 100 * mib - 1);
+      expect(held, (gap: limit, demand: false, overrun: true));
+      cache.prune(66 * mib);
+      final missing = cache.window(limit, readerEnd: end, scheduledThrough: end);
+      expect(missing, (gap: limit, demand: true, overrun: true));
+      expect(cache.window(limit, readerEnd: -1, scheduledThrough: end).demand, isFalse);
+      cache.add(missing.gap, chunk);
+      expect(cache.read(limit, 1), [0]);
+      expect(cache.window(limit, readerEnd: end, scheduledThrough: limit + mib - 1).overrun, isFalse);
+    },
+  );
+
+  test(
     'zero prefetch still serves the requested gap and no next range',
     () async {
       final local = MultiThreadProxy.wrap(url, audio(), isAudio: true);
@@ -149,13 +244,58 @@ void main() {
   test('playback fills only holes around sidecar bytes', () async {
     final local = MultiThreadProxy.wrap(url, audio(), isAudio: true);
     final tap = MultiThreadProxy.openAudioTap(local)!;
+    final delivery = MultiThreadProxy.delivery(local)!..beginOpen();
     await tap.readBytes(block + 1000, block + 1999, CancelToken());
+    expect(delivery.bytes, 0);
+    expect(delivery.startupBytes, 0);
     requests.clear();
     await read(local, block, block + 2999);
     expect(requests, [(block, block + 999), (block + 2000, block + 2999)]);
     requests.clear();
     await read(local, block, block + 2999);
     expect(requests, isEmpty);
+    expect(delivery.bytes, 6000);
+    expect(delivery.startupBytes, 3000);
+    expect(delivery.failures, 0);
+  });
+
+  test(
+    'startup counts unique video bytes even after an mpv tail probe',
+    () async {
+      final local = MultiThreadProxy.wrap(url, audio());
+      final delivery = MultiThreadProxy.delivery(local)!..beginOpen();
+      await read(local, 0, 999);
+      await read(local, media.length - 4, media.length - 1);
+      await read(local, 0, 999);
+      expect(delivery.startupBytes, 1004);
+      await read(local, 500, 1999);
+      await read(local, 3000, 3999);
+      expect(delivery.startupBytes, 3004);
+      await read(local, 1500, 3499); // bridge two ranges, count only the gap
+      expect(delivery.startupBytes, 4004);
+      expect(delivery.bytes, 6504);
+      delivery.finishOpen();
+      await read(local, 4000, 4999);
+      expect(delivery.startupBytes, 4004);
+      expect(delivery.bytes, 7504);
+    },
+  );
+
+  test('a late GET from the previous open cannot extend the retry', () async {
+    final local = MultiThreadProxy.wrap(url, audio());
+    final delivery = MultiThreadProxy.delivery(local)!..beginOpen();
+    hold = Completer<void>();
+    reading = Completer<void>();
+    final old = read(local, block, block + 999);
+    await reading!.future.timeout(const Duration(seconds: 2));
+    delivery.beginOpen();
+    hold!.complete();
+    hold = null;
+    await old;
+    expect(delivery.bytes, 1000);
+    expect(delivery.startupBytes, 0);
+    await read(local, block, block + 999);
+    expect(delivery.startupBytes, 1000);
   });
 
   test('the sliding window skips a whole sidecar-filled audio range', () async {
@@ -323,6 +463,25 @@ void main() {
     VideoUtils.cdnService = CDNService.cos;
     addTearDown(() => VideoUtils.cdnService = CDNService.baseUrl);
     const original = 'https://upos-sz-mirrorali.bilivideo.com/upgcxcode/audio';
+    final durl = listen.PlayInfo(
+      playUrl: listen.PlayURL(
+        durl: [listen.ResponseUrl(url: original, backupUrl: [url])],
+      ),
+    );
+    final dash = listen.PlayInfo(
+      playDash: listen.PlayDASH(
+        audio: [listen.DashItem(id: 30280, baseUrl: original, backupUrl: [url])],
+      ),
+    );
+    addTearDown(() => VideoUtils.disableAudioCDN = true);
+    for (final disabled in [false, true]) {
+      VideoUtils.disableAudioCDN = disabled;
+      final expected = disabled
+          ? original
+          : Uri.parse(original).replace(host: CDNService.cos.host).toString();
+      expect(select(durl), expected);
+      expect(select(dash), expected);
+    }
     expect(
       select(
         listen.PlayInfo(
@@ -337,6 +496,90 @@ void main() {
       original,
     );
   });
+
+  test(
+    'switching to AU, missing CID or disabled skip drops the old UGC binding',
+    () async {
+      final reply = listen.PlayURLResp(
+        playerInfo: [
+          MapEntry(
+            Int64.ONE,
+            listen.PlayInfo(
+              playUrl: listen.PlayURL(
+                durl: [listen.ResponseUrl(url: url)],
+              ),
+            ),
+          ),
+        ],
+      );
+      Request();
+      final mock = InterceptorsWrapper(
+        onRequest: (options, handler) {
+          handler.resolve(
+            Response<Uint8List>(
+              requestOptions: options,
+              statusCode: 200,
+              data: GrpcReq.compressProtobuf(reply.writeToBuffer()),
+              headers: Headers.fromMap({
+                'Grpc-Status': ['0'],
+              }),
+            ),
+          );
+        },
+      );
+      Request.dio.interceptors.insert(0, mock);
+      addTearDown(() => Request.dio.interceptors.remove(mock));
+      addTearDown(
+        () => GStorage.setting.delete(SettingBoxKey.enableSponsorBlock),
+      );
+
+      for (final (type, enabled, missing) in [
+        (2, true, false),
+        (1, true, true),
+        (1, false, false),
+      ]) {
+        await GStorage.setting.put(SettingBoxKey.enableSponsorBlock, true);
+        final player = _TrackPlayer();
+        final positions = player.stream.positions;
+        addTearDown(positions.close);
+        final audio = _TrackProbe()
+          ..player = player
+          ..itemType = 1
+          ..index = 0
+          ..playlist = [
+            listen.DetailItem(),
+            listen.DetailItem(
+              item: listen.PlayItem(
+                itemType: type,
+                oid: Int64(2),
+                subId: [Int64(3)],
+              ),
+            ),
+          ];
+        await audio.handleSBData([
+          SegmentItemModel(
+            category: 'sponsor',
+            segment: [15000, 45000],
+            uuid: 'first',
+            videoDuration: 120000,
+          ),
+        ]);
+        expect(audio.blockListener, isNotNull);
+        expect(audio.segmentProgressList, hasLength(1));
+        expect(audio.sbSegmentListRx.single.uuid, 'first');
+        await GStorage.setting.put(SettingBoxKey.enableSponsorBlock, enabled);
+        audio.playIndex(1, subId: missing ? [] : null);
+        await audio.playing.future;
+        await Future<void>.delayed(Duration.zero);
+        expect(audio.index, 1);
+        positions.add(const Duration(seconds: 16));
+        expect(audio.skips, isEmpty);
+        expect(audio.blockListener, isNull);
+        expect(audio.segmentProgressList, isEmpty);
+        expect(audio.sbSegmentListRx, isEmpty);
+      }
+    },
+  );
 
   test('a late, failed or closed audio open cannot commit a new selection', () async {
     final player = _DelayedPlayer();
@@ -373,6 +616,55 @@ void main() {
     await closing;
     expect(committed, [2]);
     expect(audio.plays, 1);
+  });
+
+  test('offline audio-only and DASH opens commit only the latest segments', () async {
+    BiliDownloadEntryInfo entry(String title, bool only) => BiliDownloadEntryInfo(
+      mediaType: 2,
+      hasDashAudio: true,
+      audioOnly: only,
+      isCompleted: true,
+      totalBytes: 128,
+      downloadedBytes: 128,
+      title: title,
+      typeTag: '80',
+      cover: '',
+      preferedVideoQuality: 80,
+      guessedTotalBytes: 128,
+      totalTimeMilli: 60000,
+      danmakuCount: 0,
+      avid: 1,
+      bvid: 'BVtest',
+      pageData: PageInfo(
+        cid: only ? 101 : 102,
+        page: only ? 1 : 2,
+        hasAlias: false,
+        tid: 0,
+      ),
+    )..entryDirPath = title;
+    expect(FileSource.fromEntry(entry('only', true)).audioOnly, isTrue);
+    expect(FileSource.fromEntry(entry('both', false)).audioOnly, isFalse);
+    final player = _DelayedPlayer();
+    final probe = _OfflineProbe()
+      ..player = player
+      ..start = const Duration(seconds: 7)
+      ..playlist = [entry('only', true), entry('both', false)]
+      ..playIndex(0)
+      ..playIndex(1);
+    expect(player.urls.first, endsWith('video.m4s'));
+    expect(player.urls.last, endsWith('audio.m4s'));
+    expect(player.offsets, [const Duration(seconds: 7), null]);
+    player.opens.last.complete();
+    await Future<void>.delayed(Duration.zero);
+    player.opens.first.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(probe.resets, ['both']);
+    probe
+      ..enabled = false
+      ..playIndex(0);
+    player.opens.last.complete();
+    await Future<void>.delayed(Duration.zero);
+    expect(probe.resets, ['both', 'only']);
   });
 
   test('expired URLs and mirror ports are handled independently', () {

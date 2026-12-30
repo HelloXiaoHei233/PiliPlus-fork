@@ -3,9 +3,12 @@ import 'package:dlna_dart/dlna.dart';
 import 'package:dlna_dart/xmlParser.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-DLNADevice deviceWithControlUrl(String path) => DLNADevice(
+DLNADevice deviceWithControlUrl(
+  String path, {
+  String base = 'http://192.0.2.1:49152',
+}) => DLNADevice(
   DeviceInfo(
-    'http://192.0.2.1:49152',
+    base,
     'urn:schemas-upnp-org:device:MediaRenderer:1',
     'Test TV',
     [
@@ -23,7 +26,7 @@ void main() {
     final device = deviceWithControlUrl(
       '_urn:schemas-upnp-org:service:AVTransport_control',
     );
-    expect(() => device.controlURL('AVTransport'), throwsFormatException);
+    // Test the receiver's actual URL, not a particular library's parse error.
 
     normalizeLegacyDlnaControlUrls(device);
 
@@ -33,9 +36,21 @@ void main() {
     );
     normalizeLegacyDlnaControlUrls(device);
     expect(
-      device.info.serviceList.single['controlURL'],
-      './_urn:schemas-upnp-org:service:AVTransport_control',
+      device.controlURL('AVTransport'),
+      'http://192.0.2.1:49152/_urn:schemas-upnp-org:service:AVTransport_control',
     );
+  });
+
+  test('legacy paths preserve an advertised URLBase directory', () {
+    const path = '_urn:schemas-upnp-org:service:AVTransport_control';
+    for (final suffix in ['tv', 'tv/']) {
+      final device = deviceWithControlUrl(
+        path,
+        base: 'http://192.0.2.1:54321/$suffix',
+      );
+      normalizeLegacyDlnaControlUrls(device);
+      expect(device.controlURL('AVTransport'), 'http://192.0.2.1:54321/tv/$path');
+    }
   });
 
   test('standard control URLs retain their original resolution', () {
