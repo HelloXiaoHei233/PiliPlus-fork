@@ -289,9 +289,9 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
     isFullScreen.value = false;
     if (showWindowTitleBar) window.titleBarStyle = .normal;
     window
+      ..aspectRatio = 0
       ..minimumSize = DeviceUtils.desktopMinSize
-      ..bounds = _lastWindowBounds
-      ..aspectRatio = 0;
+      ..bounds = _lastWindowBounds;
     setAlwaysOnTop(false, window: window);
   }
 
@@ -1904,11 +1904,13 @@ class PlPlayerController with BlockConfigMixin, AudioNormalizationMixin {
   }
 
   bool get isCompleted {
+    // The overlay can rebuild before the native player exists or after disposal.
     final player = _videoPlayerController;
     if (player == null || player.disposed) return false;
     return player.state.completed ||
         (durationInMilliseconds > 0 &&
-            durationInMilliseconds - player.state.position.inMilliseconds <= 50);
+            durationInMilliseconds - player.state.position.inMilliseconds <=
+                50);
   }
 
   void toggleDanmaku() {
