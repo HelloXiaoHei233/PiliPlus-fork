@@ -1,17 +1,13 @@
 import 'package:flutter/gestures.dart'
-    show ScaleGestureRecognizer, RecognizerCallback, GestureRecognizer;
+    show ScaleGestureRecognizer, PointerDownEvent, GestureRecognizer;
 
 mixin PlayerGestureMixin on GestureRecognizer {
   bool isPosAllowed = true;
 
   @override
-  T? invokeCallback<T>(
-    String name,
-    RecognizerCallback<T> callback, {
-    String Function()? debugReport,
-  }) {
-    if (!isPosAllowed) return null;
-    return super.invokeCallback(name, callback, debugReport: debugReport);
+  void addPointer(PointerDownEvent event) {
+    // Reject only this finger, never the end of a drag already in progress.
+    if (isPosAllowed) super.addPointer(event);
   }
 }
 
