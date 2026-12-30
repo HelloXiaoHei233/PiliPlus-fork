@@ -43,6 +43,7 @@ import 'package:PiliPlus/pages/video/medialist/view.dart';
 import 'package:PiliPlus/pages/video/note/view.dart';
 import 'package:PiliPlus/pages/video/post_panel/view.dart';
 import 'package:PiliPlus/pages/video/send_danmaku/view.dart';
+import 'package:PiliPlus/pages/video/video_source_requests.dart';
 import 'package:PiliPlus/plugin/pl_player/controller.dart';
 import 'package:PiliPlus/plugin/pl_player/models/data_source.dart';
 import 'package:PiliPlus/plugin/pl_player/models/heart_beat_type.dart';
@@ -74,80 +75,10 @@ import 'package:hive_ce/hive.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart' hide Subtitle;
 
+export 'package:PiliPlus/pages/video/video_source_requests.dart'
+    show PlaybackResume, VideoSourceRequests;
+
 typedef SubtitleData = ({bool isData, String id});
-typedef PlaybackResume = ({Duration? position, bool? playing});
-
-// Page-local choices outlive a player retry, but not a newer media choice.
-// A covered route may finish fetching; it may not touch the shared tracks.
-class VideoSourceRequests {
-  int generation = 0;
-  final failedStart = Rxn<Duration>();
-  final _fetching = false.obs;
-  bool get fetching => _fetching.value;
-  bool showing = true;
-  bool deferred = false;
-  bool wasCovered = false;
-
-  // A failed position belongs to this page, not the shared native player.
-  // A static failure waits for a tap; an explicit retry may survive coverage.
-  PlaybackResume? _pendingResume;
-  int? _playRevision;
-  bool get hasIntent =>
-      failedStart.value != null || _pendingResume?.playing != null;
-
-  void rememberPlay(bool playing, int revision) {
-    _playRevision = playing ? revision : null;
-  }
-
-  bool willPlay(int revision) => _playRevision == revision;
-
-  PlaybackResume selection([Duration? position, bool? playing]) {
-    final failed = failedStart.value;
-    return (
-      position: position ?? failed,
-      playing: playing ?? (failed == null ? null : true),
-    );
-  }
-
-  bool get canRetry => showing && !fetching && failedStart.value != null;
-
-  int replace({
-    bool fetch = false,
-    bool retry = false,
-    PlaybackResume? resume,
-    int? pauseRevision,
-  }) {
-    _pendingResume = fetch ? resume : null;
-    _playRevision = resume?.playing == true ? pauseRevision : null;
-    if (!retry) failedStart.value = null;
-    _fetching.value = fetch;
-    deferred = false;
-    wasCovered = false;
-    return ++generation;
-  }
-
-  void cover() {
-    showing = false;
-    if (fetching) wasCovered = true;
-  }
-
-  bool accept(
-    int request, {
-    required bool ownsPlayer,
-    bool background = false,
-  }) {
-    if (generation != request) return false;
-    if (ownsPlayer && (showing || background)) return true;
-    deferred = true;
-    return false;
-  }
-
-  void finish(int request) {
-    if (generation != request) return;
-    _pendingResume = null;
-    _fetching.value = false;
-  }
-}
 
 class VideoDetailController extends GetxController
     with GetTickerProviderStateMixin, BlockMixin {
@@ -209,7 +140,12 @@ class VideoDetailController extends GetxController
   String? videoUrl;
   String? audioUrl;
   Duration? defaultST;
-  Duration? playedTime;
+  final sources = VideoSourceRequests();
+  Duration? get playedTime => sources.position;
+  set playedTime(Duration? value) => sources.position = value;
+  PlayerStatus? get playerStatus => sources.status;
+  set playerStatus(PlayerStatus? value) => sources.status = value;
+
   String playedTimePos(bool hasParams) {
     final pos = playedTime?.inMilliseconds;
     if (pos != null && pos > 0) {
@@ -256,8 +192,6 @@ class VideoDetailController extends GetxController
   ScrollController? introScrollCtr;
   ScrollController get effectiveIntroScrollCtr =>
       introScrollCtr ??= ScrollController();
-
-  PlayerStatus? playerStatus;
 
   late final nestedKey = GlobalKey<ExtendedNestedScrollViewState>();
   ScrollController? _nestedScrollController;
@@ -778,15 +712,7 @@ class VideoDetailController extends GetxController
       }
       if (!_accept(generation)) return;
     }
-    final playing = choice.position != null
-        ? _retryWillPlay
-        : sources.wasCovered
-        ? playerStatus?.isPlaying ?? false
-        : plPlayerController.playerStatus.isPlaying;
-    if (!sources.wasCovered) {
-      playedTime = choice.position ?? plPlayerController.resumePosition;
-    }
-    defaultST = null;
+    final playing = _preparePlayback(choice);
     _autoPlay.value = true;
     plPlayerController
       ..isBuffering.value = false
@@ -828,7 +754,15 @@ class VideoDetailController extends GetxController
     await playerInit(autoplay: playing);
   }
 
-  bool get _retryWillPlay => sources.willPlay(plPlayerController.pauseRevision);
+  bool _preparePlayback(PlaybackResume choice) {
+    defaultST = null;
+    return sources.prepareOpen(
+      choice,
+      pauseRevision: plPlayerController.pauseRevision,
+      livePosition: () => plPlayerController.resumePosition,
+      livePlaying: () => plPlayerController.playerStatus.isPlaying,
+    );
+  }
 
   Future<void> reloadPlayback([Duration? position, bool? playing]) {
     return queryVideoUrl(
@@ -845,55 +779,44 @@ class VideoDetailController extends GetxController
   }
 
   void coverPage(PlPlayerController? attached) {
-    final pendingPosition = attached?.pendingPositionFor(heroTag);
-    sources.cover();
+    sources.cover(
+      pendingPosition: attached?.pendingPositionFor(heroTag),
+      attachedStatus: attached?.playerStatus,
+      autoPlay: autoPlay,
+      opening: (!isFileSource && videoUrl == null) ||
+          attached?.pendingAutoPlay == true,
+      pauseRevision: plPlayerController.pauseRevision,
+    );
     videoState.value = false;
-    // Capture before the route pauses the player. Even a discarded response
-    // must preserve an explicit restart at zero or a saved resume offset.
-    playedTime = sources._pendingResume?.position ??
-        sources.failedStart.value ??
-        pendingPosition ??
-        playedTime;
-    if (sources.hasIntent) {
-      playerStatus = autoPlay && isQuerying && _retryWillPlay ? .playing : .paused;
-      return;
-    }
-    final pending = (!isFileSource && videoUrl == null) ||
-        attached?.pendingAutoPlay == true;
-    playerStatus = autoPlay && pending ? .playing : attached?.playerStatus;
   }
 
-  // A media-key pause belongs to the current owner, not the route that
-  // temporarily lent its player to another video.
   void onExternalPause() {
-    if (_ownsPlayer && !sources.showing && (isQuerying || sources.deferred)) {
-      playerStatus = .paused;
-    }
+    if (_ownsPlayer) sources.pauseWhileCovered();
   }
 
   void resumePage() {
     sources.showing = true;
-    if (!_canPresent) return;
-    final playing = playerStatus?.isPlaying ?? false;
-    if (isQuerying) {
-      // A renewal started behind the route has a newer media-key intent.
-      if (sources.wasCovered && sources.hasIntent) {
-        sources.rememberPlay(playing, plPlayerController.pauseRevision);
-      }
-      return;
-    }
-    if (sources.failedStart.value case final failed?) {
-      if (sources.deferred) reloadPlayback(playedTime ?? failed, playing);
-      return;
-    }
-    if (!isFileSource && (sources.deferred || videoUrl == null)) {
-      if (videoUrl == null || !autoPlay) {
+    if (!_ownsPlayer) return;
+    final action = sources.onReturn(
+      isFile: isFileSource,
+      hasUrl: videoUrl != null,
+      autoPlay: autoPlay,
+      pauseRevision: plPlayerController.pauseRevision,
+    );
+    switch (action) {
+      case .wait:
+        return;
+      case .query:
         queryVideoUrl(fromReset: videoUrl != null);
-      } else {
-        reloadPlayback(playedTime ?? Duration.zero, playing);
-      }
-    } else if (autoPlay || plPlayerController.preInitPlayer) {
-      playerInit(autoplay: autoPlay && playing);
+      case .reload:
+        reloadPlayback(
+          playedTime ?? sources.failedStart.value ?? Duration.zero,
+          sources.wasPlaying,
+        );
+      case .open:
+        if (autoPlay || preInitPlayer) {
+          playerInit(autoplay: autoPlay && sources.wasPlaying);
+        }
     }
   }
 
@@ -964,8 +887,6 @@ class VideoDetailController extends GetxController
       onStartupFailure: (position) {
         // current() already rejects covered opens except explicit media-key renewal.
         if (!current()) return;
-        if (!sources.showing) playerStatus = .paused;
-        playedTime = position;
         // A terminal failure waits for a fresh manifest. Pausing mpv alone
         // leaves both the prefetcher and shared analysis reader running.
         MultiThreadProxy.release(media.videoSource);
@@ -977,7 +898,7 @@ class VideoDetailController extends GetxController
           detachFailedPlayback();
           MultiThreadProxy.release(media.audioSource);
         }
-        sources.failedStart.value = position;
+        sources.fail(position);
       },
       // Do not recursively renew a newly returned, already-expired manifest.
       onExpired: isFileSource || expired
@@ -1026,7 +947,6 @@ class VideoDetailController extends GetxController
     defaultST = null;
   }
 
-  final sources = VideoSourceRequests();
   bool get isQuerying => sources.fetching;
   bool get _shareAudio => isUgc && MultiThreadProxy.shareAudio;
   bool get _needsProxy => MultiThreadProxy.enable || _shareAudio;
@@ -1101,7 +1021,7 @@ class VideoDetailController extends GetxController
       pauseRevision: plPlayerController.pauseRevision,
     );
     try {
-      await _queryVideoUrl(fromReset, autoFullScreenFlag);
+      await _queryVideoUrl(fromReset, autoFullScreenFlag, resume);
     } finally {
       sources.finish(generation);
     }
@@ -1111,9 +1031,9 @@ class VideoDetailController extends GetxController
   Future<void> _queryVideoUrl(
     bool fromReset,
     bool autoFullScreenFlag,
+    PlaybackResume? resume,
   ) async {
     final generation = sources.generation;
-    final resume = sources._pendingResume;
     // An explicit media-key resume can renew an expired source off-screen.
     // Merely covering a foreground request must never grant that permission.
     final background =
@@ -1127,21 +1047,10 @@ class VideoDetailController extends GetxController
           fresh: true,
         );
       }
-      defaultST = null;
-      // Never borrow the position or playback state of the page just popped.
-      final returned = sources.wasCovered;
-      playedTime = resume.position ??
-          (returned
-              ? sources.failedStart.value ?? playedTime
-              : plPlayerController.resumePosition);
       return playerInit(
         fresh: true,
         background: background,
-        autoplay: resume.playing != null
-            ? _retryWillPlay
-            : returned
-            ? playerStatus?.isPlaying ?? false
-            : plPlayerController.playerStatus.isPlaying,
+        autoplay: _preparePlayback(resume),
       );
     }
 

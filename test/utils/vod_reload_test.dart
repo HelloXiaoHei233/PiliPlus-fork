@@ -142,6 +142,33 @@ void main() {
     expect(page.plPlayerController.failures, hasLength(3));
   });
 
+  test('only a foreground renewal can inherit the shared player state', () async {
+    await page.reloadPlayback();
+    expect(page.playedTime, const Duration(seconds: 999));
+    expect(page.plPlayerController.autoplay.single, isTrue);
+
+    // No saved point on this page. Returning must not borrow the child track.
+    page.playedTime = null;
+    final pending = page.reloadPlayback();
+    page
+      ..coverPage(null)
+      ..resumePage();
+    await pending;
+    expect(page.playedTime, isNull);
+    expect(page.plPlayerController.autoplay, [true, false]);
+  });
+
+  test('a newer explicit pause supersedes a reload at the same position', () async {
+    const start = Duration(seconds: 42);
+    final first = page.reloadPlayback(start, true);
+    final last = page.reloadPlayback(start, false);
+    await Future.wait([first, last]);
+    expect(page.playedTime, start);
+    expect(page.plPlayerController.autoplay, [false]);
+    expect(page.isQuerying, isFalse);
+    expect(page.sources.deferred, isFalse);
+  });
+
   test(
     'route pause is distinct from an explicit pause before or after cover',
     () async {
